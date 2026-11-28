@@ -2,6 +2,14 @@
 // Domain group binary for the terminal_misc domain — consolidated from per-file
 // test binaries per 16-test-execution-strategy.md §4.4 (pure file moves).
 
+// clippy::await_holding_lock is allowed file-wide: every hit here is the env
+// gate (ENV_LOCK, std Mutex) deliberately spanning the env-window awaits —
+// it serializes process-global env mutation with the sibling test. Each
+// `#[tokio::test]` runs on its own current-thread runtime thread, so a waiter
+// blocks its own thread while the holder finishes: bounded serialization, no
+// deadlock (suite precedent).
+#![allow(clippy::await_holding_lock)]
+
 mod terminal_pool_ {
 //! Tests for the `TerminalPool` — session-level PTY terminal management.
 //!
@@ -1191,7 +1199,6 @@ async fn should_mark_terminal_exited_when_fake_session_emits_exit_event() {
 /// lock poisons it for the sibling test — acceptable: a poisoned lock would
 /// surface the race loudly instead of silently flaking).
 #[tokio::test]
-#[allow(clippy::await_holding_lock)] // ENV_LOCK must span the env-window awaits: the std Mutex serializes process-global env mutation with the sibling test
 async fn should_pass_mirri_shell_path_override_into_spawned_pty_config() {
     let _env_guard = mirri_test_support::env::lock();
     // Clean first in case a prior run leaked the var (panic before remove).
@@ -1218,7 +1225,6 @@ async fn should_pass_mirri_shell_path_override_into_spawned_pty_config() {
 /// through the assert and cleanup (same guard as the canonical-env test —
 /// the two must never run their env windows concurrently).
 #[tokio::test]
-#[allow(clippy::await_holding_lock)] // ENV_LOCK must span the env-window awaits: the std Mutex serializes process-global env mutation with the sibling test
 async fn should_pass_mirricode_shell_path_alias_into_spawned_pty_config() {
     let _env_guard = mirri_test_support::env::lock();
     unsafe { std::env::remove_var("MIRRI_SHELL_PATH") };

@@ -22,6 +22,8 @@
     "test:coverage": "pnpm -C apps/mirri-web run test -- --coverage && pnpm --filter @mirri-ai/mirri-desktop run test -- --coverage",
     "clean": "pnpm -r run clean",
     "gate:rust-zero-io": "node rust/scripts/check-zero-io.mjs",
+    "gate:rust-dep-versions": "node rust/scripts/check-dep-versions.mjs",
+    "gate:rust-dup-ledger": "node rust/scripts/check-dup-ledger.mjs",
     "gate:rust-test-hygiene": "node rust/scripts/check-test-hygiene.mjs",
     "check:spawn": "node scripts/check-spawn-usage.mjs",
     "gate": "node scripts/gate.mjs",

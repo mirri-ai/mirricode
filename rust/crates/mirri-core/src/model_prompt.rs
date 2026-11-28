@@ -181,7 +181,7 @@ fn fingerprint(raw: &str) -> String {
 ///
 /// Steps, in order:
 ///
-/// 1. Lowercase (lossy — see [`sanitize_stem`]).
+/// 1. Lowercase (lossy — see `sanitize_stem`).
 /// 2. Keep `[a-z0-9._-]`; fold every other character to `-`.
 /// 3. Collapse `-` runs.
 /// 4. Trim leading/trailing `-`, `.`, `_`.

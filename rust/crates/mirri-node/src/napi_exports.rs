@@ -156,7 +156,7 @@ pub struct MirriEngine {
 /// (v1/v2 `skillDirs`, the CLI's `--skills-dir`): when non-empty they
 /// **replace** the engine's default user/project skill discovery and serve
 /// as the user skill source — the same contract the v1
-/// ([`MirriCore`](mirri_node) `skillDirs`) and v2 (`BootstrapInput.args.
+/// (`MirriCore` `skillDirs`) and v2 (`BootstrapInput.args.
 /// skillDirs`) TS engines implement. `None`/omitted/empty keeps the ambient
 /// discovery (`<cwd>/.agents/skills` + `~/.agents/skills`).
 #[napi]
@@ -448,7 +448,7 @@ pub fn create_engine_with_scripted_mock_llm(
 
 /// The embedded engine's dispatchable method names — the Embedded-available
 /// entries of the `mirri-proto` RPC registry (the contract fact source,
-/// M1.1), via [`current_names_for`], sorted alphabetically. The view yields
+/// M1.1), via [`current_names_for`](mirri_proto::rpc::registry::current_names_for), sorted alphabetically. The view yields
 /// the canonical registry names (after the M3-c rename folds, `plan.status`
 /// etc. — the old twin names are gone from the wire).
 ///
@@ -505,7 +505,7 @@ impl MirriEngine {
     /// promise resolves with the JSON-RPC `result`. Engine errors reject the
     /// promise with a JavaScript `Error` whose `message` ends in the
     /// structured `[mirri-rpc-error {"code":…,"domainCode":…}]` suffix —
-    /// see [`engine_error_to_napi`].
+    /// see `engine_error_to_napi`.
     #[napi]
     pub async fn call_method(
         &self,
@@ -594,7 +594,7 @@ impl MirriEngine {
     /// no-op from the engine's side (design doc §2.5.2).
     ///
     /// Mock-llm engines also drop their per-engine plugin directory here so
-    /// temp accumulation stays bounded (see [`mock_plugin_manager`]).
+    /// temp accumulation stays bounded (see `mock_plugin_manager`).
     /// `remove_dir` only succeeds on empty directories: if plugin state was
     /// actually written, keep it rather than recursing into unknown content.
     /// The per-process base directory is removed too when this was the last

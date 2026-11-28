@@ -2,7 +2,7 @@
 //! and removal.
 //!
 //! The manager owns a [`PluginStore`] for persistence and an in-memory map
-//! of loaded plugins ([`LoadedPlugin`]).  It is the single entry point for
+//! of loaded plugins (`LoadedPlugin`).  It is the single entry point for
 //! all plugin lifecycle operations.
 //!
 //! # Lifecycle

@@ -66,7 +66,7 @@ pub const RATE_LIMIT_CAPACITY_SHRINK_INTERVAL_MS: u64 = 2_000;
 /// While in rate-limit mode, the capacity recovers by one per this interval
 /// (measured from the last rate limit or the last recovery).
 pub const RATE_LIMIT_CAPACITY_RECOVERY_INTERVAL_MS: u64 = 180_000;
-/// The display string of [`SuspendCause::RateLimit`](crate::subagent::SuspendCause::RateLimit) — the
+/// The display string of [`SuspendCause::RateLimit`] — the
 /// pre-ADR-011 free-form `subagent.suspended` reason a parked member used
 /// to carry (ADR-011 migrates the const into the RateLimit variant's
 /// Display; the text itself stays for human-readable logs).

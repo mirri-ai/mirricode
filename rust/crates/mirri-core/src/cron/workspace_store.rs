@@ -689,7 +689,7 @@ fn restored_tables(
 
 /// The workspace-level cron manager (stage-2 T3 — D-M1's "coexistence,
 /// no migration"): the same in-memory task-table + check_due semantics
-/// [`super::CronManager`](super::CronManager) runs for a session, but persisted
+/// [`super::CronManager`] runs for a session, but persisted
 /// through a [`WorkspaceCronStore`] instead of a session wire log, and
 /// independent of every session's lifecycle (A.1/V11: closing all the
 /// workspace's sessions never touches this table).
@@ -1227,7 +1227,7 @@ impl WorkspaceCronManager {
     /// Append one run record to a task (the executor's write face — 4a's
     /// skip records ride it too). Durable first, then in memory. Bounded
     /// retention (review M2): a task keeps at most
-    /// [`MAX_RUN_RECORDS_PER_TASK`] records — appends beyond the bound
+    /// `MAX_RUN_RECORDS_PER_TASK` records — appends beyond the bound
     /// drop the oldest.
     pub async fn append_run(&self, task_id: &str, record: RunRecord) {
         let (task_id, record_for_store) = (task_id.to_string(), record.clone());

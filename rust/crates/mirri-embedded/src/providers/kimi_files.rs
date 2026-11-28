@@ -56,7 +56,7 @@ pub struct UploadedVideo {
 /// A client for the Kimi files API (the OpenAI-style `files` endpoint the
 /// Moonshot backend serves).
 ///
-/// Constructed with the same endpoint inputs as [`KimiLlm`]: API key and
+/// Constructed with the same endpoint inputs as [`KimiLlm`](crate::providers::kimi::KimiLlm): API key and
 /// base URL (no trailing slash; `/v1/files` is joined onto it, requiring
 /// the base to carry the version segment).
 pub struct KimiFiles {

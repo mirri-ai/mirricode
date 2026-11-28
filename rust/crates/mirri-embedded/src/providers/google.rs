@@ -1,10 +1,10 @@
-//! [`GoogleLlm`] — a [`Llm`](mirri_core::Llm) adapter over the Google GenAI
+//! [`GoogleLlm`] — a [`Llm`] adapter over the Google GenAI
 //! (Gemini) `generateContentStream` API.
 //!
 //! The adapter owns the wire-format translation between the engine's
 //! canonical [`Message`]/[`ToolDefinition`] shapes and Google's request JSON
 //! (the TS reference: `packages/kosong/src/providers/google-genai.ts`);
-//! [`GoogleGenAIProvider`](mirri_kosong::GoogleGenAIProvider) owns the
+//! [`GoogleGenAIProvider`] owns the
 //! transport and SSE parsing.
 //!
 //! Mapping rules (Google's shape, not OpenAI's):

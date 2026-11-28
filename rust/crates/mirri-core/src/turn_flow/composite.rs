@@ -1,6 +1,6 @@
 //! `CompositeLoopHooks` — chains two [`LoopHooks`] implementations in sequence.
 //!
-//! `TurnFlow` uses this to run its internal [`TurnFlowHooks`] (compaction,
+//! `TurnFlow` uses this to run its internal [`TurnFlowHooks`](crate::turn_flow::hooks::TurnFlowHooks) (compaction,
 //! steering, injection, dedup, permissions) first and the user-configured
 //! [`ExternalHooksBridge`](crate::hook_engine::ExternalHooksBridge) second, so
 //! external command hooks fire at the same lifecycle points as the internal

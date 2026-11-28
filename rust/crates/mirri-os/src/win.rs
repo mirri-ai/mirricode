@@ -5,11 +5,11 @@
 //! spawned inside the shell) orphaned. This module provides the two-tier
 //! remedy:
 //!
-//! 1. [`JobHandle`] — a Job Object configured with
+//! 1. `JobHandle` — a Job Object configured with
 //!    `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`; when the handle is closed (or
-//!    [`JobHandle::terminate`] is called), the kernel terminates every
+//!    `JobHandle::terminate` is called), the kernel terminates every
 //!    process still assigned to the job, grandchildren included.
-//! 2. [`kill_process_tree`] — the fallback when job assignment failed:
+//! 2. `kill_process_tree` — the fallback when job assignment failed:
 //!    snapshot the process table, resolve the descendant tree via
 //!    [`collect_descendants`], and terminate each process.
 //!

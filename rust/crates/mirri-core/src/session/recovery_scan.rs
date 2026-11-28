@@ -112,7 +112,7 @@ pub async fn scan_interrupted_closure(
 /// wait-on-user exclusion). Each used to be its own full read of the
 /// file — three parses of every session log at startup — so the arms now
 /// share one [`migrate_records_in_memory`] read and one forward walk
-/// ([`scan_tail`]); the per-arm predicates are unchanged.
+/// (`scan_tail`); the per-arm predicates are unchanged.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecoverySummary {
     /// The dangling-turn arm (the [`OpenTurnScan`] the abnormal arm's

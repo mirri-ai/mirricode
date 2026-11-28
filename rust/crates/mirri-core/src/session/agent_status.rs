@@ -101,7 +101,7 @@ pub fn phase_from_activity(state: &AgentActivityState) -> AgentPhase {
 }
 
 /// The `event.agent.status.updated` emitter (CR4) — one per agent,
-/// attached to the agent's [`ActivityTracker`] by the host that owns the
+/// attached to the agent's [`ActivityTracker`](crate::turn_flow::activity::ActivityTracker) by the host that owns the
 /// scopes (the embedded message dispatch for the main agent, the
 /// subagent host at spawn/resume for members).
 ///
@@ -127,7 +127,7 @@ pub fn phase_from_activity(state: &AgentActivityState) -> AgentPhase {
 ///
 /// The publisher has no lifecycle of its own; the suppression contract
 /// lives one level up in
-/// [`ActivityTracker::publish_status`](crate::turn_flow::activity::ActivityTracker::publish_status),
+/// `ActivityTracker::publish_status`,
 /// which skips publication entirely for a disposed view (a disposed view
 /// keeps its turn — publishing its phase would report a stale agent).
 pub struct AgentStatusPublisher {

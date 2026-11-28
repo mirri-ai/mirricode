@@ -5,7 +5,7 @@
 //!
 //! - upload takes `multipart/form-data` with a `file` part plus optional
 //!   `name` / `expires_in_sec` fields, and answers the `{code, msg, data,
-//!   request_id}` envelope carrying the [`FileMeta`](mirri_embedded::FileMeta)
+//!   request_id}` envelope carrying the `FileMeta`
 //!   shape (snake_case, the TS `WireFileMeta`). The body is consumed as a
 //!   stream and the payload written straight to the store's blob file —
 //!   the upload's memory profile is bounded by the chunk cadence, not the

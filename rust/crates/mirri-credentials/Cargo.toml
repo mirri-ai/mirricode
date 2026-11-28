@@ -2,6 +2,8 @@
 name = "mirri-credentials"
 edition.workspace = true
 version.workspace = true
+# 内部 crate：从不发布（check-dep-versions 门禁要求）
+publish = false
 license.workspace = true
 description = "Provider credential store — the single durable home for provider API keys (plaintext JSON with per-entry encoding declaration)."
 
@@ -18,3 +20,6 @@ mirri-core = { path = "../mirri-core" }
 [dev-dependencies]
 mirri-test-support = { path = "../mirri-test-support" }
 tempfile = "3"
+
+[lints]
+workspace = true

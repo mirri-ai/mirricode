@@ -695,10 +695,10 @@ impl SessionIndex {
         Ok(())
     }
 
-    /// Apply one field-level [`MetadataPatch`] directly — ADR-006 裁决 4's
+    /// Apply one field-level [`MetadataPatch`](mirri_core::session::metadata_port::MetadataPatch) directly — ADR-006 裁决 4's
     /// narrowing face for the embedded write-throughs that hold the index
     /// but not the port. The patch compiles to the same INSERT … ON
-    /// CONFLICT statement [`SessionIndexPort::apply`] builds (an absent row
+    /// CONFLICT statement `SessionIndexPort::apply` builds (an absent row
     /// inserts with the untouched columns defaulted; an existing row SETs
     /// exactly the touched columns — a concurrent writer's disjoint field
     /// survives).

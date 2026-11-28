@@ -22,10 +22,10 @@
 //!   with skip-and-collect semantics and replaces the [`ProfileManager`]
 //!   registrations with the current good set — per file, a profile that no
 //!   longer parses keeps its last known good registration (an intentional
-//!   divergence from the TS loader's re-discovery; see [`reload_profiles`]
+//!   divergence from the TS loader's re-discovery; see `reload_profiles`
 //!   for the adjudication), so a broken save cannot unregister a working
 //!   profile, while deleted files drop out and the built-ins always
-//!   survive (see [`reload_profiles`]).
+//!   survive (see `reload_profiles`).
 //! - **config.toml** (Fix 11C + G-12): watches `config.toml`. On change it
 //!   re-parses the file and hot-reloads every reloadable section: the shared
 //!   [`ServerConfig`] snapshot is swapped (providers/models, thinking,
@@ -149,7 +149,7 @@ pub struct ConfigHotReloadInputs {
     pub engine: Arc<HookEngine>,
     /// The shared server configuration snapshot. On a successful reload its
     /// value is swapped so every reader (e.g. `config.get` wire shape, the
-    /// embedded server's [`ConfigModelCatalog`], future domains) observes the
+    /// embedded server's [`ConfigModelCatalog`](mirri_embedded::model_catalog::ConfigModelCatalog), future domains) observes the
     /// new providers/models/thinking/permission/loop control/yolo/plan mode.
     /// `experimental` flags are preserved from the previous value — they are
     /// restart-only by design.

@@ -2,8 +2,8 @@
 //!
 //! Executes a PowerShell command through the PowerShell interpreter
 //! (`pwsh.exe` preferred, `powershell.exe` — Windows PowerShell 5.1 — as the
-//! fallback) via the [`OsProcess`] abstraction, reusing the Bash tool's
-//! execution skeleton ([`bash::run_external_command`]): closed stdin,
+//! fallback) via the [`OsProcess`](mirri_os::process::OsProcess) abstraction, reusing the Bash tool's
+//! execution skeleton (`bash::run_external_command`): closed stdin,
 //! concurrent stdout/stderr pumps, the Bash foreground timeout semantics,
 //! and turn-cancel kills.
 //!

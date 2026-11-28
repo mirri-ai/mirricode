@@ -62,13 +62,28 @@ pub struct TestServer {
     _tmp: TempDir,
 }
 
+/// The knob set for [`TestServer::start_with_parts`] — named parts instead
+/// of eight positional arguments, so each call site spells the one knob it
+/// changes and `..Default::default()` the rest.
+#[derive(Default)]
+struct StartParts {
+    auth_token: Option<String>,
+    llm_factory: Option<Arc<dyn LlmFactory>>,
+    heartbeat_interval: Option<Duration>,
+    with_ipc: bool,
+    with_files_dir: bool,
+    home_dir: Option<PathBuf>,
+    state_config: Option<Arc<RwLock<ServerConfig>>>,
+    turn_stall_timeouts: Option<(Duration, Duration)>,
+}
+
 #[allow(dead_code)]
 impl TestServer {
     /// Boot a server against a temp-dir persistence root, without an LLM
     /// provider factory (the `message.send` engine loop stays disabled) and
     /// without authentication (open mode).
     pub async fn start() -> Self {
-        Self::start_with_parts(None, None, None, false, false, None, None, None).await
+        Self::start_with_parts(StartParts::default()).await
     }
 
     /// Boot a server against a temp-dir persistence root, with an optional
@@ -76,7 +91,7 @@ impl TestServer {
     /// factory here; tests that verify the no-provider error path use
     /// [`start`](Self::start).
     pub async fn start_with_llm_factory(llm_factory: Option<Arc<dyn LlmFactory>>) -> Self {
-        Self::start_with_parts(None, llm_factory, None, false, false, None, None, None).await
+        Self::start_with_parts(StartParts { llm_factory, ..Default::default() }).await
     }
 
     /// Boot a server against a temp-dir persistence root, with an LLM
@@ -88,16 +103,11 @@ impl TestServer {
         stall: Duration,
         backstop: Duration,
     ) -> Self {
-        Self::start_with_parts(
-            None,
+        Self::start_with_parts(StartParts {
             llm_factory,
-            None,
-            false,
-            false,
-            None,
-            None,
-            Some((stall, backstop)),
-        )
+            turn_stall_timeouts: Some((stall, backstop)),
+            ..Default::default()
+        })
         .await
     }
 
@@ -105,27 +115,34 @@ impl TestServer {
     /// every HTTP route except the public `/api/v1/healthz` and `/api/v1/meta`
     /// probes, without an LLM provider factory.
     pub async fn start_with_auth(auth_token: impl Into<String>) -> Self {
-        Self::start_with_parts(Some(auth_token.into()), None, None, false, false, None, None, None)
-            .await
+        Self::start_with_parts(StartParts {
+            auth_token: Some(auth_token.into()),
+            ..Default::default()
+        })
+        .await
     }
 
     /// Boot an open-mode server whose `/api/v1/rpc` endpoint heartbeats at
     /// the given interval (instead of the 15s default), so heartbeat tests
     /// run in milliseconds.
     pub async fn start_with_heartbeat_interval(interval: Duration) -> Self {
-        Self::start_with_parts(None, None, Some(interval), false, false, None, None, None).await
+        Self::start_with_parts(StartParts {
+            heartbeat_interval: Some(interval),
+            ..Default::default()
+        })
+        .await
     }
 
     /// Boot an open-mode server that also serves line-delimited JSON-RPC 2.0
     /// over a Unix domain socket, for the IPC transport tests.
     pub async fn start_with_ipc() -> Self {
-        Self::start_with_parts(None, None, None, true, false, None, None, None).await
+        Self::start_with_parts(StartParts { with_ipc: true, ..Default::default() }).await
     }
 
     /// Boot an open-mode server whose files store (and engine files root)
     /// live in a temp dir, for the files REST tests.
     pub async fn start_with_files_dir() -> Self {
-        Self::start_with_parts(None, None, None, false, true, None, None, None).await
+        Self::start_with_parts(StartParts { with_files_dir: true, ..Default::default() }).await
     }
 
     /// Boot an open-mode server whose engine roots its Mirri home in the
@@ -134,7 +151,11 @@ impl TestServer {
     /// a second server over the same home observes the persisted state (the
     /// restart-persistence tests).
     pub async fn start_with_home_dir(home_dir: PathBuf) -> Self {
-        Self::start_with_parts(None, None, None, false, false, Some(home_dir), None, None).await
+        Self::start_with_parts(StartParts {
+            home_dir: Some(home_dir),
+            ..Default::default()
+        })
+        .await
     }
 
     /// Boot an open-mode server whose engine is the caller's: HTTP/WS on an
@@ -246,7 +267,11 @@ impl TestServer {
     /// config snapshot (wired into the `session.status` model-window read),
     /// for the status tests that assert config-sourced context ceilings.
     pub async fn start_with_state_config(state_config: Arc<RwLock<ServerConfig>>) -> Self {
-        Self::start_with_parts(None, None, None, false, false, None, Some(state_config), None).await
+        Self::start_with_parts(StartParts {
+            state_config: Some(state_config),
+            ..Default::default()
+        })
+        .await
     }
 
     /// Shared bootstrap for every [`TestServer`] variant: builds the engine
@@ -258,18 +283,17 @@ impl TestServer {
     /// server-side wiring: no profile manager (no Agent/AgentSwarm tools), no
     /// web-search / fetch-url providers, and the factory (or `None`) the
     /// caller requested.
-    #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::fn_params_excessive_bools)]
-    async fn start_with_parts(
-        auth_token: Option<String>,
-        llm_factory: Option<Arc<dyn LlmFactory>>,
-        heartbeat_interval: Option<Duration>,
-        with_ipc: bool,
-        with_files_dir: bool,
-        home_dir: Option<PathBuf>,
-        state_config: Option<Arc<RwLock<ServerConfig>>>,
-        turn_stall_timeouts: Option<(Duration, Duration)>,
-    ) -> Self {
+    async fn start_with_parts(parts: StartParts) -> Self {
+        let StartParts {
+            auth_token,
+            llm_factory,
+            heartbeat_interval,
+            with_ipc,
+            with_files_dir,
+            home_dir,
+            state_config,
+            turn_stall_timeouts,
+        } = parts;
         let tmp = tempfile::tempdir().expect("create temp dir");
         let app = AppScope::new(AppScopeConfig::default());
         let workspace = app

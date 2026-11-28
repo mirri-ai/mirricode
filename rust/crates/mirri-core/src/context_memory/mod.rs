@@ -6,7 +6,7 @@
 //! except at the tail.**
 //!
 //! When the tail is unresolved, `pending_tool_result_ids` is exactly the set
-//! of missing tool result ids for that tail exchange; [`append_message`]
+//! of missing tool result ids for that tail exchange; `append_message`
 //! keeps later messages in `deferred_messages` until those ids are resolved.
 //!
 //! Both `history` and `deferred_messages` are capped
@@ -114,7 +114,7 @@ impl LoopEvent {
     ///
     /// The shapes mirror the TypeScript kernel's loop events exactly (the
     /// step id travels as `uuid`), so a log written by this kernel replays
-    /// identically through [`crate::session::replay::parse_loop_event`] and
+    /// identically through `crate::session::replay::parse_loop_event` and
     /// is interoperable with the TS kernel's own restore path.
     pub fn to_wire_value(&self) -> serde_json::Value {
         use serde_json::json;
@@ -435,7 +435,7 @@ impl ContextMemory {
     }
 
     /// Arm the latch: this turn's current tool batch is banked (see
-    /// [`Self::tool_batch_banked`] for when this must and must not be set).
+    /// `Self::tool_batch_banked` for when this must and must not be set).
     pub fn mark_tool_batch_banked(&mut self) {
         self.tool_batch_banked = true;
     }
@@ -513,7 +513,7 @@ impl ContextMemory {
 
     /// General append — deferred if an open tool exchange exists.
     ///
-    /// When the deferred buffer is at [`max_deferred_messages`](Self::max_deferred_messages),
+    /// When the deferred buffer is at `max_deferred_messages`,
     /// the message is rejected with a `tracing::warn!` instead of buffered.
     pub fn append_message(&mut self, msg: ContextMessage) {
         if self.has_open_tool_exchange() {
@@ -716,7 +716,7 @@ impl ContextMemory {
     /// Synthesize error results for all pending tool call IDs.
     ///
     /// Closes the open exchange by pushing a tool message with
-    /// [`TOOL_INTERRUPTED_ON_RESUME_OUTPUT`] for each pending id. Called at
+    /// `TOOL_INTERRUPTED_ON_RESUME_OUTPUT` for each pending id. Called at
     /// every replayed step boundary and at end-of-resume.
     pub fn close_pending_tool_results(&mut self) {
         if self.pending_tool_result_ids.is_empty() {

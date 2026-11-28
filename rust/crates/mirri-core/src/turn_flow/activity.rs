@@ -4,8 +4,8 @@
 //! is a per-agent, read-only, event-folded read model that owns no
 //! authoritative state. This module mirrors that positioning for the rust
 //! engine: the tracker holds one shared [`AgentActivityView`] per agent and
-//! folds it from the engine's own observation points — the [`LoopHooks`]
-//! surface (`TurnFlowHooks`), the turn lifecycle in [`TurnFlow`], and the
+//! folds it from the engine's own observation points — the [`LoopHooks`](crate::hooks::LoopHooks)
+//! surface (`TurnFlowHooks`), the turn lifecycle in [`TurnFlow`](crate::turn_flow::TurnFlow), and the
 //! loop's live events (`StepRetrying`, `TurnInterrupted`). The hook points
 //! are the fact source; the semantics are equivalent to the TS bus fold.
 //!

@@ -308,7 +308,7 @@ impl AgentBlobService {
     /// Read a blob from disk (or cache) by its hex hash.
     ///
     /// The hash alone names no extension, so every historical spelling is
-    /// probed (see [`AgentBlobService::blob_candidate_paths`]); callers
+    /// probed (see `AgentBlobService::blob_candidate_paths`); callers
     /// that know the mime type get the preferred extension first via
     /// [`AgentBlobService::load_blob_ref_url`].
     pub fn read_blob(&self, hash: &str) -> Option<Vec<u8>> {

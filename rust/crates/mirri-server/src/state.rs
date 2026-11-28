@@ -45,7 +45,7 @@ pub struct ServerState {
     pub(crate) session_routing: Arc<dyn crate::rpc::SessionRouting>,
     /// Registry of the transport-owned RPC handlers shared by HTTP, WS, and
     /// IPC dispatch. Engine-domain methods are not registered here — they
-    /// fall through to [`Self::engine`] via [`Self::dispatch`] when (and only
+    /// fall through to `Self::engine` via [`Self::dispatch`] when (and only
     /// when) [`mirri_proto::rpc`] marks them as served on the serve wire.
     pub rpc_registry: Arc<crate::rpc::RpcRegistry>,
     /// The engine behind the server: every method the transport registry
@@ -269,7 +269,7 @@ impl ServerState {
     }
 
     /// Route every session-addressing transport-owned handler and WS
-    /// subscription through an explicit [`SessionRouting`]
+    /// subscription through an explicit [`SessionRouting`](crate::rpc::SessionRouting)
     /// implementation (the composition root's registry-backed routing, W3):
     /// a session of a non-default workspace resolves on its own runtime
     /// (active table → index → bucket probe → not-found — never a silent

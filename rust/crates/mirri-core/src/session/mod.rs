@@ -1,7 +1,7 @@
 //! Session lifecycle management — create, resume, fork, close, list.
 //!
 //! This module provides the session management layer that sits above the
-//! scope hierarchy ([`WorkspaceScope`] → [`SessionScope`] → [`AgentScope`]).
+//! scope hierarchy ([`WorkspaceScope`](crate::scope::workspace_scope::WorkspaceScope) → [`SessionScope`](crate::scope::session_scope::SessionScope) → [`AgentScope`](crate::scope::agent_scope::AgentScope)).
 //!
 //! ## Architecture
 //!
@@ -28,7 +28,7 @@
 //! - [`manager`] — [`SessionManager`] for session-level lifecycle.
 //! - [`agent_lifecycle`] — [`AgentLifecycle`] for agent-level lifecycle.
 //! - [`persistence`] — [`SessionPersistence`] for on-disk state.
-//! - [`replay`] — wire-log replay (state folding + [`ContextMemory`]
+//! - `replay` — wire-log replay (state folding + [`ContextMemory`](crate::context_memory::ContextMemory)
 //!   reconstruction) used by session resume.
 //! - [`events`] — [`EventBus`] broadcast event bus and [`SessionEvent`]s.
 //! - [`gates`] — [`ApprovalGate`] / [`QuestionGate`] for human-in-the-loop

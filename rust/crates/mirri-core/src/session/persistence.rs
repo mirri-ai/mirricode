@@ -7,7 +7,7 @@
 //!   [`mirri_persistence::AtomicDocument`].
 //! - `wire.jsonl` — the append-only wire op log, managed by
 //!   [`mirri_persistence::JsonlAppendLog`].
-//! - `snapshot.json` — optional [`AgentState`] checkpoint written on session
+//! - `snapshot.json` — optional [`AgentState`](mirri_proto::state::AgentState) checkpoint written on session
 //!   close (via [`mirri_persistence::SnapshotStore`]) so a later resume can
 //!   replay the wire log from the checkpoint instead of from the beginning.
 //!
@@ -1143,7 +1143,7 @@ impl SessionPersistence {
     /// Read a session's TS `agents` manifest from its `state.json` (F5).
     ///
     /// The `agents` key is a TS-kernel-only field the Rust kernel
-    /// preserves but never interprets (see [`PersistedSessionMetadata`]).
+    /// preserves but never interprets (see `PersistedSessionMetadata`).
     /// The fork pipeline uses this to carry the manifest across a fork:
     /// the returned value is the raw JSON the source recorded — `None`
     /// when the source has no manifest (the fork then mints none either).

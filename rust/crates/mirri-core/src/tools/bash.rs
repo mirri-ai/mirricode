@@ -1,7 +1,7 @@
 //! `BashTool` — the model's shell command runner.
 //!
 //! Executes a command through the shell (`sh -c` on Unix, `cmd /C` on
-//! Windows) via the [`OsProcess`] abstraction. The command runs in the
+//! Windows) via the [`OsProcess`](mirri_os::process::OsProcess) abstraction. The command runs in the
 //! session's working directory unless `cwd` is given, and is capped by an
 //! optional timeout (seconds; foreground default 60 / max 300 — clamped;
 //! background default 600 / max 86400 — over-cap rejected). A foreground

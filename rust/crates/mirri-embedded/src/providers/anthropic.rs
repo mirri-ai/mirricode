@@ -1,9 +1,9 @@
-//! [`AnthropicLlm`] — a [`Llm`](mirri_core::Llm) adapter over the Anthropic
+//! [`AnthropicLlm`] — a [`Llm`] adapter over the Anthropic
 //! Messages API.
 //!
 //! The adapter owns the wire-format translation between the engine's
 //! canonical [`Message`]/[`ToolDefinition`] shapes and Anthropic's request
-//! JSON; [`AnthropicProvider`](mirri_kosong::AnthropicProvider) owns the
+//! JSON; [`AnthropicProvider`] owns the
 //! transport and SSE parsing.
 
 use std::future::Future;

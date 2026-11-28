@@ -10,15 +10,15 @@
 //!    await point, so the std lock is safe in both sync and async callers —
 //!    it is just never held across an await);
 //! 2. the rescan itself replays the discovery sequence onto a **scratch**
-//!    [`SkillCatalog`] and swaps it in atomically
-//!    ([`SkillCatalog::replace_all`] — bootstrap's
+//!    [`SkillCatalog`](mirri_core::skill::SkillCatalog) and swaps it in atomically
+//!    (`SkillCatalog::replace_all` — bootstrap's
 //!    `apply_skill_discovery`, re-parameterized to build off to the side),
 //!    so readers never observe the clear-then-discover window;
 //! 3. the pre/post snapshots gate the notification through
 //!    [`diff_skill_catalogs`]: an empty diff means no event, no session
 //!    pending — the rescan itself still ran (config semantics unchanged);
 //!    a non-empty diff parks the refresh signal on every live session
-//!    ([`SessionScope::mark_skill_catalog_refreshed`] — the interactive
+//!    (`SessionScope::mark_skill_catalog_refreshed` — the interactive
 //!    main agent's turn flow flushes it into a next-turn system-reminder)
 //!    and broadcasts a workspace-level change event on the
 //!    [`tokio::sync::broadcast`] channel (the `mcp_pool_events` precedent

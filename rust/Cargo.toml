@@ -28,6 +28,33 @@ edition = "2024"
 version = "3.5.0"
 license = "Apache-2.0"
 
+# 全 workspace 的 lint 基线（crate 侧统一 `[lints] workspace = true` 继承）。
+# 约束：**只登记在当前代码上实测为 0 告警的规则**——否则等于把存量债务换个
+# 名义记成“已开启”。新增规则前先跑
+#   cargo clippy --workspace --all-targets --all-features -- -D <lint>
+# 确认干净，再加进这里。
+[workspace.lints.rust]
+# 2024 edition 下 unsafe fn 体内的 unsafe 操作必须显式成块，否则后续安全审计
+# 无法逐块判定（当前代码已全部合规）。
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+# dbg!/todo! 是提交前的漏网标记，不允许进主干（当前代码零命中）。
+dbg_macro = "deny"
+todo = "deny"
+
+[workspace.lints.rustdoc]
+# rustdoc 面此前从未进过门禁（plan 2026-11-28-warning-debt-cleanup B3）。
+# 存量（288 条：124 未解析链接 / 119 公开文档指向私有项 / 34 冗余显式目标 /
+# 7 HTML 与反引号 / 4 同名歧义）已清零，升 deny 防止回流。
+# 注意：链接跨 crate 指向**非依赖方**的项时（如 mirri-proto 的文档提到
+# mirri-core 的类型）在依赖方向上不可能解析，这类一律写成代码片断而非链接。
+broken_intra_doc_links = "deny"
+redundant_explicit_links = "deny"
+invalid_html_tags = "deny"
+unescaped_backticks = "deny"
+missing_crate_level_docs = "deny"
+
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -37,7 +64,13 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tracing-appender = "0.2"
 reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls", "blocking", "charset", "http2", "system-proxy", "multipart", "form"] }
-sha2 = "0.10"
+sha2 = "0.11"
+# B2（plan 2026-11-28-warning-debt-cleanup）：base64 / toml / getrandom 集中为
+# workspace pin。这三条此前被各 crate 各写一遍（0.22 / 0.8 / 0.2 与 0.3 并存），
+# 是重复代数的直接来源；集中后升级只动这一处。
+base64 = "0.23"
+toml = "1"
+getrandom = "0.3"
 chrono = { version = "0.4", features = ["serde"] }
 # B5 (DEC-3): cron timezone semantics. jiff replaces chrono-tz (unmaintained,
 # RUSTSEC-2026-0555) at the cron boundary; the main time types stay chrono.

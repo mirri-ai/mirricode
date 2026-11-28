@@ -1,6 +1,8 @@
 [package]
 name = "mirri-acp"
 version.workspace = true
+# 内部 crate：从不发布（check-dep-versions 门禁要求）
+publish = false
 license.workspace = true
 edition.workspace = true
 
@@ -64,3 +66,6 @@ wiremock = "0.6"
 # The desktop runtime sharing e2e (design 14 Task 8): the real in-process
 # `mirri-server` the probe connects to.
 mirri-server = { path = "../mirri-server" }
+
+[lints]
+workspace = true

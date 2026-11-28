@@ -2,6 +2,8 @@
 name = "mirri-cli"
 edition.workspace = true
 version.workspace = true
+# 内部 crate：从不发布（check-dep-versions 门禁要求）
+publish = false
 license.workspace = true
 
 [[bin]]
@@ -43,3 +45,6 @@ rpassword = "7"
 [dev-dependencies]
 mirri-test-support = { path = "../mirri-test-support" }
 tempfile = "3"
+
+[lints]
+workspace = true

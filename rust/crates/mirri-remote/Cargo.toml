@@ -2,6 +2,8 @@
 name = "mirri-remote"
 edition.workspace = true
 version.workspace = true
+# 内部 crate：从不发布（check-dep-versions 门禁要求）
+publish = false
 license.workspace = true
 
 [dependencies]
@@ -24,3 +26,6 @@ mirri-server = { path = "../mirri-server" }
 mirri-test-harness = { path = "../mirri-test-harness" }
 tempfile = "3"
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
+
+[lints]
+workspace = true

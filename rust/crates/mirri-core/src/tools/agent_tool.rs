@@ -6,7 +6,7 @@
 //!
 //! The actual subagent lifecycle (creating an `AgentScope`, building a
 //! `TurnFlow`, running `run_one_turn`) is delegated to the host layer via
-//! the [`SubagentHost`](crate::subagent::SubagentHost) trait.
+//! the [`SubagentHost`] trait.
 
 use std::future::Future;
 use std::sync::Arc;

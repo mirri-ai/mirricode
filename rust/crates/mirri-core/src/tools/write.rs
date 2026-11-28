@@ -1,6 +1,6 @@
 //! `WriteTool` — write (or overwrite) a file's contents.
 //!
-//! Uses the [`FileSystem`] abstraction, which creates parent directories as
+//! Uses the [`FileSystem`](mirri_os::fs::FileSystem) abstraction, which creates parent directories as
 //! needed. The file is written as UTF-8 text.
 
 use std::path::Path;

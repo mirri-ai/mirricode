@@ -5,11 +5,11 @@
 //! two pure, zero-IO building blocks of that pipeline (design 12 §3.2 /
 //! §3.3, ADR-F1):
 //!
-//! - [`truncate_ops_at_turn`]: cut the op stream right after the target
+//! - `truncate_ops_at_turn`: cut the op stream right after the target
 //!   turn's `turn.ended` record, dropping everything that follows —
 //!   stray cross-turn records and any trailing open (crashed / still
 //!   active) turn bracket alike.
-//! - [`filter_forked_ops`]: apply the fork filter table to the truncated
+//! - `filter_forked_ops`: apply the fork filter table to the truncated
 //!   stream so the forked session does not inherit source-only state:
 //!   cron registrations (`cron.add` / `cron.delete` / `cron.cursor`) and
 //!   historical `forked` markers are dropped, and `goal.update` records

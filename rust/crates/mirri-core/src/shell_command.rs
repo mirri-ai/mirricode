@@ -35,7 +35,7 @@
 //!
 //! Process/IO notes: the runner spawns real child processes through
 //! `mirri-os` and drives its detached continuation on `tokio::spawn`, the
-//! same in-crate precedent [`TaskManager::spawn`] and
+//! same in-crate precedent `TaskManager::spawn` and
 //! [`crate::terminal_pool::TerminalPool`] already set (the zero-IO freeze
 //! is adjudicated pending, ROADMAP §4.5 C).
 

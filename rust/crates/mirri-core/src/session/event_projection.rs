@@ -131,7 +131,7 @@ pub struct WorkspaceSnapshot {
 
 /// A server-scoped lifecycle event — a session or workspace lifecycle change
 /// that is not session *activity*. [`ServerEvent::SessionCreated`] is emitted
-/// by the [`EmbeddedServer`](crate::EmbeddedServer) when a session comes into
+/// by the `EmbeddedServer` when a session comes into
 /// existence (the shared create seam: the `session.create` RPC, the fork and
 /// child paths, and the scheduled-task run spawner), and the workspace
 /// variants after a registry mutation lands. Every variant is broadcast to

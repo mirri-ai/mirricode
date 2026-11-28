@@ -286,7 +286,7 @@ pub struct GithubInstallCapture {
 /// - **Local**: copies the source directory tree into `target_dir`.
 /// - **Github**: runs `git clone` (with optional `--branch`/checkout) into
 ///   `target_dir`, then records `git rev-parse HEAD` and the resolved ref
-///   kind (see [`install_github`]).
+///   kind (see `install_github`).
 /// - **Zip**: downloads the archive into memory (the TS `downloadZip`) and
 ///   extracts it through the in-memory [`extract_zip`] (the TS `extractZip`,
 ///   item A3): every entry is guarded against path escape, and the returned
@@ -553,8 +553,8 @@ pub async fn download_zip(url: &str) -> PluginResult<Vec<u8>> {
 ///   text `Path traversal detected in zip entry: <name>`;
 /// - entries whose name ends in `/` create directories recursively;
 /// - files materialize under their parent directory and then restore the
-///   entry's unix permission bits (`mode & 0o777` from `externalFileAttributes
-///   >>> 16`, zero meaning "leave default");
+///   entry's unix permission bits (`mode & 0o777` from
+///   `externalFileAttributes >>> 16`), zero meaning "leave default");
 /// - symlink entries (unix mode with the `S_IFLNK` type bit) are **written as
 ///   regular files** holding the link-target bytes — exactly what the TS
 ///   yauzl flow produces (yauzl has no symlink concept, so the archive never

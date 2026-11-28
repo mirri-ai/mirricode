@@ -83,7 +83,7 @@ impl ServerConfig {
     /// [`strip_env_model_config`](Self::strip_env_model_config)) before
     /// serializing so the env overlay is never persisted to disk.
     ///
-    /// See [`write_config_file_atomically`] for the write protocol (temp
+    /// See `write_config_file_atomically` for the write protocol (temp
     /// file + fsync + rename, mode 0o600).
     pub fn save_to(&self, path: &Path) -> EngineResult<()> {
         let mut clone = self.clone();
@@ -187,10 +187,10 @@ impl ServerConfig {
     }
 
     /// Write the raw TOML document verbatim to `path`, atomically and durably
-    /// (see [`write_config_file_atomically`]).
+    /// (see `write_config_file_atomically`).
     ///
     /// The record-oriented services persist through this (not
-    /// [`save_to`], whose struct serialization would drop unmodeled keys).
+    /// `save_to`, whose struct serialization would drop unmodeled keys).
     /// The document must be env-free — callers load with
     /// [`ServerConfig::load_without_env`] first, so nothing env-synthesized
     /// can leak to disk.

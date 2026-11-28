@@ -66,7 +66,7 @@ pub fn now_ms() -> u64 {
 ///
 /// Backs `interaction.isRecentlyResolved`: every successful
 /// resolve/answer/dismiss records the request id here, and the ring forgets
-/// the oldest entry once it holds [`ResolvedRing::CAPACITY`] ids — a
+/// the oldest entry once it holds `ResolvedRing::CAPACITY` ids — a
 /// session-long "recently" window with a hard memory bound.
 ///
 /// The ring ALSO remembers the verbatim texts of recently DISMISSED
@@ -384,7 +384,7 @@ impl ApprovalGate {
         self.register_with_resume_notify(snapshot, None)
     }
 
-    /// [`register`], with a decision-side wake callback: `resolve` invokes
+    /// `register`, with a decision-side wake callback: `resolve` invokes
     /// it (after the decision is delivered) so listeners that are not the
     /// asker's own flow — the swarm scheduler's parked member — observe the
     /// resolution without polling the asker.

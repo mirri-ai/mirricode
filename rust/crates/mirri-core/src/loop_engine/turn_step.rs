@@ -88,7 +88,7 @@ pub struct TurnStepDeps<'a> {
     pub turn_abort_guard: Option<TurnAbortGuard>,
     /// The fork chain's cache root id (the provider prompt-cache routing
     /// key), threaded from the turn flow. Rides every step's
-    /// [`LlmChatParams`](crate::llm::LlmChatParams) so the provider's
+    /// [`LlmChatParams`] so the provider's
     /// request carries the session's cache lineage. `None` omits it.
     pub cache_root_id: Option<String>,
     /// The turn's ADR-006 wait registry: the step's await points register

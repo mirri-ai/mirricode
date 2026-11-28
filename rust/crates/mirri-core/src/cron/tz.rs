@@ -78,7 +78,7 @@ impl CronTimezone {
 
 /// The wall-clock reading of `instant` on `tz`'s calendar (the engine's
 /// `chrono` currency converted at the cron boundary). Borrows the zone, the
-/// same shape as the reverse mapping [`crate::cron::to_instant`].
+/// same shape as the reverse mapping `crate::cron::to_instant`.
 pub fn to_local_datetime(
     instant: chrono::DateTime<chrono::Utc>,
     tz: &jiff::tz::TimeZone,

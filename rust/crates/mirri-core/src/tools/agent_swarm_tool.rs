@@ -111,7 +111,7 @@ impl AgentSwarmTool {
         }
     }
 
-    /// Track every launched member under the session's [`TaskManager`] so
+    /// Track every launched member under the session's [`TaskManager`](crate::task::TaskManager) so
     /// `task.list` observes the batch and `task.cancel` / `task.stop` can
     /// stop one member without touching the rest (US5.1).
     pub fn with_task_tracking(
@@ -658,6 +658,12 @@ fn xml_escape(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    // clippy::await_holding_lock is allowed test-mod-wide: every hit here is
+    // the ENV_LOCK (std Mutex) serializing env-var access across the whole
+    // test — each `#[tokio::test]` runs on its own current-thread runtime
+    // thread, so a waiter blocks its own thread while the holder finishes:
+    // bounded serialization, no deadlock (suite precedent).
+    #![allow(clippy::await_holding_lock)]
     use super::*;
     use crate::cancel::CancelToken;
     use crate::error::EngineResult;
@@ -1329,7 +1335,6 @@ mod tests {
     /// "not_started" — and the tool result is NOT an error (TS v2 never
     /// sets isError on the swarm result).
     #[tokio::test(start_paused = true)]
-    #[allow(clippy::await_holding_lock)] // ENV_LOCK serializes env-var access across the whole test
     async fn should_distinguish_aborted_and_not_started_members_in_the_result_xml() {
         // The env-override tests mutate the swarm env spellings under
         // ENV_LOCK; this test resolves the cap at call time, so it must take
@@ -1751,7 +1756,6 @@ mod tests {
     /// Then it is rejected naming the default cap of 3 — and exactly 3
     /// still runs (the default was lowered from the TS-parity 128).
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)] // ENV_LOCK serializes env-var access across the whole test
     async fn should_reject_a_swarm_above_the_default_item_cap_of_three() {
         let _env = mirri_test_support::env::lock();
         let mut guard = EnvGuard::new();
@@ -1772,7 +1776,6 @@ mod tests {
     /// Given MIRRI_AGENT_SWARM_MAX_ITEMS=10, When 10 items are sent, Then the
     /// swarm runs — and 11 is rejected against the same raised cap.
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)] // ENV_LOCK serializes env-var access across the whole test
     async fn should_raise_the_item_cap_when_the_env_override_is_set() {
         let _env = mirri_test_support::env::lock();
         let mut guard = EnvGuard::new();
@@ -1793,7 +1796,6 @@ mod tests {
     /// Given the TS-spelling alias MIRRICODE_AGENT_SWARM_MAX_ITEMS=6, When
     /// the cap is resolved, Then it applies exactly like the primary name.
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)] // ENV_LOCK serializes env-var access across the whole test
     async fn should_honor_the_ts_env_alias_when_overriding_the_item_cap() {
         let _env = mirri_test_support::env::lock();
         let mut guard = EnvGuard::new();
@@ -1814,7 +1816,6 @@ mod tests {
     /// Given a `[subagent] maxSwarmItems` config value and no env override,
     /// When the cap is resolved, Then the config value applies.
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)] // ENV_LOCK serializes env-var access across the whole test
     async fn should_use_the_configured_max_swarm_items_when_no_env_override_is_set() {
         let _env = mirri_test_support::env::lock();
         let mut guard = EnvGuard::new();
@@ -1842,7 +1843,6 @@ mod tests {
     /// Given both an env override and a configured cap, When the cap is
     /// resolved, Then the env wins (env > config file > default).
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)] // ENV_LOCK serializes env-var access across the whole test
     async fn should_prefer_the_env_override_over_the_configured_item_cap() {
         let _env = mirri_test_support::env::lock();
         let mut guard = EnvGuard::new();
@@ -1870,7 +1870,6 @@ mod tests {
     /// override is ignored (fail-soft, SDR-B3-01 semantics) and the config
     /// value — or the default of 3 — applies instead.
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)] // ENV_LOCK serializes env-var access across the whole test
     async fn should_fall_back_to_config_or_default_when_the_env_value_is_invalid() {
         let _env = mirri_test_support::env::lock();
         let mut guard = EnvGuard::new();
@@ -1907,7 +1906,6 @@ mod tests {
     /// old default, Then it runs — `0` means unlimited (mirrors
     /// `[subagent] maxNestingDepth`).
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)] // ENV_LOCK serializes env-var access across the whole test
     async fn should_treat_a_zero_item_cap_as_unlimited() {
         let _env = mirri_test_support::env::lock();
         let mut guard = EnvGuard::new();
@@ -1929,7 +1927,6 @@ mod tests {
     /// Given a raised cap, When a swarm carries a single item, Then it is
     /// still rejected — the at-least-2 rule is independent of the cap.
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)] // ENV_LOCK serializes env-var access across the whole test
     async fn should_still_require_at_least_two_items_when_the_cap_is_raised() {
         let _env = mirri_test_support::env::lock();
         let mut guard = EnvGuard::new();

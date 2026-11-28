@@ -1,6 +1,6 @@
 //! `GlobTool` — discover files by glob pattern.
 //!
-//! Uses the [`GlobMatch`] abstraction (a ripgrep-style walker that respects
+//! Uses the [`GlobMatch`](mirri_os::glob::GlobMatch) abstraction (a ripgrep-style walker that respects
 //! `.gitignore`), returning matches relative to the search root, sorted by
 //! modification time (newest first). An optional `filter` (substring or
 //! regex) narrows the results before they are capped at `limit` matches

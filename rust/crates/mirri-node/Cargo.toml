@@ -1,6 +1,8 @@
 [package]
 name = "mirri-node"
 version.workspace = true
+# 内部 crate：从不发布（check-dep-versions 门禁要求）
+publish = false
 license.workspace = true
 edition.workspace = true
 
@@ -57,3 +59,6 @@ tempfile = "3"
 mirri-test-harness = { path = "../mirri-test-harness" }
 mirri-test-support = { path = "../mirri-test-support" }
 chrono = { workspace = true }
+
+[lints]
+workspace = true

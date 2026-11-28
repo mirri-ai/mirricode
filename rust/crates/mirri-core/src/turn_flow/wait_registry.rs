@@ -8,9 +8,9 @@
 //! defect); instead, when its window elapses, it *pulls* the verdict
 //! from each registered wait's owner via [`WaitRegistry::probe`].
 //!
-//! - The registry is touched ONLY at registration ([`Self::enter`]),
+//! - The registry is touched ONLY at registration (`Self::enter`),
 //!   deregistration (the returned guard's `Drop`), and watchdog-expiry
-//!   probes ([`Self::probe`]) — never in hot paths.
+//!   probes (`Self::probe`) — never in hot paths.
 //! - Nested/concurrent waits are a WAIT SET: any [`OwnerVerdict::
 //!   Advancing`] member resets the watchdog's classic window.
 //! - Probing runs at watchdog expiry only (ADR-005's "probe at expiry
@@ -301,7 +301,7 @@ impl WaitRegistry {
     /// The current wait set's kinds, in registration order — the
     /// diagnostic-dump field (watchdog warn lines; ADR-006 触发可见).
     /// An entry whose probe channel failed
-    /// [`QUERY_FAILURE_DEGRADE_THRESHOLD`] consecutive times reports
+    /// `QUERY_FAILURE_DEGRADE_THRESHOLD` consecutive times reports
     /// `unknown` — the degraded Unknown the dump attributes.
     pub fn wait_kind_labels(&self) -> Vec<&'static str> {
         self.entries

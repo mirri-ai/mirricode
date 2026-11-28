@@ -16,7 +16,7 @@
 //!
 //! After the M5-B3a thinning, the registry contains exactly the 24
 //! transport-owned methods: the server-only fact rows of
-//! [`mirri_proto::rpc`](mirri_proto::rpc) (`agent.get`/`agent.list`,
+//! [`mirri_proto::rpc`] (`agent.get`/`agent.list`,
 //! `approval.decide`, `config.watch`, `file.*` ×6, `message.list`,
 //! `question.answer`/`question.dismiss`,
 //! `session.children`/`session.snapshot`/
@@ -25,8 +25,8 @@
 //! real server-side handlers stay here (same wire shapes as the embedded
 //! routes) after the B1 flips to `both`. Every other method the serve wire
 //! exposes is a `mirri_proto::rpc` availability fact (`serves_server`),
-//! dispatched to the [`EngineAdapter`](crate::ServerState::engine) through
-//! [`ServerState::dispatch`] (see `state.rs`): methods with a local handler
+//! dispatched to the `EngineAdapter` through
+//! `ServerState::dispatch` (see `state.rs`): methods with a local handler
 //! run locally, other serve-surface methods fall through to the engine, and
 //! everything else answers `-32601` method-not-found.
 
@@ -2663,7 +2663,7 @@ const MAX_MESSAGE_PAGE_SIZE: usize = 200;
 ///
 /// Messages are identified by `msg-<entry_seq>` (the session-cumulative
 /// entry number, stable across restarts and within a data state — see
-/// [`message_list_row`]). `beforeId` pages toward older history, `afterId`
+/// `message_list_row`). `beforeId` pages toward older history, `afterId`
 /// toward newer; the two are mutually exclusive. The first agent of the
 /// session is addressed (the protocol's default agent); a session without
 /// agents yields an empty page.
@@ -3291,7 +3291,7 @@ struct FileEntryView {
 /// `file.read` — read a file from the workspace.
 ///
 /// The path is confined to the session's file root (see
-/// [`ListFilesHandler`]). Files larger than [`MAX_FILE_READ_BYTES`] are
+/// [`ListFilesHandler`]). Files larger than `MAX_FILE_READ_BYTES` are
 /// rejected with a clear error. UTF-8 text is returned with
 /// `encoding: "utf-8"`; any other file is returned base64-encoded with
 /// `encoding: "base64"` and `isBinary: true` — the Web client builds
@@ -3532,7 +3532,7 @@ const MAX_DIFF_BYTES: usize = 100 * 1024;
 /// LRU-bounded); ranking and scoring live in the registry, this handler
 /// only merges per-root results, re-sorts the union by the same rules and
 /// stamps the aggregated `indexState`. `include_globs` / `exclude_globs`
-/// keep filtering the per-root relative path with [`glob_lite`].
+/// keep filtering the per-root relative path with `glob_lite`.
 ///
 /// `sessionId` and `workspaceRoot` are mutually exclusive — exactly one
 /// must be present. The session-less `workspaceRoot` arm routes straight
@@ -4567,7 +4567,7 @@ fn entry_path(raw: &str) -> &str {
 /// The requested path is confined to the workspace root (the same
 /// [`validate_workspace_path`] containment check `file.read` uses) and
 /// passed to `git diff HEAD` as a path relative to it. Diffs larger than
-/// [`MAX_DIFF_BYTES`] are truncated with `truncated: true`. A workspace
+/// `MAX_DIFF_BYTES` are truncated with `truncated: true`. A workspace
 /// outside a git work tree fails with an internal error.
 pub struct DiffFilesHandler {
     manager: Arc<SessionManager>,
@@ -4998,7 +4998,7 @@ impl From<mirri_transport::adapter::EngineError> for RpcError {
 /// forks the same side-channel agent, and this handler is the serve wire's
 /// own authoritative fork — the cross-backend contract asserts the two
 /// shapes agree). Everything else on the serve wire surface is an
-/// engine-domain method dispatched by [`ServerState::dispatch`] through the
+/// engine-domain method dispatched by `ServerState::dispatch` through the
 /// shared [`EngineAdapter`](mirri_transport::adapter::EngineAdapter).
 ///
 /// The one shared mutable registry created here is the in-flight turn map,
@@ -5010,7 +5010,7 @@ impl From<mirri_transport::adapter::EngineError> for RpcError {
 /// (driver-injected turns: parked-notification reactivations, cron).
 /// The transport registry is populated with the 24 transport-owned
 /// handlers (see [`build_transport_registry`]); every other serve-wire
-/// method is dispatched to `engine` by [`Self::dispatch`].
+/// method is dispatched to `engine` by `Self::dispatch`.
 ///
 /// E9 added the shared file index registry as the 8th composition input —
 /// clippy's 7-argument ceiling yields here rather than bundling the

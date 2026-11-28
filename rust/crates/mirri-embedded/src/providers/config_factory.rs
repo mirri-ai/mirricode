@@ -1,4 +1,4 @@
-//! A config-aware [`LlmFactory`](crate::LlmFactory): resolves model aliases
+//! A config-aware [`LlmFactory`]: resolves model aliases
 //! through the configured `[models.<alias>]` → `[providers.<id>]` chain the
 //! same way `model.generate` does (the `apiKey`/`baseUrl` a real user keeps
 //! in config.toml).
@@ -49,7 +49,7 @@ use serde_json::Value;
 
 use super::{AnthropicFiles, AnthropicLlm, GoogleLlm, KimiLlm, OpenAILlm, OpenAIResponsesLlm};
 
-/// An [`LlmFactory`](crate::LlmFactory) that resolves model aliases
+/// An [`LlmFactory`] that resolves model aliases
 /// through the server's config snapshot — the two M1 forms or a
 /// not-configured error, never a bare-name environment fallback.
 pub struct ConfigAwareLlmFactory {

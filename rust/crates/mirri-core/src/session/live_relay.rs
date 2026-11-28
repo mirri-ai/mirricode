@@ -128,7 +128,7 @@ pub fn live_event_to_session_event(
 /// Build the live-event callback that surfaces a running turn's live events
 /// on the given session's event bus.
 ///
-/// `agent_id` travels verbatim ("main", "agent-<uuid>") — consumers route
+/// `agent_id` travels verbatim ("main", "agent-\<uuid\>") — consumers route
 /// transcript frames by it. `turn_id` (the wire `turn-<uuid>` the dispatch
 /// minted for this turn) rides on the interrupt/retry events; `None` when
 /// the caller has no turn id (the projection then omits the field).

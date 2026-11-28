@@ -7,13 +7,13 @@
 //! - Automatic session ID generation (UUID v4).
 //! - Session persistence integration (wire log path computation, state
 //!   save/load via [`SessionPersistence`]).
-//! - Session lifecycle hooks (firing [`SessionLifecycleHooks`] on create
+//! - Session lifecycle hooks (firing [`SessionLifecycleHooks`](crate::hook_engine::lifecycle::SessionLifecycleHooks) on create
 //!   and close).
 //! - Fork support (creating a new session from an existing agent's context).
 //! - Resume support (framework for replaying `wire.jsonl` to reconstruct
 //!   session state).
-//! - Event plumbing: each session owns its own [`EventBus`] broadcast channel
-//!   plus [`ApprovalGate`] / [`QuestionGate`] sets, bundled as
+//! - Event plumbing: each session owns its own [`EventBus`](crate::session::events::EventBus) broadcast channel
+//!   plus [`ApprovalGate`](crate::session::gates::ApprovalGate) / [`QuestionGate`](crate::session::gates::QuestionGate) sets, bundled as
 //!   [`SessionArtifacts`] — fresh on create/resume, drained on close through
 //!   [`SessionShutdown`]. No event or gate request ever crosses a session
 //!   boundary.
@@ -27,7 +27,7 @@
 //! `wire.jsonl` record after the `snapshot.json` checkpoint (if one exists)
 //! through the [`mirri_proto::reduce_with_limits`] reducer, rebuilds the main
 //! agent's
-//! [`ContextMemory`] from the resulting [`mirri_proto::AgentState`], and
+//! [`ContextMemory`](crate::context_memory::ContextMemory) from the resulting [`mirri_proto::AgentState`], and
 //! registers a fresh [`SessionScope`] in the workspace. A snapshot written
 //! at session close lets resume skip the already-folded prefix of the log.
 

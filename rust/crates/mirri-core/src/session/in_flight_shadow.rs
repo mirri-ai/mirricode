@@ -212,7 +212,7 @@ impl InFlightTurnShadow {
     /// last_progress}]`.
     /// `current_prompt_id` is NOT accumulated here — the shadow tracks the
     /// event-bus turn, not the wire-log fold — but
-    /// [`SessionSnapshotHandler`](mirri_server::rpc) stamps the fold's
+    /// `SessionSnapshotHandler` stamps the fold's
     /// still-open tail bracket key onto this value so the client's in-flight
     /// seed and the transcript rows share one turn identity.
     pub fn snapshot_value(&self) -> Option<Value> {

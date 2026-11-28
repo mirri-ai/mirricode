@@ -5,9 +5,9 @@
 //! that provides a unified engine interface regardless of transport.
 //!
 //! Three implementations are planned:
-//! - [`WsTransport`] — WebSocket (for Web frontend via `mirri-server`)
-//! - [`StdioTransport`] — stdin/stdout (for ACP host binary)
-//! - [`NapiTransport`] — FFI (for TUI NAPI binding)
+//! - `WsTransport` — WebSocket (for Web frontend via `mirri-server`)
+//! - `StdioTransport` — stdin/stdout (for ACP host binary)
+//! - `NapiTransport` — FFI (for TUI NAPI binding)
 //!
 //! All three carry the same JSON-RPC 2.0 frames; only the byte transport differs.
 

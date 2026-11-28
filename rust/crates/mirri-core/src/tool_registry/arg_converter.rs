@@ -1,9 +1,9 @@
 //! Pre-validation argument conversion.
 //!
 //! Two converters (matching TypeScript):
-//! 1. [`parameter_alias_convert`] — remaps LLM-hallucinated parameter names
+//! 1. `parameter_alias_convert` — remaps LLM-hallucinated parameter names
 //!    to canonical schema names (e.g. `offset` → `line_offset`)
-//! 2. [`numeric_string_convert`] — coerces numeric strings to numbers where
+//! 2. `numeric_string_convert` — coerces numeric strings to numbers where
 //!    the schema declares `type: "number"`
 //!
 //! These run after parsing but before schema validation, to handle common

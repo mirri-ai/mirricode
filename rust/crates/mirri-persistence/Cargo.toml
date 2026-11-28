@@ -2,6 +2,8 @@
 name = "mirri-persistence"
 edition.workspace = true
 version.workspace = true
+# 内部 crate：从不发布（check-dep-versions 门禁要求）
+publish = false
 license.workspace = true
 
 [dependencies]
@@ -22,3 +24,6 @@ flate2 = "1.1"
 [dev-dependencies]
 tempfile = "3"
 pretty_assertions = "1"
+
+[lints]
+workspace = true

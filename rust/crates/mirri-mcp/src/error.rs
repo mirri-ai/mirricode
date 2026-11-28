@@ -10,7 +10,7 @@
 /// Each variant carries enough context for the caller to decide whether to
 /// retry, surface to the user, or treat the condition as terminal.
 ///
-/// Not `Clone`: the `OAuth` variant carries the original [`OAuthError`], whose
+/// Not `Clone`: the `OAuth` variant carries the original [`OAuthError`](crate::oauth::error::OAuthError), whose
 /// `Http`/`Io` sub-variants hold non-`Clone` sources (`#[from]`) to preserve
 /// error chains.
 #[derive(Debug, thiserror::Error)]

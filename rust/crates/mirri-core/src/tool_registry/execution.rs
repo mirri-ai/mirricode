@@ -169,9 +169,9 @@ pub struct PreparedToolCall {
     pub approval_metadata: Option<serde_json::Value>,
     /// The kill mode the engine recorded for this call, from the registry
     /// that owns the tool's execution (see
-    /// [`cancellation_class_for`](crate::tool_registry::cancellation_class_for)).
+    /// [`cancellation_class_for`]).
     /// Recorded here, where the tool is resolved, and carried onto
-    /// [`PendingToolTask`](crate::tool_registry::PendingToolTask) so the
+    /// [`PendingToolTask`] so the
     /// scheduler can word an abandonment without re-resolving the registry.
     /// This is a snapshot taken at prepare time — a registry change during
     /// the batch run does not re-compute it.
@@ -212,7 +212,7 @@ pub struct SyntheticToolCall {
 /// 5. `authorize_tool_execution` — permission gate (block/synthetic)
 ///
 /// `tools` resolves the call's kill class
-/// ([`cancellation_class_for`](crate::tool_registry::cancellation_class_for))
+/// ([`cancellation_class_for`])
 /// from the registry that owns the tool, recorded on the prepared call.
 pub async fn prepare_tool_call(
     valid: ValidatedToolCall,

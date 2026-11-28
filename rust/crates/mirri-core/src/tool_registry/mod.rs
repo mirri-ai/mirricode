@@ -6,9 +6,9 @@
 //! - `mcp_tools` — server-qualified tools from MCP servers
 //!
 //! The tool table is precomputed eagerly on every mutation and cached in
-//! [`ToolManager::cached_table`]. [`ToolManager::loop_tools`] returns a clone
+//! `ToolManager::cached_table`. [`ToolManager::loop_tools`] returns a clone
 //! of this cache, avoiding per-step sort + dedup + filter-map. Every
-//! mutating method MUST call [`ToolManager::recompute_table`] to keep the
+//! mutating method MUST call `ToolManager::recompute_table` to keep the
 //! cache consistent.
 
 pub mod arg_converter;
@@ -84,7 +84,7 @@ impl std::fmt::Debug for McpToolEntry {
 ///
 /// Mirrors [`ToolManager::find_tool`]'s lookup order, so the answer names the
 /// implementation that actually runs — the input the cancellation confession
-/// factory classifies from ([`cancellation_class_for`](crate::tool_registry::cancellation_class_for)).
+/// factory classifies from ([`cancellation_class_for`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExecutionOrigin {
     /// A builtin tool constructed by the engine.
@@ -267,8 +267,8 @@ impl ToolManager {
     /// `collaboration.exit`).
     ///
     /// Mirrors [`set_user_tool_enabled`](Self::set_user_tool_enabled):
-    /// disabling adds the name to [`builtin_disabled`] and removes it from
-    /// the active set; enabling removes it from [`builtin_disabled`] and
+    /// disabling adds the name to `builtin_disabled` and removes it from
+    /// the active set; enabling removes it from `builtin_disabled` and
     /// adds it to the active set. Either way the tool stays registered in
     /// `builtin_tools` and resolvable via [`find_tool`](Self::find_tool).
     /// Returns whether the tool is registered; an unknown name changes
@@ -338,7 +338,7 @@ impl ToolManager {
     ///
     /// Marks the list as an explicit whitelist: MCP tool names not in the
     /// list are kept out of the tool table (see
-    /// [`recompute_table`](Self::recompute_table)).
+    /// `recompute_table`).
     pub fn set_active_tools(&mut self, tools: Vec<String>) {
         self.enabled_tools = tools;
         self.enabled_tools_explicit = true;
@@ -350,7 +350,7 @@ impl ToolManager {
     /// Called when no explicit `enabled_tools` list is provided (i.e. the
     /// profile/config sets it to `None`), meaning "all registered tools are
     /// enabled". MCP tools are not included here because they are handled
-    /// separately by [`recompute_table`](Self::recompute_table) — the
+    /// separately by `recompute_table` — the
     /// whitelist flag stays off so late MCP registrations are admitted.
     pub fn enable_all_registered(&mut self) {
         // Mode-gated builtins (builtin_disabled) stay out of the active
@@ -441,7 +441,7 @@ impl ToolManager {
     /// on every mutation (register/unregister/set_active_tools/set_disclosure/
     /// load_mcp_tool), so this is O(n) clone with no sorting or filtering.
     ///
-    /// See [`ToolManager::recompute_table`] for the build logic.
+    /// See `ToolManager::recompute_table` for the build logic.
     pub fn loop_tools(&self) -> Vec<ToolDefinition> {
         self.cached_table.clone()
     }

@@ -18,10 +18,10 @@
 //! ## Backpressure model
 //!
 //! [`EventBus::publish`] never blocks. If a subscriber cannot keep up with
-//! the event rate, its `recv()` calls observe [`RecvError::Lagged`] and the
+//! the event rate, its `recv()` calls observe `RecvError::Lagged` and the
 //! events it missed are dropped — subscribers must treat `Lagged` as a resync
 //! signal, not a fatal error. The channel closes (subscribers observe
-//! [`RecvError::Closed`]) once every `Arc<EventBus>` is dropped.
+//! `RecvError::Closed`) once every `Arc<EventBus>` is dropped.
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
@@ -659,7 +659,7 @@ pub enum SessionEvent {
     /// One LLM step of an engine turn is about to run — the
     /// `turn.step.started` wire event (the turn-flow `before_step` hook).
     /// `turn_id` is the wire turn id (`turn-<uuid>`) plumbed down from the
-    /// message-send dispatch through [`TurnFlow::set_wire_turn_id`]; a
+    /// message-send dispatch through `TurnFlow::set_wire_turn_id`; a
     /// standalone flow (tests, no dispatch) falls back to the engine's
     /// numeric per-flow counter stringified.
     #[serde(rename = "turn_step_started")]
@@ -870,7 +870,7 @@ impl EventBus {
     /// Create a new event bus with the given buffer capacity.
     ///
     /// The capacity bounds how many events a slow subscriber can miss before
-    /// it starts receiving [`RecvError::Lagged`].
+    /// it starts receiving `RecvError::Lagged`.
     pub fn new(capacity: usize) -> Self {
         let (sender, _) = broadcast::channel(capacity);
         Self { sender }
@@ -888,7 +888,7 @@ impl EventBus {
     ///
     /// When no subscriber is listening the event is dropped and a debug log
     /// is emitted. When a slow subscriber's buffer overflows the subscriber
-    /// observes [`RecvError::Lagged`] and the missed events are lost.
+    /// observes `RecvError::Lagged` and the missed events are lost.
     pub fn publish(&self, event: SessionEvent) {
         if let Err(err) = self.sender.send(event) {
             tracing::debug!("session event dropped (no subscribers): {err}");

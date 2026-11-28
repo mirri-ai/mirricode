@@ -8,7 +8,7 @@
 //!
 //! ## Architecture
 //!
-//! - [`run_turn`] — the outer loop. Iterates steps until a terminal stop
+//! - [`run_turn()`] — the outer loop. Iterates steps until a terminal stop
 //!   reason or max steps. Calls [`execute_loop_step`] for each step.
 //! - [`execute_loop_step`] — a single provider step. Calls `chat_with_retry`,
 //!   dispatches events to `ContextMemory`, runs tool batches, and applies
@@ -19,7 +19,7 @@
 //!
 //! Block-level events (`StepBegin`, `ContentPart`, `ThinkPart`, `ToolCall`,
 //! `ToolResult`, `StepEnd`) are recorded directly into `ContextMemory` via
-//! [`LoopEvent::append_loop_event`]. Live-only events (deltas, retries,
+//! `LoopEvent::append_loop_event`. Live-only events (deltas, retries,
 //! turn interruption) are forwarded via [`LiveEventCallback`].
 
 pub mod events;
@@ -136,7 +136,7 @@ pub struct TurnResult {
     pub usage: LlmUsage,
 }
 
-/// Configuration for [`run_turn`].
+/// Configuration for [`run_turn()`].
 #[derive(Clone)]
 pub struct RunTurnConfig {
     /// Unique turn identifier.

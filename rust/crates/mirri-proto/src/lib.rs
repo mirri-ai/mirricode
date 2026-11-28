@@ -1,3 +1,10 @@
+//! The wire contract shared by every crate in this workspace: session events,
+//! the RPC method registry, request/response wire types, schema validation and
+//! retention shapes.
+//!
+//! Dependency direction is one-way — `mirri-proto` depends on no engine or host
+//! crate, so a type named on the wire can be referenced by producers and
+//! consumers alike without forming a cycle.
 pub mod events;
 pub mod reducer;
 pub mod retention;

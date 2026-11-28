@@ -22,7 +22,7 @@
 //! `{"name": …, "config": <McpServerConfig>}` object per server, passed
 //! through `session.create` / `session.resume`'s `mcpServers` field (the
 //! embedded engine parses each entry into a
-//! [`McpServerConfig`](mirri_mcp::McpServerConfig)).
+//! `McpServerConfig`).
 
 use serde_json::{Value, json};
 

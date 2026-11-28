@@ -30,6 +30,14 @@
 //! → SessionScope`). The weak ref is upgraded inside the completion future,
 //! which always runs while the session is alive.
 
+// clippy::await_holding_lock is allowed module-wide per SDR-B4-01: the
+// subagent host deliberately spans parking_lot read guards across `.await`
+// (the turn-long read-lock shape, same as the main agent's dispatch).
+// parking_lot's `send_guard` makes the guard `Send`, so the completion
+// future stays a plain async tree with no `block_on` — the ruling that a
+// read guard held across `.await` is sound here.
+#![allow(clippy::await_holding_lock)]
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
@@ -400,7 +408,7 @@ impl SessionSubagentHost {
     }
 
     /// Bind the spawning turn's asked-ops ledger (V15 / D.2 m3 — see
-    /// [`Self::asked_ops`]): the Agent / AgentSwarm tool face passes the
+    /// `Self::asked_ops`): the Agent / AgentSwarm tool face passes the
     /// executing turn's ledger handle so child flows record their
     /// permission outcomes into the same trace the cron run spawner
     /// drains; nested hosts inherit the parent host's handle.
@@ -412,7 +420,7 @@ impl SessionSubagentHost {
         self
     }
 
-    /// Bind the session's turn-id allocator (see [`Self::turn_id_source`])
+    /// Bind the session's turn-id allocator (see `Self::turn_id_source`)
     /// — the handle `SessionArtifacts::turn_id_counter` hands out. The
     /// create/resume assembly wires it right after resolving the session's
     /// artifacts; nested hosts inherit the parent host's handle so the
@@ -423,7 +431,7 @@ impl SessionSubagentHost {
     }
 
     /// Bind the server-injected home for oversized tool-result
-    /// persistence (see [`Self::tool_result_home`]) — the embedded
+    /// persistence (see `Self::tool_result_home`) — the embedded
     /// server's create/resume/fork paths pass the injected home so child
     /// flows persist under the same root as the main agent's flow;
     /// unbound hosts fall back to the env-based brand home.
@@ -581,7 +589,7 @@ impl SessionSubagentHost {
     }
 
     /// Set the calling agent's profile name — the R3-4 subagent-allowlist
-    /// seam (see [`Self::caller_profile_name`]). Production callers leave
+    /// seam (see `Self::caller_profile_name`). Production callers leave
     /// the host unbound (the session's main agent runs as the default
     /// profile); a future profile-bind channel and the enforcement tests
     /// use this to exercise the named-caller arm.
@@ -610,7 +618,7 @@ impl SessionSubagentHost {
     /// most once (later calls are ignored): the binding point is a fixed
     /// point in the parent's lifetime, never a moving one.
     ///
-    /// The handle is stored WEAKLY (see [`Self::parent_config_shared`]): the
+    /// The handle is stored WEAKLY (see `Self::parent_config_shared`): the
     /// parent config's `subagent_host` points strongly back at this host, so
     /// a strong binding would leak the session's whole subagent tree.
     pub fn set_parent_config_shared(&self, shared: Arc<RwLock<AgentScopeConfig>>) {
@@ -948,7 +956,6 @@ impl SubagentHost for SessionSubagentHost {
             // run + distill phase (SDR-B4-01 risk table — the same
             // turn-long read-lock shape as the main agent's dispatch, made
             // Send through parking_lot's send_guard).
-            #[allow(clippy::await_holding_lock)]
             async move {
                 let running_guard = running_guard;
                 let session = match session_weak.upgrade() {
@@ -1791,7 +1798,6 @@ impl SubagentHost for SessionSubagentHost {
             // run + distill phase (SDR-B4-01 risk table — the same
             // turn-long read-lock shape as the main agent's dispatch, made
             // Send through parking_lot's send_guard).
-            #[allow(clippy::await_holding_lock)]
             async move {
                 let running_guard = running_guard;
                 let session = match session_weak.upgrade() {

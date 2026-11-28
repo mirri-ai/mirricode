@@ -1,6 +1,6 @@
 //! `mirri` — the Mirri Code server binary entry point.
 //!
-//! Parses the command line ([`Cli`](mirri_cli::Cli)) and boots the full
+//! Parses the command line ([`Cli`]) and boots the full
 //! transport stack — HTTP + WebSocket + optional Unix-socket IPC — through
 //! [`mirri_server::serve`] until a graceful shutdown is requested.
 
@@ -534,7 +534,7 @@ async fn serve(
     Ok(())
 }
 
-/// The composition root's [`SessionRouting`] implementation (W3, design 08
+/// The composition root's [`SessionRouting`](mirri_server::rpc::SessionRouting) implementation (W3, design 08
 /// §3): every session-addressing transport-owned handler and WS
 /// subscription resolves the addressed session through the engine's
 /// [`WorkspaceRegistry`] (active table → shared index → bucket probe →

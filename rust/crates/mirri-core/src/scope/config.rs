@@ -151,20 +151,20 @@ pub struct SessionScopeConfig {
     pub bash_env_allowlist: Vec<String>,
     /// The interactive-channel knobs (ADR-008): the question-delivery wait
     /// ceiling the session's `AskUserQuestion` tools run with. Seeded at
-    /// construction by [`session_scope_config_from`]
+    /// construction by [`session_scope_config_from`](crate::session::manager::session_scope_config_from)
     /// from the `[interaction]` config section; directly-constructed test
     /// scopes keep the 300s default.
     pub interaction: InteractionSettings,
     /// The user-level permission rules (`[[permission.rules]]` of the mirri
     /// home config.toml, D-34) the session's agents evaluate under. Seeded
-    /// at construction by [`session_scope_config_from`] so the rules are in
+    /// at construction by [`session_scope_config_from`](crate::session::manager::session_scope_config_from) so the rules are in
     /// force from the very first agent the session creates — no post-hoc
     /// push window; directly-constructed test scopes keep none.
     pub user_permission_rules: Vec<crate::permission::PermissionRule>,
     /// The subagent nesting-depth cap (B4 T5, SDR-B4-03): dispatch chains
     /// deeper than this are refused at the spawn gate. The default 5
     /// covers realistic delegation chains; `0` disables the limit (TS
-    /// parity). Threaded into every [`SessionSubagentHost`] the session's
+    /// parity). Threaded into every [`SessionSubagentHost`](crate::subagent::host::SessionSubagentHost) the session's
     /// agents dispatch through (nested hosts inherit the same cap).
     pub max_nesting_depth: u32,
     /// The session's initial permission posture (SDR-004 b): seeded from

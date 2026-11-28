@@ -207,7 +207,14 @@ jobs:
         run: cargo test --workspace --locked
 
       - name: Clippy (deny warnings)
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+      # Doc-link gate: `[workspace.lints.rustdoc]` denies broken intra-doc
+      # links, redundant explicit targets, invalid HTML tags and unescaped
+      # backticks, so a bad doc comment fails here rather than surfacing only
+      # to whoever runs `cargo doc` locally. Reuses this job's warm target dir.
+      - name: Rustdoc (deny doc-link warnings)
+        run: cargo doc --workspace --no-deps --all-features --locked
 
   # R 层（真实环境层，设计文档 docs/superpowers/specs/2026-11-06-rust-test-execution-optimization-design.md §3/§6）：
   # 失败判定依赖真实环境的测试（真实时间语义窗口、真实子进程抽样、性能探针）
@@ -311,6 +318,33 @@ jobs:
       - name: Test hygiene gate (env lock / sleep / layer tags)
         run: node scripts/check-test-hygiene.mjs
 
+  # Dependency-declaration gate: every workspace member must be
+  # `publish = false` (the tree is internal-only) and every external dep must
+  # pin a concrete version. `cargo metadata --no-deps` needs the toolchain but
+  # no compilation and no registry access. This is the stricter replacement for
+  # cargo-deny's `wildcards` flag, which cannot distinguish a path dep to an
+  # unpublished member from a sloppy external `version = "*"`.
+  rust-dep-versions-gate:
+    runs-on: ubuntu-latest
+
+    defaults:
+      run:
+        working-directory: rust
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Dependency declaration gate (publish / version req)
+        run: node scripts/check-dep-versions.mjs
+
+      # Shrink-only ratchet over the duplicate-crate ledger in deny.toml
+      # [bans] skip (B2-2). Pure node — parses Cargo.lock and deny.toml, no
+      # cargo-deny needed.
+      - name: Duplicate-crate ledger ratchet (shrink-only)
+        run: node scripts/check-dup-ledger.mjs
+
   # RustSec advisories + license + source gate for the rust workspace
   # (cargo-deny, config in rust/deny.toml). Runs as its own job because it
   # needs no compilation cache — cargo-deny reads Cargo.lock directly.
@@ -320,13 +354,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # `arguments` must NOT repeat the `check` subcommand: the action's
-      # `command` input already defaults to `check` and prepends it, so
-      # "… check check" would fail with "invalid value 'check'".
+      # No `arguments:` override: `rust/deny.toml` already sets
+      # `[graph] all-features = true`, and cargo-deny 0.22 rejects the
+      # `--all-features` CLI flag, so passing it here would make CI fail
+      # with an argument error that cannot be reproduced locally.
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           manifest-path: rust/Cargo.toml
-          arguments: --all-features
 
   lint:
     runs-on: ubuntu-latest

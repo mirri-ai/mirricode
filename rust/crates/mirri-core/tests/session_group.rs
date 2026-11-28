@@ -2,6 +2,14 @@
 // Domain group binary for the session domain — consolidated from per-file
 // test binaries per 16-test-execution-strategy.md §4.4 (pure file moves).
 
+// clippy::await_holding_lock is allowed file-wide: every hit here is the env
+// gate (ENV_LOCK, std Mutex) deliberately spanning the awaited turn — the
+// gate must hold across the whole env window to serialize process-global env
+// mutation with sibling tests. Each `#[tokio::test]` runs on its own
+// current-thread runtime thread, so a waiter blocks its own thread while the
+// holder finishes: bounded serialization, no deadlock (suite precedent).
+#![allow(clippy::await_holding_lock)]
+
 mod compaction_ {
 //! Comprehensive tests for the compaction module.
 //!
@@ -16855,7 +16863,6 @@ async fn should_block_tool_when_reverse_rpc_callback_returns_rejected() {
 
 /// [`make_hooks_with_permission_and_callback`] plus an interaction kernel so
 /// the ask registers with the gate (the B4-a seam the grant sink rides).
-#[allow(clippy::too_many_arguments)]
 fn make_hooks_with_permission_callback_and_kernel(
     memory: Arc<Mutex<ContextMemory>>,
     pm: Option<Arc<PermissionManager>>,
@@ -22400,7 +22407,6 @@ impl Drop for HookRewriteEnvGuard {
 /// UI's real-time tool-call args source) carries the rewritten arguments
 /// instead of the model's original ones (TS parity: the `hook-command-rewrite`
 /// enabled behavior — `event.rewriteArgs` + `dispatchToolCall`).
-#[allow(clippy::await_holding_lock)] // intentional: the env gate must hold across the awaited turn
 #[tokio::test]
 async fn should_execute_tool_with_rewritten_args_when_pre_tool_use_hook_returns_updated_input() {
     // Given the rewrite flag enabled and a PreToolUse hook returning
@@ -22487,7 +22493,6 @@ async fn should_execute_tool_with_rewritten_args_when_pre_tool_use_hook_returns_
 /// PreToolUse hook that returns updatedInput, When a tool call runs, Then
 /// the updatedInput is ignored and the tool executes with its original
 /// arguments (TS parity: the flag-off path never calls `rewriteArgs`).
-#[allow(clippy::await_holding_lock)] // intentional: the env gate must hold across the awaited turn
 #[tokio::test]
 async fn should_execute_tool_with_original_args_when_pre_tool_use_hook_returns_updated_input_and_flag_disabled()
  {
@@ -22576,7 +22581,6 @@ async fn should_execute_tool_with_original_args_when_pre_tool_use_hook_returns_u
 /// gate without any environment variable (TS parity: the `FlagService`
 /// env → config → defaults chain).
 #[tokio::test]
-#[allow(clippy::await_holding_lock)] // intentional: the env gate must hold across the awaited turn
 async fn should_execute_tool_with_rewritten_args_when_flag_enabled_via_config_layer() {
     // Given the rewrite flag enabled through the registry's CONFIG layer
     // only (the env stays untouched) and a PreToolUse hook returning

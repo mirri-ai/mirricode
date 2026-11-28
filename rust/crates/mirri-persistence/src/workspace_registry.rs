@@ -230,9 +230,9 @@ pub fn add_tombstone(path: &Path, workspace_id: &str) -> anyhow::Result<()> {
 /// 1. **Lock**: take `<workspaces.json>.lock` with the `create_new`
 ///    convention (no advisory locks, no new dependencies — if the file
 ///    exists someone else holds the lock). A lock file whose mtime is older
-///    than [`LOCK_STALE_TIMEOUT`] is a crashed holder's residue and is taken
+///    than `LOCK_STALE_TIMEOUT` is a crashed holder's residue and is taken
 ///    over (removed + re-created); a fresh lock is waited out (50 ms steps)
-///    up to [`LOCK_WAIT_TIMEOUT`], then the write fails hard rather than
+///    up to `LOCK_WAIT_TIMEOUT`, then the write fails hard rather than
 ///    clobbering a live writer.
 /// 2. **Read-merge-write**: after the lock is held, the disk's *current*
 ///    rows are re-read (the lock is the point of the protocol — the read
@@ -332,7 +332,7 @@ pub fn lock_file_path(path: &Path) -> PathBuf {
 /// staleness window makes a leaked lock self-healing).
 ///
 /// The same defaults the registry writer uses
-/// ([`LOCK_STALE_TIMEOUT`]/[`LOCK_WAIT_TIMEOUT`]).
+/// (`LOCK_STALE_TIMEOUT`/`LOCK_WAIT_TIMEOUT`).
 pub struct RegistryLock {
     path: PathBuf,
     stale_timeout: Duration,

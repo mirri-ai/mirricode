@@ -20,7 +20,7 @@
 //!
 //! - The `state.json` `compressed` marker is a **cache** of the disk shape
 //!   (ADR-007). The [`SessionPersistence::set_compressed`] /
-//!   [`clear_compressed`] explicit lifecycle writes are the only writes
+//!   `clear_compressed` explicit lifecycle writes are the only writes
 //!   that keep it fresh. A crash between the atomic wire-log replacement
 //!   and the stamp leaves the marker stale — never falsely ahead — and
 //!   [`heal_compression_state`] converges it on the next pass (§7).

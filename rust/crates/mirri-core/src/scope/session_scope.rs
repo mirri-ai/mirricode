@@ -967,7 +967,7 @@ impl SessionScope {
         }
     }
 
-    /// Whether the session is ready to run turns — see [`Self::ready`].
+    /// Whether the session is ready to run turns — see `Self::ready`.
     ///
     /// Turn-driving faces (`message.send`, the cron / goal / task drivers)
     /// consult this before starting a turn: a resumed session is resolvable
@@ -1161,7 +1161,7 @@ impl SessionScope {
     /// Every PTY terminal created in this session (the web client's
     /// terminal panel) lives in one pool: creation mints a `term_<uuid>`
     /// id, output is retained in a bounded per-terminal buffer for
-    /// late-attach replay, and [`SessionManager::close_session`] kills
+    /// late-attach replay, and `SessionManager::close_session` kills
     /// every still-running shell when the session closes.
     pub fn terminal_pool(&self) -> Arc<TerminalPool> {
         Arc::clone(&self.terminal_pool)
@@ -1241,7 +1241,7 @@ impl SessionScope {
     /// hosts that resolve asks through artifacts should install the callback
     /// into THAT slot — both views share the handle this returns only when
     /// the composition root aliases them (see
-    /// [`SessionManager`]'s artifacts installation).
+    /// [`SessionManager`](crate::session::manager::SessionManager)'s artifacts installation).
     pub fn reverse_rpc_slot(&self) -> ReverseRpcSlot {
         Arc::clone(&self.reverse_rpc_slot)
     }
@@ -1255,7 +1255,7 @@ impl SessionScope {
     /// slot, and this session's agents read the same handle through
     /// [`Self::reverse_rpc_slot`] — one install reaches both. Every other
     /// artifacts field is freshly minted exactly as
-    /// [`SessionArtifacts::new`] mints it.
+    /// `SessionArtifacts::new` mints it.
     pub fn adopt_reverse_rpc_slot(&self) -> crate::session::artifacts::SessionArtifacts {
         crate::session::artifacts::SessionArtifacts::with_reverse_rpc_slot(Arc::clone(
             &self.reverse_rpc_slot,
@@ -1624,7 +1624,7 @@ impl SessionScope {
 
     /// Install the lazy subagent hydration seam (ADR-006/ADR-017) — called
     /// by the session-restore path right after
-    /// [`Self::seed_subagent_registry`]. See [`SubagentHydrator`] for the
+    /// [`Self::seed_subagent_registry`]. See `SubagentHydrator` for the
     /// closure shape. `None` clears the seam (a direct/hydrated scope with no
     /// dormant children).
     pub fn install_subagent_hydrator(&self, hydrator: Option<SubagentHydrator>) {
@@ -1703,7 +1703,7 @@ impl SessionScope {
         guard.updated_at = stamp;
     }
 
-    /// Bump ONLY the "last used" recency key — unlike [`update_metadata`],
+    /// Bump ONLY the "last used" recency key — unlike `update_metadata`,
     /// this never refreshes `updated_at` (a touch is not a content change;
     /// event-delivery ADR-003 / SDR-014).
     pub async fn touch_last_used(&self) {

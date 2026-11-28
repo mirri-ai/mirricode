@@ -8,7 +8,7 @@
 //! This trait lives in `mirri-core` (not `mirri-transport`) so the engine
 //! core can reference it without a circular dependency. The transport layer
 //! provides the concrete implementation via a wrapper around
-//! [`ReverseRpcHandler`](mirri_transport::adapter::ReverseRpcHandler).
+//! `ReverseRpcHandler`.
 
 use serde_json::Value;
 

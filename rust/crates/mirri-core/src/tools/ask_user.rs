@@ -7,7 +7,7 @@
 //!
 //! ## Callback slot
 //!
-//! The tool holds the session's [`ReverseRpcSlot`](crate::reverse_rpc::ReverseRpcSlot)
+//! The tool holds the session's [`ReverseRpcSlot`]
 //! and resolves the current callback at call time. A transport that
 //! subscribes AFTER the owning agent was created still reaches the tool —
 //! the callback is never baked into the agent's create-time snapshot.

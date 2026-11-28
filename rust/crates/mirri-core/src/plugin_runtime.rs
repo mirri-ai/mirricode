@@ -1,7 +1,7 @@
 //! Plugin runtime consumption data — the pure-data channel between the
 //! plugin host and the engine (zero-IO contract 6).
 //!
-//! The engine (mirri-core) never touches [`PluginManager`]; hosts assemble
+//! The engine (mirri-core) never touches `PluginManager`; hosts assemble
 //! these values at the composition root (mirri-embedded bootstrap / session
 //! assembly) and pass them into the scopes as plain data. The shapes mirror
 //! the TS `EnabledPluginSessionStart` / `EnabledPluginSystemPrompt`

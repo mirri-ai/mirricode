@@ -2,7 +2,7 @@
 //!
 //! These traits abstract the HTTP backends behind the `WebSearch` and
 //! `FetchURL` tools. The host layer injects concrete implementations (or
-//! `None` for headless/test mode) via [`BuiltinToolServices`].
+//! `None` for headless/test mode) via [`BuiltinToolServices`](crate::tools::BuiltinToolServices).
 //!
 //! ## Design
 //!

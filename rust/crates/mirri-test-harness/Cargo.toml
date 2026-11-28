@@ -2,6 +2,8 @@
 name = "mirri-test-harness"
 edition.workspace = true
 version.workspace = true
+# 内部 crate：从不发布（check-dep-versions 门禁要求）
+publish = false
 license.workspace = true
 description = "Black-box test harness for the Mirri Rust server: a MirriHarness trait, an HTTP/WS client implementation, and a mock LLM factory for testing without real API keys."
 
@@ -27,3 +29,6 @@ mirri-proto = { path = "../mirri-proto" }
 mirri-session-index = { path = "../mirri-session-index" }
 mirri-transport = { path = "../mirri-transport" }
 tempfile = "3"
+
+[lints]
+workspace = true

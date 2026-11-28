@@ -19,7 +19,7 @@
 //! `ctx_cancel` select arm. That arm only runs while the ask future is
 //! POLLED — when the ask's owning turn is dropped mid-wait (a swarm member
 //! settled aborted without resuming its turn), the withdraw would never
-//! run and the gate would list a zombie request forever. [`PendingAskGuard`]
+//! run and the gate would list a zombie request forever. `PendingAskGuard`
 //! covers that path: it withdraws the entry on drop unless a resolution
 //! path marked it settled (mirroring the host's `RunningGuard` pattern).
 
@@ -135,7 +135,7 @@ pub struct TurnFlowHooksConfig {
     /// string (`agent-<uuid>` for subagent flows; `None` for the main
     /// agent's flow and standalone test flows). Rides the approval asks the
     /// flow issues so clients can attribute the request to the requesting
-    /// member (see [`member_agent_uuid`]), and the auto-compaction
+    /// member (see `member_agent_uuid`), and the auto-compaction
     /// lifecycle emits — normalized to `"main"` when `None` (the same
     /// `None ≡ "main"` convention
     /// [`TurnFlow::agent_id_or_main`](crate::turn_flow::TurnFlow::agent_id_or_main)
@@ -162,7 +162,7 @@ pub struct TurnFlowHooksConfig {
     pub approval_wait_hook: Option<crate::turn_flow::ApprovalWaitHook>,
     /// V15's asked-ops ledger handle (stage-2 D.2, m3): the SAME Arc the
     /// recorder pushes into, exposed through
-    /// [`LoopHooks::asked_ops_handle`](crate::hooks::LoopHooks::asked_ops_handle)
+    /// [`LoopHooks::asked_ops_handle`]
     /// so the tool-executor boundary can share it into subagent spawns.
     /// `None` (the default) reports no shareable ledger.
     pub asked_ops_ledger: Option<std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>>,

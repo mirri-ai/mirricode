@@ -194,7 +194,7 @@ impl SseStream {
     /// The response is assumed to have a successful status (callers should
     /// check status before constructing an `SseStream`); only the body is
     /// consumed here. The data-line idle timeout defaults to
-    /// [`SSE_IDLE_TIMEOUT`] (tests shorten it via [`Self::with_idle_timeout`]).
+    /// `SSE_IDLE_TIMEOUT` (tests shorten it via [`Self::with_idle_timeout`]).
     pub fn new(response: reqwest::Response, dispatcher: Box<dyn SseDispatcher>) -> Self {
         Self {
             reader: SseLineReader::new(response),
@@ -214,11 +214,11 @@ impl SseStream {
     /// Pull the next logical event from the SSE stream.
     ///
     /// Returns `None` when the stream is fully consumed (EOF). Drains any
-    /// [`pending`](Self::pending) events first so that one `data:` payload
+    /// `pending` events first so that one `data:` payload
     /// can fan out to several `StreamEvent`s.
     ///
     /// Fails with an idle-timeout error when no complete `data:` line has
-    /// arrived within [`Self::idle_timeout`] — a wedged upstream (one that
+    /// arrived within `Self::idle_timeout` — a wedged upstream (one that
     /// sends keep-alive comments or nothing at all) surfaces as a read error
     /// instead of hanging the turn forever. The error wording keeps the
     /// `error reading SSE stream:` prefix so the engine's retry

@@ -2,6 +2,8 @@
 name = "mirri-server"
 edition.workspace = true
 version.workspace = true
+# 内部 crate：从不发布（check-dep-versions 门禁要求）
+publish = false
 license.workspace = true
 
 [features]
@@ -32,14 +34,14 @@ async-trait = "0.1"
 axum = { version = "0.8", features = ["ws"] }
 tokio-tungstenite = "0.29"
 tower-http = { version = "0.6", features = ["cors", "fs"] }
-base64 = "0.22"
-getrandom = "0.3"
+base64 = { workspace = true }
+getrandom = { workspace = true }
 subtle = "2"
 uuid = { workspace = true }
 chrono = { workspace = true }
 futures = { workspace = true }
 walkdir = "2"
-toml = "0.8"
+toml = { workspace = true }
 # `compression` (compile-time gzip via include-flate) keeps the ~21 MB SPA
 # from landing in the binary verbatim — JS text compresses ~70-75%, so the
 # embedded-web binary stays ~13 MB smaller. Decompression happens per `get()`
@@ -54,3 +56,6 @@ mirri-test-support = { path = "../mirri-test-support" }
 tokio = { workspace = true, features = ["test-util"] }
 tempfile = "3"
 reqwest = { workspace = true }
+
+[lints]
+workspace = true

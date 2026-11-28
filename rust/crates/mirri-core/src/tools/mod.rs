@@ -1,7 +1,7 @@
 //! Built-in agent tools.
 //!
 //! These are the core tools registered into every
-//! [`ToolManager`](crate::tool_registry::ToolManager) when an agent is
+//! [`ToolManager`] when an agent is
 //! created. They cover the canonical agent operations:
 //!
 //! - OS access: [`BashTool`], [`ReadTool`], [`WriteTool`], [`EditTool`],

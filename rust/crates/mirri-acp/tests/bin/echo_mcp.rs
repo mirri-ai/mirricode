@@ -2,7 +2,7 @@
 //! conformance suite.
 //!
 //! It speaks just enough of the MCP protocol for
-//! [`McpConnectionManager`](mirri_mcp::McpConnectionManager) to connect and
+//! `McpConnectionManager` to connect and
 //! discover its single tool: `initialize` → `tools/list` → `tools/call`.
 //! The tool echoes back its `text` argument.
 //!

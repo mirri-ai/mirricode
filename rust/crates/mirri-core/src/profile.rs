@@ -38,7 +38,7 @@
 //!
 //! # Write channel (R4-1: `.md` read-modify-write)
 //!
-//! [`ProfileManager::upsert_profile`] / [`delete_profile`] persist under the
+//! [`ProfileManager::upsert_profile`] / `delete_profile` persist under the
 //! user agents root (`<mirri-home>/agents/`) in the unified `.md` format —
 //! no longer the legacy `<dir>/<name>.toml`. An upsert over an existing
 //! `.md` rewrites it surgically ([`write::rewrite_agent_md`]): only the
@@ -56,10 +56,10 @@
 //!
 //! # Enablement source (R3-3): the file flag alone
 //!
-//! [`ServerConfig::disabled_agents`] is **retired** as an enablement
+//! `ServerConfig::disabled_agents` is **retired** as an enablement
 //! source. The key still parses, round-trips, and stays exposed on the
 //! config wire (old config.toml files keep working — see
-//! [`ServerConfig::disabled_agents_deprecation_notice`]), but the engine no
+//! `ServerConfig::disabled_agents_deprecation_notice`), but the engine no
 //! longer consults it: the profile file's own `enabled = false` flag
 //! (after the essential exemption, [`is_file_disabled`]) is the sole
 //! semantic source. A profile named in the config key with no file flag is
@@ -119,7 +119,7 @@
 //! file overrides it like any other content (D16). The pre-R3-4 model
 //! stored inline subagent *definitions* (`[[subagents]]` tables with
 //! model/prompt/tool overrides, consumed nowhere at dispatch); a legacy
-//! file declaring those still loads — [`parse_profile_entry`] migrates
+//! file declaring those still loads — `parse_profile_entry` migrates
 //! them to their names with a one-time per-file warning, at the same
 //! parse-time normalization point the TS `parseSubagents` occupies
 //! (`packages/agent-profile/src/parse.ts`). The `.md` bridge maps the
@@ -275,7 +275,7 @@ pub struct AgentProfile {
     /// This is a *name* list, not the pre-R3-4 inline *definition* shape
     /// (`[[subagents]]` tables with model / prompt / tool overrides): a
     /// legacy file declaring those still loads —
-    /// [`parse_profile_entry`]'s migration extracts the names (see the
+    /// `parse_profile_entry`'s migration extracts the names (see the
     /// [module docs](self)). Consumed at dispatch through
     /// [`subagent_allowlist_for`].
     pub subagents: Option<Vec<String>>,
@@ -580,7 +580,7 @@ pub struct ProfileManager {
 }
 
 /// The names of the built-in profiles every [`ProfileManager`] registers
-/// (see [`builtin_profiles`]).
+/// (see `builtin_profiles`).
 pub const BUILTIN_PROFILE_NAMES: &[&str] = &["agent", "coder", "explore", "plan"];
 
 /// The name of the essential default profile — the TS
@@ -1925,7 +1925,7 @@ pub fn substitute_base_prompt_token(
 /// instead of the builtin template — the same `${var}` expansion (with
 /// `${base_prompt}` bound to the builtin empty-context render, role slot
 /// emptied) and the same exactly-once role-slot policy
-/// ([`append_role_to_override`]) the session's `None` branch applies, so
+/// (`append_role_to_override`) the session's `None` branch applies, so
 /// the wire row's read-only view matches what a created agent would
 /// actually run.
 pub fn render_effective_system_prompt_with_override(
@@ -2226,7 +2226,7 @@ fn warn_legacy_subagents_migrated(path: &Path, names: &[String]) {
 /// The values the rust engine produces today:
 ///
 /// - [`ProfileSource::Builtin`] — the four built-ins every manager seeds
-///   (`agent` / `coder` / `explore` / `plan`, [`builtin_profiles`]).
+///   (`agent` / `coder` / `explore` / `plan`, `builtin_profiles`).
 ///   Built-ins never flow through discovery, so the tag is attached where
 ///   profiles enter the manager: the seeding
 ///   ([`ProfileManager::new`] / [`ProfileManager::clear`]), the discovery
@@ -2471,7 +2471,7 @@ struct NameMergeState {
 /// R3-5 multi-source merge projection.
 ///
 /// Each root (a [`ProfileSourceRoot`] — a path plus its TS source tag) is
-/// walked recursively (max depth [`MAX_PROFILE_SCAN_DEPTH`], skipping
+/// walked recursively (max depth `MAX_PROFILE_SCAN_DEPTH`, skipping
 /// dot-directories and `node_modules`), in **source-priority order** —
 /// highest priority first (the TS `AGENT_PROFILE_SOURCE_PRIORITY`), with
 /// equal-priority roots keeping the caller's relative order — so the
@@ -2495,12 +2495,12 @@ struct NameMergeState {
 /// with an explicit reason (the rust engine reads `.md`/`.toml`/`.json`);
 /// files with other extensions are ignored by the scan. After the set
 /// parses, legacy `extends` declarations are flattened with per-file
-/// skip-and-collect (see [`flatten_extends_entries`]).
+/// skip-and-collect (see `flatten_extends_entries`).
 ///
 /// A root that does not exist contributes nothing (the TS
 /// "missing = nothing here" rule); a root that exists but cannot be listed
 /// is an error, so callers can keep prior state. An unreadable
-/// **sub**directory is skip-and-collect (see [`walk_profile_dir`]) — one
+/// **sub**directory is skip-and-collect (see `walk_profile_dir`) — one
 /// locked directory never aborts the scan. Directory scanning and
 /// file reads go through the injected [`SyncFs`] provider.
 pub fn discover_profiles(

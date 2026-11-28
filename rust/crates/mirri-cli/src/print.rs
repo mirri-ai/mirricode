@@ -1,7 +1,7 @@
 //! `mirri print` — non-interactive single-prompt mode (P1-11).
 //!
 //! Sends one prompt to the engine through the in-process
-//! [`EmbeddedServer`](mirri_embedded::EmbeddedServer) in **wait mode**: the
+//! [`EmbeddedServer`] in **wait mode**: the
 //! session is created, the message is sent, and the CLI blocks until the turn
 //! ends, streaming assistant text to stdout as it is produced.
 //!

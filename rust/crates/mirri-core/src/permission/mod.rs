@@ -433,7 +433,7 @@ impl PermissionManager {
     /// Create a new manager with the given mode, rules, and engine services.
     ///
     /// The services are consulted by the session-dependent policies:
-    /// [`policies::PlanModeGuardDenyPolicy`] (plan mode) and the two swarm
+    /// `policies::PlanModeGuardDenyPolicy` (plan mode) and the two swarm
     /// policies (swarm mode). The hook engine feeds the observation-only
     /// `PermissionResult` fire from
     /// [`before_tool_call`](Self::before_tool_call) — it is not a policy

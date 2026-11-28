@@ -155,10 +155,10 @@ pub struct TurnEndResult {
 pub type ApprovalWaitHook = std::sync::Arc<dyn Fn(bool) + Send + Sync>;
 
 /// 1. `TurnFlow` (outer mutex in `embedded_server.rs`)
-/// 2. `compaction` (Arc<Mutex<FullCompaction>>)
-/// 3. `steer_buffer` (Arc<Mutex<SteerBuffer>>)
-/// 4. `memory` (Arc<Mutex<ContextMemory>>)
-/// 5. `deduper` (local Mutex<Deduper>)
+/// 2. `compaction` (`Arc<Mutex<FullCompaction>>`)
+/// 3. `steer_buffer` (`Arc<Mutex<SteerBuffer>>`)
+/// 4. `memory` (`Arc<Mutex<ContextMemory>>`)
+/// 5. `deduper` (local `Mutex<Deduper>`)
 ///
 /// All locks are held only for short synchronous critical sections,
 /// never across `.await` points.
@@ -666,7 +666,7 @@ impl TurnFlow {
     }
 
     /// Set the `by_model` key the usage sink records under — the agent's
-    /// configured model ALIAS (TS parity, N4; see [`Self::usage_model_key`]).
+    /// configured model ALIAS (TS parity, N4; see `Self::usage_model_key`).
     /// Wire it alongside [`Self::set_usage_sink`] wherever the agent config
     /// is in scope; without it the fallback is `llm.model_name()`. Safe to
     /// call mid-turn through the shared handle (see
@@ -814,7 +814,7 @@ impl TurnFlow {
     }
 
     /// Wire the session-scoped turn-id allocator this flow draws from — the
-    /// handle [`SessionArtifacts::turn_id_counter`] hands out (see the
+    /// handle `SessionArtifacts::turn_id_counter` hands out (see the
     /// struct-level docs of [`crate::session::SessionArtifacts`]). Every
     /// creation point of a session's flows wires the same handle, so the
     /// session's `turn.ended` ids form ONE numeric namespace: a close →
@@ -1206,7 +1206,7 @@ impl TurnFlow {
     /// Appends the user message, runs the step loop (with hooks), and returns
     /// the turn result. The LLM provider is resolved through `llm_resolver`
     /// at every loop step, so a mid-turn model switch applies on the next
-    /// LLM call (see [`crate::loop_engine::run_turn`]).
+    /// LLM call (see [`crate::loop_engine::run_turn()`]).
     ///
     /// `with_skills` is the ADR-006 admission stamp: the deduped activated
     /// skill list attached to THIS user prompt's in-memory `ContextMessage`

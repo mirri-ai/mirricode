@@ -1059,7 +1059,7 @@ impl McpConnectionManager {
     ///
     /// Sets `config.enabled` to `true`, closes any existing client (if the
     /// server is still connected), and performs a fresh connect + discover
-    /// cycle via [`do_connect`](Self::do_connect).
+    /// cycle via `do_connect`.
     #[instrument(skip(self), fields(server = %name))]
     pub async fn enable_server(&self, name: &str) -> McpResult<()> {
         let conn_arc = {

@@ -267,7 +267,7 @@ impl WorkspaceScope {
     ///
     /// `tasks_dir` (normally `<session_dir>/tasks`) roots on-disk
     /// persistence for the session's background tasks; `None` keeps the
-    /// session's [`TaskManager`] purely in memory.
+    /// session's [`TaskManager`](crate::task::TaskManager) purely in memory.
     pub async fn create_session_with_config(
         &self,
         id: SessionId,

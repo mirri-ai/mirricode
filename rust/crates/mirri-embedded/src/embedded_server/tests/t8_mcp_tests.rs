@@ -128,7 +128,6 @@ impl MockOAuthMcpServer {
 /// Route one request of the OAuth+MCP mock: the MCP endpoint enforces the
 /// bearer, the OAuth endpoints serve discovery, registration, the authorize
 /// redirect, and both token grants.
-#[allow(clippy::too_many_arguments)]
 fn oauth_mock_route(
     base_url: &str,
     method: &str,
@@ -767,7 +766,6 @@ async fn restart_mock_mcp_http_server(url: &str) {
 /// runs as the first engine call, then the response returns immediately —
 /// the lazy-connect spawn never blocks the session (the S2 fix pinned).
 #[tokio::test]
-#[allow(clippy::await_holding_lock)] // the hermetic $HOME pin holds the workspace env lock across the async body
 async fn should_return_session_create_immediately_when_the_mcp_server_is_slow() {
     let (home, workspace) = layered_mcp_fixture(
         json!({}),
@@ -1799,7 +1797,6 @@ impl PlainMcpMock {
 /// it — the outer test observes completion through a channel timeout.
 // The read guard is deliberately held across an await (the turn shape
 // under test) — the production pattern, not a bug to fix in the test.
-#[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn should_not_deadlock_when_registrations_collide_with_a_turns_tool_table_read_guard() {
     let mock = PlainMcpMock::start().await;

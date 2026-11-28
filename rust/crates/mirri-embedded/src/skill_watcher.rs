@@ -4,7 +4,7 @@
 //! One watcher per built workspace runtime, mounted right after the
 //! runtime is built and dropped when the registry removes the workspace
 //! (the lifetime rule of decision 1). The listen set is the full
-//! four-channel root list ([`WorkspaceScope::skill_root_paths`]) plus the
+//! four-channel root list (`WorkspaceScope::skill_root_paths`) plus the
 //! config `extra_skill_dirs` and the plugin-derived roots — refreshed and
 //! re-mounted idempotently after every completed reload, because the
 //! config can change the extra dirs and a `plugin.reload` can add or
