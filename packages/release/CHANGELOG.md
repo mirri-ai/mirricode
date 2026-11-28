@@ -1,5 +1,31 @@
 # Changelog
 
+## 3.5.0
+
+### Minor Changes
+
+- [#244](https://github.com/mirri-ai/mirricode/pull/244) [`dafbb11`](https://github.com/mirri-ai/mirricode/commit/dafbb117dbae076e818313c3c24117427584b39e) Thanks [@im-bravo](https://github.com/im-bravo)! - Approval requests now carry everything the card needs the moment they are announced, so an approval opened in a second window, restored after a reconnect, or replayed from the session log shows its full content instead of a bare tool name. Shell approvals show the working directory and say when a command is definitely destructive (for example a recursive force-delete outside the workspace or a `sudo` command), and they explain when a URL actually resolves to a private-network address or when an action touches a system-protected folder. The always-allow shortcut has been removed from the approval card: change how often a tool asks from the permission settings instead. The shared protocol contract now describes the approval payload the engine really sends and accepts the honest "no expiry" form of an approval.
+
+- [#242](https://github.com/mirri-ai/mirricode/pull/242) [`6ac9a37`](https://github.com/mirri-ai/mirricode/commit/6ac9a371cf4c18f4968441a7023836cb18bc508a) Thanks [@im-bravo](https://github.com/im-bravo)! - Add JetBrains IDEs to the desktop "Open in" menu: IntelliJ IDEA, WebStorm, PyCharm, GoLand, PhpStorm, CLion, Rider and RustRover are now detected on both macOS and Windows, including Community Edition installs and Toolbox-managed ones. The menu also no longer omits Windows editors such as VS Code and Cursor, and File Explorer now opens the workspace folder instead of failing silently.
+
+- [#244](https://github.com/mirri-ai/mirricode/pull/244) [`dafbb11`](https://github.com/mirri-ai/mirricode/commit/dafbb117dbae076e818313c3c24117427584b39e) Thanks [@im-bravo](https://github.com/im-bravo)! - Stopping a session now silences it until you speak again: while a session is stopped, its own system triggers — a background task finishing, a session timer coming due, a goal's continuation, a subagent picking its work back up — no longer start new turns or make model calls, so a session you walked away from cannot quietly resume spending. The stopped state survives a restart, forking a stopped session starts a fresh one that runs normally, and the session list reports which sessions are stopped. Sending a message, steering the turn, resuming the goal or running a scheduled task by hand brings the session back — and whatever those triggers were holding (a task notification, a timer that came due) is delivered then.
+
+- [#244](https://github.com/mirri-ai/mirricode/pull/244) [`dafbb11`](https://github.com/mirri-ai/mirricode/commit/dafbb117dbae076e818313c3c24117427584b39e) Thanks [@im-bravo](https://github.com/im-bravo)! - Stopping a turn now interrupts running tool calls immediately instead of waiting on them: a tool that never returns can no longer hold the turn hostage, and the turn can settle without waiting on it. For MCP tool calls, the engine also tells the server the request was cancelled so it can drop its work, and the connection stays usable for the next call.
+
+- [#244](https://github.com/mirri-ai/mirricode/pull/244) [`dafbb11`](https://github.com/mirri-ai/mirricode/commit/dafbb117dbae076e818313c3c24117427584b39e) Thanks [@im-bravo](https://github.com/im-bravo)! - Stopping a running turn now leaves a complete turn record: stopping is normally immediate, and even with a call that never returns the turn ends within a bounded wait (up to a couple of seconds when a call is stuck), so the stopped turn keeps the work it had already finished when you replay or fork it.
+
+  Interrupted calls are recorded as what they are. A call the engine had to abandon is marked unknown instead of failed, and an abandoned network call is flagged for verification.
+
+### Patch Changes
+
+- [#242](https://github.com/mirri-ai/mirricode/pull/242) [`6ac9a37`](https://github.com/mirri-ai/mirricode/commit/6ac9a371cf4c18f4968441a7023836cb18bc508a) Thanks [@im-bravo](https://github.com/im-bravo)! - Fix "Open in" on Windows doing nothing. File Explorer now shows the folder window instead of opening it invisibly, installed editors launch reliably, and a workspace whose recorded path lost its drive letter is repaired before launching instead of silently doing nothing.
+
+- [#244](https://github.com/mirri-ai/mirricode/pull/244) [`dafbb11`](https://github.com/mirri-ai/mirricode/commit/dafbb117dbae076e818313c3c24117427584b39e) Thanks [@im-bravo](https://github.com/im-bravo)! - Fix disabled skills still being advertised to the model in the skill listing: a skill disabled by the user kept appearing in the agent's available-skills list, so the agent kept attempting to invoke it and hitting a disabled error. Disabled skills are now removed from the listing entirely, and re-enabling brings them back on the next session.
+
+- [#244](https://github.com/mirri-ai/mirricode/pull/244) [`dafbb11`](https://github.com/mirri-ai/mirricode/commit/dafbb117dbae076e818313c3c24117427584b39e) Thanks [@im-bravo](https://github.com/im-bravo)! - web: Fix approval cards with a large diff, plan, or file preview pushing their own action buttons out of the window. The card now scrolls its content so Approve and Reject stay visible.
+
+- [#244](https://github.com/mirri-ai/mirricode/pull/244) [`dafbb11`](https://github.com/mirri-ai/mirricode/commit/dafbb117dbae076e818313c3c24117427584b39e) Thanks [@im-bravo](https://github.com/im-bravo)! - web: Collapse the reasoning block to a single line — "Thinking" while the model is reasoning, then "Thought 5s" once it finishes. The chevron that opens the full text appears on hover (always visible on touch), and the opened text scrolls in a six-line window instead of growing without a limit.
+
 ## 3.4.0
 
 ### Minor Changes
