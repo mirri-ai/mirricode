@@ -2207,7 +2207,6 @@ impl TurnFlow {
                 self.steer_buffer.clone(),
                 deduper.clone(),
                 injection.clone(),
-                cancel.clone(),
                 hooks_config,
                 llm.clone(),
                 self.permission_manager.clone(),

@@ -23070,7 +23070,7 @@ async fn should_reject_remove_but_accept_tool_filter_when_expected_revision_matc
 /// real connect + tool round-trip with zero external binaries. The handle
 /// keeps the accept loop alive; dropping it stops the server.
 struct MockMcpHttpServer {
-    #[allow(dead_code)] // held for lifetime; the loop ends with the runtime
+    /// Keeps the accept loop alive; dropping it ends the loop with the runtime.
     handle: tokio::task::JoinHandle<()>,
     url: String,
     /// Fires once per `tools/call` request the mock receives, before the

@@ -114,17 +114,6 @@ impl MockResponse {
         }
     }
 
-    #[allow(dead_code)]
-    fn stream_error(message: &str) -> Self {
-        Self {
-            text: String::new(),
-            tool_calls: Vec::new(),
-            stop_reason: String::new(),
-            usage: LlmUsage::default(),
-            error: Some(message.to_string()),
-            chat_error: None,
-        }
-    }
 
     fn chat_error(message: &str) -> Self {
         Self {
@@ -14064,7 +14053,7 @@ impl MockResponse {
         }
     }
 
-    #[allow(dead_code)]
+
     fn error(message: &str) -> Self {
         Self {
             text: String::new(),
@@ -14124,11 +14113,6 @@ impl MockLlm {
         }
     }
 
-    #[allow(dead_code)]
-    fn with_retryable(mut self, retryable: bool) -> Self {
-        self.retryable = retryable;
-        self
-    }
 }
 
 impl Llm for MockLlm {
@@ -16197,7 +16181,6 @@ fn make_hooks_with_permission_and_callback(
     let steer_buffer = Arc::new(Mutex::new(SteerBuffer::new()));
     let deduper = Arc::new(Mutex::new(ToolCallDeduplicator::new()));
     let injection = Arc::new(mirri_core::turn_flow::InjectionManager::new());
-    let cancel = CancelToken::new();
     let activity = Arc::new(mirri_core::turn_flow::ActivityTracker::new(
         compaction.clone(),
     ));
@@ -16207,7 +16190,6 @@ fn make_hooks_with_permission_and_callback(
         steer_buffer,
         deduper,
         injection,
-        cancel,
         TurnFlowHooksConfig::default(),
         Arc::new(DummyLlm),
         pm,
@@ -16673,7 +16655,6 @@ async fn should_fire_permission_request_as_observation_when_policy_asks() {
         steer_buffer,
         deduper,
         injection,
-        cancel.clone(),
         TurnFlowHooksConfig {
             hook_engine: Some(engine),
             ..TurnFlowHooksConfig::default()
@@ -16875,7 +16856,6 @@ fn make_hooks_with_permission_callback_and_kernel(
     let steer_buffer = Arc::new(Mutex::new(SteerBuffer::new()));
     let deduper = Arc::new(Mutex::new(ToolCallDeduplicator::new()));
     let injection = Arc::new(mirri_core::turn_flow::InjectionManager::new());
-    let cancel = CancelToken::new();
     let activity = Arc::new(mirri_core::turn_flow::ActivityTracker::new(
         compaction.clone(),
     ));
@@ -16885,7 +16865,6 @@ fn make_hooks_with_permission_callback_and_kernel(
         steer_buffer,
         deduper,
         injection,
-        cancel,
         TurnFlowHooksConfig {
             interaction_kernel,
             ..TurnFlowHooksConfig::default()
@@ -17385,7 +17364,6 @@ fn hooks_with_recorded_ask(
         Arc::new(Mutex::new(SteerBuffer::new())),
         Arc::new(Mutex::new(ToolCallDeduplicator::new())),
         Arc::new(InjectionManager::new()),
-        CancelToken::new(),
         TurnFlowHooksConfig {
             interaction_kernel,
             ..TurnFlowHooksConfig::default()
@@ -18052,7 +18030,6 @@ fn make_hooks_with_goal(
     let steer_buffer = Arc::new(Mutex::new(SteerBuffer::new()));
     let deduper = Arc::new(Mutex::new(ToolCallDeduplicator::new()));
     let injection = Arc::new(mirri_core::turn_flow::InjectionManager::new());
-    let cancel = CancelToken::new();
     let activity = Arc::new(mirri_core::turn_flow::ActivityTracker::new(
         compaction.clone(),
     ));
@@ -18062,7 +18039,6 @@ fn make_hooks_with_goal(
         steer_buffer,
         deduper,
         injection,
-        cancel,
         TurnFlowHooksConfig::default(),
         Arc::new(DummyLlm),
         None,
@@ -18089,7 +18065,6 @@ fn make_hooks_with_goal_and_steer(
     let steer_buffer = Arc::new(Mutex::new(SteerBuffer::new()));
     let deduper = Arc::new(Mutex::new(ToolCallDeduplicator::new()));
     let injection = Arc::new(mirri_core::turn_flow::InjectionManager::new());
-    let cancel = CancelToken::new();
     let activity = Arc::new(mirri_core::turn_flow::ActivityTracker::new(
         compaction.clone(),
     ));
@@ -18099,7 +18074,6 @@ fn make_hooks_with_goal_and_steer(
         steer_buffer.clone(),
         deduper,
         injection,
-        cancel,
         TurnFlowHooksConfig::default(),
         Arc::new(DummyLlm),
         None,
@@ -18129,7 +18103,6 @@ fn make_hooks_with_goal_and_steer_and_recorder(
     let steer_buffer = Arc::new(Mutex::new(SteerBuffer::new()));
     let deduper = Arc::new(Mutex::new(ToolCallDeduplicator::new()));
     let injection = Arc::new(mirri_core::turn_flow::InjectionManager::new());
-    let cancel = CancelToken::new();
     let activity = Arc::new(mirri_core::turn_flow::ActivityTracker::new(
         compaction.clone(),
     ));
@@ -18139,7 +18112,6 @@ fn make_hooks_with_goal_and_steer_and_recorder(
         steer_buffer.clone(),
         deduper,
         injection,
-        cancel,
         TurnFlowHooksConfig {
             wire_recorder: Some(Arc::new(CollectingWireRecorder(recorded))
                 as Arc<dyn WireOpRecorder>),
@@ -18174,7 +18146,6 @@ fn make_hooks_with_goal_and_steer_and_recorder_and_todo(
     let steer_buffer = Arc::new(Mutex::new(SteerBuffer::new()));
     let deduper = Arc::new(Mutex::new(ToolCallDeduplicator::new()));
     let injection = Arc::new(mirri_core::turn_flow::InjectionManager::new());
-    let cancel = CancelToken::new();
     let activity = Arc::new(mirri_core::turn_flow::ActivityTracker::new(
         compaction.clone(),
     ));
@@ -18184,7 +18155,6 @@ fn make_hooks_with_goal_and_steer_and_recorder_and_todo(
         steer_buffer.clone(),
         deduper,
         injection,
-        cancel,
         TurnFlowHooksConfig {
             wire_recorder: Some(Arc::new(CollectingWireRecorder(recorded))
                 as Arc<dyn WireOpRecorder>),

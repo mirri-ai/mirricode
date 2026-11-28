@@ -3475,17 +3475,6 @@ impl MockResponse {
         self
     }
 
-    #[allow(dead_code)]
-    fn error(message: &str) -> Self {
-        Self {
-            text: String::new(),
-            think_text: String::new(),
-            tool_calls: Vec::new(),
-            stop_reason: String::new(),
-            usage: LlmUsage::default(),
-            error: Some(message.to_string()),
-        }
-    }
 }
 
 struct MockLlm {
@@ -3503,12 +3492,6 @@ impl MockLlm {
             responses: Arc::new(Mutex::new(responses)),
             retryable: false,
         }
-    }
-
-    #[allow(dead_code)]
-    fn with_retryable(mut self, retryable: bool) -> Self {
-        self.retryable = retryable;
-        self
     }
 }
 

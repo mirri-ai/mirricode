@@ -117,36 +117,11 @@ impl WorkspaceScope {
         }
     }
 
-    /// The default skill-root candidates this workspace scans — the
-    /// discovery-channel paths [`Self::discover_default_skill_roots`]
-    /// iterates, as an ordered `(path, source)` sequence: the project
-    /// `.agents/skills` and `.mirri-code/skills` directories plus the
-    /// user's `$HOME/.agents/skills` (when HOME is set). The user-brand
-    /// dir (`<mirri home>/skills`) is NOT part of this sequence — the
-    /// workspace scope does not know the Mirri home (its resolution is
-    /// injected at the composition root). Superseded as the listen-set
-    /// source by [`Self::skill_root_paths`] (which rides the shared
-    /// channel list); retained for its original callers.
-    #[allow(dead_code)]
-    fn default_skill_root_paths(&self) -> Vec<(PathBuf, SkillSource)> {
-        let mut candidates = vec![
-            (self.cwd.join(".agents/skills"), SkillSource::Project),
-            (self.cwd.join(".mirri-code/skills"), SkillSource::Project),
-        ];
-        if let Some(home) = std::env::var_os("HOME") {
-            candidates.push((
-                Path::new(&home).join(".agents/skills"),
-                SkillSource::User,
-            ));
-        }
-        candidates
-    }
 
-    /// The scratch-build twin of [`Self::default_skill_root_paths`] with the
-    /// home injected (the `resolve_*_from` convention of `mirri-os/src/home.rs`):
-    /// tests pass the fake home directly instead of pinning `$HOME`.
+    /// The scratch-build skill-root candidates with the home injected (the
+    /// `resolve_*_from` convention of `mirri-os/src/home.rs`): tests pass the
+    /// fake home directly instead of pinning `$HOME`.
     #[cfg(test)]
-    #[allow(dead_code)]
     fn default_skill_root_paths_from(
         &self,
         home_dir: Option<&Path>,

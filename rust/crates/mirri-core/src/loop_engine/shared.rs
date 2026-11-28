@@ -172,11 +172,6 @@ impl CollectedStream {
         }
     }
 
-    /// Convert into an `EngineError` if a stream error was collected.
-    #[allow(dead_code)]
-    pub fn into_error(self) -> Option<EngineError> {
-        self.stream_error.map(EngineError::ProviderError)
-    }
 }
 
 /// Consume an [`LlmEventStream`], collecting all data into a [`CollectedStream`].

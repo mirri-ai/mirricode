@@ -72,7 +72,6 @@ pub(crate) fn count_turn_tail(ops: &[WireOp]) -> TurnTail {
 /// no mutation of the input.
 // F1 lands the truncation core ahead of its callers (F2+ wire the fork
 // RPC into SessionManager); the pipeline is exercised by unit tests now.
-#[allow(dead_code)]
 pub(crate) fn truncate_ops_at_turn(ops: &[WireOp], target_turn: u64) -> SessionResult<Vec<WireOp>> {
     let mut cut_index: Option<usize> = None;
     // Available turn ids seen so far (for the error message's range).
@@ -133,13 +132,11 @@ pub(crate) fn truncate_ops_at_turn(ops: &[WireOp], target_turn: u64) -> SessionR
 /// other ops — the `metadata` header included — pass through unchanged.
 // F1 lands the filter core ahead of its callers (F2+ wire the fork RPC
 // into SessionManager); the pipeline is exercised by unit tests now.
-#[allow(dead_code)]
 pub(crate) fn filter_forked_ops(ops: Vec<WireOp>) -> Vec<WireOp> {
     ops.into_iter().filter_map(rewrite_for_fork).collect()
 }
 
 /// One op's fork decision: `None` drops it, `Some(rewritten)` keeps it.
-#[allow(dead_code)]
 fn rewrite_for_fork(op: WireOp) -> Option<WireOp> {
     match op {
         // ADR-F1: cron state is source-session-local; the forked session

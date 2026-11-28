@@ -29,7 +29,6 @@ use std::time::Instant;
 
 use serde_json::json;
 
-use crate::cancel::CancelToken;
 use crate::compaction::{
     CompactionBeginParams, CompactionSource, FullCompaction, hook_additional_context_messages,
 };
@@ -491,9 +490,6 @@ pub struct TurnFlowHooks {
     deduper: Arc<Mutex<ToolCallDeduplicator>>,
     /// Shared injection manager.
     injection: Arc<InjectionManager>,
-    /// Cancellation token (cloned — the hooks don't own the cancel lifecycle).
-    #[allow(dead_code)]
-    cancel: CancelToken,
     /// Hooks configuration.
     config: TurnFlowHooksConfig,
     /// Optional interaction kernel (B4-a): the permission `Ask` flow's
@@ -571,7 +567,6 @@ impl TurnFlowHooks {
         steer_buffer: Arc<Mutex<SteerBuffer>>,
         deduper: Arc<Mutex<ToolCallDeduplicator>>,
         injection: Arc<InjectionManager>,
-        cancel: CancelToken,
         config: TurnFlowHooksConfig,
         llm: Arc<dyn Llm>,
         permission_manager: Option<Arc<PermissionManager>>,
@@ -590,7 +585,6 @@ impl TurnFlowHooks {
             steer_buffer,
             deduper,
             injection,
-            cancel,
             permission_manager: config.permission_manager.clone().or(permission_manager),
             asked_ops_recorder: config.asked_ops_recorder.clone(),
             approval_wait_hook: config.approval_wait_hook.clone(),
@@ -2989,7 +2983,6 @@ mod tests {
                 crate::turn_flow::ToolCallDeduplicator::new(),
             )),
             Arc::new(crate::turn_flow::injection::InjectionManager::new()),
-            crate::cancel::CancelToken::new(),
             TurnFlowHooksConfig {
                 permission_manager: Some(Arc::clone(&manager)),
                 turn_origin: crate::permission::TurnOriginContext::Interactive,
@@ -3068,7 +3061,6 @@ mod tests {
                 crate::turn_flow::ToolCallDeduplicator::new(),
             )),
             Arc::new(crate::turn_flow::injection::InjectionManager::new()),
-            crate::cancel::CancelToken::new(),
             TurnFlowHooksConfig {
                 permission_manager: Some(Arc::clone(&manual)),
                 turn_origin: crate::permission::TurnOriginContext::Interactive,
@@ -3171,7 +3163,6 @@ mod tests {
                 crate::turn_flow::ToolCallDeduplicator::new(),
             )),
             Arc::new(crate::turn_flow::injection::InjectionManager::new()),
-            crate::cancel::CancelToken::new(),
             TurnFlowHooksConfig {
                 permission_manager: Some(Arc::clone(&pm)),
                 turn_origin: crate::permission::TurnOriginContext::Cron {
@@ -3273,7 +3264,6 @@ mod tests {
                 crate::turn_flow::ToolCallDeduplicator::new(),
             )),
             Arc::new(crate::turn_flow::injection::InjectionManager::new()),
-            crate::cancel::CancelToken::new(),
             TurnFlowHooksConfig {
                 permission_manager: Some(Arc::clone(&pm)),
                 turn_origin: crate::permission::TurnOriginContext::Cron {
@@ -3392,7 +3382,6 @@ mod tests {
                 crate::turn_flow::ToolCallDeduplicator::new(),
             )),
             Arc::new(crate::turn_flow::injection::InjectionManager::new()),
-            crate::cancel::CancelToken::new(),
             TurnFlowHooksConfig {
                 permission_manager: Some(Arc::clone(&pm)),
                 interaction_kernel: Some(std::sync::Arc::clone(&kernel)),
@@ -3526,7 +3515,6 @@ mod tests {
                 crate::turn_flow::ToolCallDeduplicator::new(),
             )),
             Arc::new(crate::turn_flow::injection::InjectionManager::new()),
-            crate::cancel::CancelToken::new(),
             TurnFlowHooksConfig {
                 permission_manager: Some(Arc::clone(&pm)),
                 interaction_kernel: Some(std::sync::Arc::clone(&kernel)),
@@ -3645,7 +3633,6 @@ mod tests {
                 crate::turn_flow::ToolCallDeduplicator::new(),
             )),
             Arc::new(crate::turn_flow::injection::InjectionManager::new()),
-            crate::cancel::CancelToken::new(),
             TurnFlowHooksConfig {
                 permission_manager: Some(Arc::clone(&pm)),
                 interaction_kernel: Some(std::sync::Arc::clone(&kernel)),
@@ -3838,7 +3825,6 @@ mod tests {
                 crate::turn_flow::ToolCallDeduplicator::new(),
             )),
             Arc::new(crate::turn_flow::injection::InjectionManager::new()),
-            crate::cancel::CancelToken::new(),
             TurnFlowHooksConfig {
                 permission_manager: Some(Arc::clone(&pm)),
                 turn_origin: origin,
@@ -4053,7 +4039,6 @@ mod tests {
                 crate::turn_flow::ToolCallDeduplicator::new(),
             )),
             Arc::new(crate::turn_flow::injection::InjectionManager::new()),
-            crate::cancel::CancelToken::new(),
             TurnFlowHooksConfig {
                 permission_manager: Some(Arc::clone(&pm)),
                 turn_origin: crate::permission::TurnOriginContext::Cron {

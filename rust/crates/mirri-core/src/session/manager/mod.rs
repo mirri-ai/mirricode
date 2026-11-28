@@ -180,11 +180,6 @@ pub struct SessionInfo {
     pub last_used_at: Option<chrono::DateTime<Utc>>,
 }
 
-#[allow(dead_code)]
-fn default_session_status() -> SessionStatus {
-    SessionStatus::Running
-}
-
 /// The agent ID given to the single main agent recreated on resume.
 ///
 /// Deterministic so that resuming the same session twice yields the same

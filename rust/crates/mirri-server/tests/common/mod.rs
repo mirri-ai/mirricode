@@ -44,18 +44,11 @@ fn test_engine_config() -> Arc<RwLock<ServerConfig>> {
 }
 
 /// A running test server bound to an ephemeral localhost port.
-///
-/// Each integration-test binary compiles this module on its own, so members
-/// that one binary does not use are allowed to be dead code there.
-#[allow(dead_code)]
 pub struct TestServer {
     /// Address the HTTP (and WebSocket) server is listening on.
     pub addr: SocketAddr,
     /// The server state, kept so tests can inspect or shut it down.
     pub state: ServerState,
-    /// The engine behind the server — kept so tests can address it directly
-    /// (e.g. read the mock through the factory they constructed).
-    pub engine: Arc<dyn EngineAdapter>,
     /// Unix-socket path the IPC transport listens on, when IPC is enabled.
     pub ipc_path: Option<PathBuf>,
     /// Temp persistence root; dropped when the server is dropped.
@@ -77,7 +70,6 @@ struct StartParts {
     turn_stall_timeouts: Option<(Duration, Duration)>,
 }
 
-#[allow(dead_code)]
 impl TestServer {
     /// Boot a server against a temp-dir persistence root, without an LLM
     /// provider factory (the `message.send` engine loop stays disabled) and
@@ -198,7 +190,6 @@ impl TestServer {
         Self {
             addr,
             state,
-            engine,
             ipc_path: None,
             _tmp: tmp,
         }
@@ -256,7 +247,6 @@ impl TestServer {
         Self {
             addr,
             state,
-            engine,
             ipc_path: None,
             _tmp: tmp,
         }
@@ -410,7 +400,6 @@ impl TestServer {
         Self {
             addr,
             state,
-            engine,
             ipc_path,
             _tmp: tmp,
         }
@@ -438,7 +427,6 @@ impl TestServer {
 /// `session_manager` cannot see — the shape the composition root's
 /// registry-backed routing has for non-default-workspace sessions, which
 /// is exactly what the terminal routes must resolve through.
-#[allow(dead_code)]
 pub struct ForeignWorkspaceRouting {
     /// The out-of-band manager owning the session. Public so tests can
     /// reach the session (e.g. create a terminal on its pool).
@@ -447,7 +435,6 @@ pub struct ForeignWorkspaceRouting {
     _tmp: TempDir,
 }
 
-#[allow(dead_code)]
 impl ForeignWorkspaceRouting {
     /// A manager over a fresh trusted workspace + one live session titled
     /// `title`; returns (routing, session_id).

@@ -51,8 +51,8 @@ pub async fn async_lock() -> AsyncEnvGuard {
         .await;
     let std_guard = lock();
     AsyncEnvGuard {
-        guard,
-        std_guard,
+        _guard: guard,
+        _std_guard: std_guard,
         saved: Vec::new(),
     }
 }
@@ -67,10 +67,8 @@ pub async fn async_lock() -> AsyncEnvGuard {
 /// process-env mutation across `.await` points (the sync [`EnvGuard`]
 /// must not span them).
 pub struct AsyncEnvGuard {
-    #[allow(dead_code)]
-    guard: tokio::sync::MutexGuard<'static, ()>,
-    #[allow(dead_code)]
-    std_guard: MutexGuard<'static, ()>,
+    _guard: tokio::sync::MutexGuard<'static, ()>,
+    _std_guard: MutexGuard<'static, ()>,
     saved: Vec<(String, Option<std::ffi::OsString>)>,
 }
 
