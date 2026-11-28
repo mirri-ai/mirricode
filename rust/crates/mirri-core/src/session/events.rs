@@ -127,8 +127,10 @@ pub enum SessionEvent {
     #[serde(rename = "tool_approval_requested")]
     ToolApprovalRequested {
         agent_id: Uuid,
-        tool_name: String,
         request_id: Uuid,
+        /// The full decision content (ADR-012): the event is
+        /// self-sufficient — every client renders the card from it alone.
+        payload: crate::session::approval_payload::ApprovalPayload,
     },
 
     /// A pending tool-approval request was resolved.

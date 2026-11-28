@@ -5,9 +5,13 @@
 //! engine can register it in the [`ToolManager`] and the LLM can call it
 //! like any builtin tool.
 //!
-//! Execution is forwarded to the [`McpConnectionManager::call_tool`] method,
-//! which routes the call to the correct MCP server over its transport
-//! (stdio/SSE). The result is mapped to [`ToolResult`] and returned to the
+//! Execution is forwarded to the [`McpConnectionManager::call_tool_cancellable`]
+//! method, which routes the call to the correct MCP server over its transport
+//! (stdio/SSE) and abandons the wait when the turn's cancel token fires (the
+//! external-tool half of turn-cancellation chokepoint ①: the manager unwinds
+//! its in-flight bookkeeping and sends a best-effort
+//! `notifications/cancelled` carrying the request id, which this layer cannot
+//! see). The result is mapped to [`ToolResult`] and returned to the
 //! engine. A connection-class failure (server killed, transport reset)
 //! additionally marks the connection lost and schedules the automatic
 //! reconnection (plans/07 T8) — the failing call still fails, the next one
@@ -96,7 +100,11 @@ impl Tool for McpBridgeTool {
         let plan = ExecutionPlan {
             accesses: vec![],
             display: ToolInputDisplay::Generic {
-                summary: format!("MCP tool: {display_name}"),
+                // The literal prefix guarantees non-empty content.
+                summary: mirri_core::session::approval_payload::NonEmptyString::new(format!(
+                    "MCP tool: {display_name}"
+                ))
+                .expect("summary carries a literal prefix"),
             },
             approval_rule: display_name.clone(),
             stop_batch_after_this: false,
@@ -104,9 +112,12 @@ impl Tool for McpBridgeTool {
 
         Ok(ToolExecution::Runnable {
             plan,
-            execute: Box::new(move |_ctx| {
+            execute: Box::new(move |ctx| {
                 Box::pin(async move {
-                    match manager.call_tool(&server, &tool, input).await {
+                    match manager
+                        .call_tool_cancellable(&server, &tool, input, ctx.cancel.token())
+                        .await
+                    {
                         Ok(result) => {
                             // Render content blocks to text. MCP tools may
                             // return text, image, or audio blocks; for the
@@ -158,6 +169,19 @@ impl Tool for McpBridgeTool {
                                 injection: None,
                             }
                         }
+                        Err(e) if is_mcp_cancelled(&e) => {
+                            // Chokepoint ① settled the call cooperatively: the
+                            // manager already unwound its in-flight count and
+                            // sent the best-effort `notifications/cancelled`.
+                            // The wording is NOT re-authored here — it is the
+                            // confession factory's network tier, the same one
+                            // the scheduler's race produces, so a call settled
+                            // by a cooperating tool and one dropped by the
+                            // scheduler never diverge (单一措辞源, §4).
+                            mirri_core::tool_registry::midflight_confession(
+                                mirri_core::tool_registry::CancellationClass::Network,
+                            )
+                        }
                         Err(e) => {
                             // A connection-class failure means the server was
                             // lost (killed, transport reset): record the loss
@@ -203,6 +227,13 @@ fn is_connection_loss(error: &mirri_mcp::McpError) -> bool {
             | mirri_mcp::McpError::Transport(_)
             | mirri_mcp::McpError::ConnectionFailed(_)
     )
+}
+
+/// Whether an error is the caller's own cancellation (chokepoint ①) rather
+/// than a server-side failure. Kept separate from [`is_connection_loss`]: a
+/// cancelled call must not mark the server lost nor schedule a reconnect.
+fn is_mcp_cancelled(error: &mirri_mcp::McpError) -> bool {
+    matches!(error, mirri_mcp::McpError::Cancelled)
 }
 
 /// The synthetic `mcp__<server>__authenticate` tool a remote OAuth server
@@ -301,7 +332,11 @@ impl Tool for McpAuthBridgeTool {
         let plan = ExecutionPlan {
             accesses: vec![],
             display: ToolInputDisplay::Generic {
-                summary: format!("MCP OAuth authentication: {display_name}"),
+                // The literal prefix guarantees non-empty content.
+                summary: mirri_core::session::approval_payload::NonEmptyString::new(format!(
+                    "MCP OAuth authentication: {display_name}"
+                ))
+                .expect("summary carries a literal prefix"),
             },
             approval_rule: display_name.clone(),
             stop_batch_after_this: false,

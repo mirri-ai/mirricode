@@ -512,7 +512,9 @@
     "ToolInputDisplay": {
       "oneOf": [
         { "type": "object", "required": ["kind", "command"], "additionalProperties": false,
-          "properties": { "kind": { "const": "command" }, "command": { "type": "string" } } },
+          "properties": { "kind": { "const": "command" }, "command": { "type": "string" },
+            "cwd": { "type": "string", "description": "命令实际执行目录（SDR-009 决策 3）；缺省省略" },
+            "danger": { "type": "string", "description": "确定危险事实（ADR-012 决策 7）；缺省 = 无确定危险信号，不表示安全" } } },
         { "type": "object", "required": ["kind", "path", "operation"], "additionalProperties": false,
           "properties": { "kind": { "const": "file_io" }, "path": { "type": "string" },
             "operation": { "type": "string", "enum": ["read", "write", "edit", "glob", "grep"] } } },
@@ -3417,12 +3419,19 @@ question 域的正向 RPC 入口：反向 RPC `question.ask` 定义见 §8.2；`
     "x-volatile": false,
     "params": {
       "type": "object",
-      "required": ["sessionId", "requestId", "toolName"],
+      "required": ["sessionId", "requestId", "toolName", "action", "display"],
       "properties": {
         "sessionId": { "type": "string" },
         "requestId": { "$ref": "https://mirri.dev/protocol/v1/defs#/$defs/RequestId" },
-        "agentId": { "type": "string" },
-        "toolName": { "type": "string" }
+        "agentId": { "type": "string", "description": "发起方 agent uuid（身份三元组，本行不携带载荷内的 `agent_id`）" },
+        "toolName": { "type": "string", "description": "载荷 `tool_name` 的 camelCase 镜像键" },
+        "action": { "type": "string", "minLength": 1, "description": "语义化行动描述（SDR-008 / ADR-011 决策 3）" },
+        "display": { "$ref": "https://mirri.dev/protocol/v1/defs#/$defs/ToolInputDisplay" },
+        "hint": { "$ref": "#/$defs/ApprovalHint", "description": "两变体受限提示（SDR-009 决策 4）；缺省省略" },
+        "approval_rule": { "type": "string", "description": "审批刻面（引擎有则携带）" },
+        "grant_dir": { "type": "string", "description": "可授权目录" },
+        "turn_id": { "type": ["integer", "null"] },
+        "tool_call_id": { "type": ["string", "null"] }
       }
     }
   },
@@ -3452,6 +3461,16 @@ question 域的正向 RPC 入口：反向 RPC `question.ask` 定义见 §8.2；`
 ```
 
 > `approval.requested` 是**瘦通知**：只携带 id/工具名/归属，`display`/`action`/`approval_rule` 经反向 RPC `approval.ask` 传递（伴生关系）。同时收到两者的客户端必须按字段合并（先到的行 + 后到的富化字段），不得因事件先到而丢弃 ask 的展示载荷。
+>
+> **修订（SDR-009 / ADR-012，2026-11-27）**：`approval.requested` 改为**整份载荷自足**——事件携带完整 `ApprovalPayload`（工具名、行动描述、结构化预览、受限枚举提示、刻面、目录、发起者、回合/调用 id；`reason` 剔除）。任何客户端仅凭事件即可渲染完整审批卡。`approval.ask` / 重连补发**保留完整载荷**（嵌入式 SDK 面与重连场景的内容通道，ADR-009 对 `question.ask` 同构裁决）；`approval.decide` 收缩为纯应答信令。事件与 ask 按 request_id 幂等合并的逻辑保留（旧后端兼容背板）。
+>
+> **决策记录**：上方「瘦通知」裁决据此废止，被本修订取代。上面的事件 schema 已同步改写为载荷形状（`action` / `display` 必填，其余载荷字段按「有则携带、缺省省略或 null」），不再描述点对点 ask 的三字段形状——这正是 ADR-012 背景里「广播事件三字段过不了自己的 schema」的直接修复。
+>
+> 已核验的线况细节（镜像与投影的来源，非契约自由裁量）：
+>
+> - **事件行**：载荷按 rust serde 的 snake_case 直出（`tool_name` / `action` / `display` / `hint` / `approval_rule` / `grant_dir` / `turn_id` / `tool_call_id`），另附 camelCase 身份三元组 `agentId`（发起方 agent uuid）+ `requestId` + `toolName` 镜像键——**只有这三个键是 camelCase**，载荷内的 `turn_id` / `tool_call_id` 等保持 snake 不改写。载荷内 snake 拼写的 `agent_id`（完整 `agent-<uuid>`）在事件行被剔除——同一请求不能在界面里出现两种身份写法；完整 id 只走 ask / 重连补发 / 快照读面。
+> - **`reason`**：内容载荷里保留（遥测与外部钩子的消费者读取），事件投影剔除——内部策略标识不上界面 wire，客户端一概不渲染。
+> - **`approval.ask` / 重连补发 / `session.snapshot` 读面**：携带同一份载荷完整序列化（R2），`reason` 一并保留；REST 行另保留 `tool_input_display` 与 `approvalRule` 两个旧拼写镜像键，属兼容背板，web 全面切到 `display` 后退役。
 
 ### 7.7 Question
 
@@ -3877,8 +3896,11 @@ question 域的正向 RPC 入口：反向 RPC `question.ask` 定义见 §8.2；`
           "tool_call_id": { "type": "string" },
           "action": { "type": "string", "description": "人读动作摘要（如 execute Write）" },
           "display": { "$ref": "https://mirri.dev/protocol/v1/defs#/$defs/ToolInputDisplay" },
-          "reason": { "type": "string", "description": "触发问询的策略原因（如 plan-review / goal-start）" },
-          "approval_rule": { "type": "string", "description": "本次调用被门控的审批刻面（如 Write(/path)），always-allow 升级的记忆键" },
+          "reason": { "type": "string", "description": "触发问询的策略原因（如 plan-review / goal-start）；策略遥测/外部钩子可读，客户端不渲染" },
+          "approval_rule": { "type": "string", "description": "本次调用被门控的审批刻面（如 Write(/path)），审批规则记忆的键（本条即时审批只记会话级；用户级规则只从设置面发起）" },
+          "hint": { "$ref": "#/$defs/ApprovalHint", "description": "两变体受限提示（SDR-009 决策 4）；缺省省略" },
+          "grant_dir": { "type": "string", "description": "本次审批可授权的目录" },
+          "turn_id": { "type": ["integer", "null"] },
           "agent_id": { "type": "string", "description": "发起成员的完整 agent id（agent-<uuid>），仅成员发起时携带" }
         },
         "additionalProperties": false
@@ -3907,7 +3929,7 @@ question 域的正向 RPC 入口：反向 RPC `question.ask` 定义见 §8.2；`
 应答（拒绝语义统一走 `result.approved = false`；`error` 仅用于协议层失败）。
 
 **超时与降级**：
-- 默认超时 60s（`approval.requested.expiresAt` 可见，可配置）。超时 → 自动 `approved: false`，发 `approval.expired`。
+- 默认超时 60s（可配置）。超时 → 自动 `approved: false`，发 `approval.expired`。引擎不派生到期时间，故审批载荷不携带 `expiresAt`；`session.snapshot` 读面诚实地给出显式 `null`（SDR-003 诚实化裁决），客户端据此不渲染倒计时。
 - 并发语义：同一 `requestId` 到达的多个裁决（本连接响应 + 其他连接 `approval.respond`）以**先到为准**，后到返回 `-32007`（approval 已裁决）。
 - 客户端白名单未含 `approval` 前缀时：服务端不发 `approval.ask`，只发 `approval.requested` 事件；客户端用正向 RPC `approval.respond`（参数与上文 `result` 相同，外加 `requestId`）回调。
 

@@ -116,8 +116,8 @@ pub mod swarm;
 pub mod system_reminder_wire;
 pub mod task;
 pub mod task_notification;
-pub mod task_silence_warning;
 pub mod task_persist;
+pub mod task_silence_warning;
 pub mod telemetry;
 pub mod terminal_pool;
 pub mod thinking_dialect;
@@ -229,7 +229,7 @@ pub use scope::{
 pub use session::event_projection;
 pub use session::{
     AdditionalDirGrantSink, AgentInfo, AgentLifecycle, ApprovalDecision, ApprovalGate,
-    ApprovalSnapshot, CloseReason, EventBus, ForkOptions, InteractionKernel,
+    ApprovalPayload, ApprovalSnapshot, CloseReason, EventBus, ForkOptions, InteractionKernel,
     InteractionRespondError, PersistedSessionInfo, QuestionGate, QuestionSnapshot, ResolvedRing,
     ServerEvent, SessionArtifacts, SessionError, SessionEvent, SessionInfo, SessionManager,
     SessionPersistence, SessionResult, SessionShutdown, SessionSource, SessionStatus,
@@ -275,10 +275,11 @@ pub use todo::{TodoItem, TodoList, TodoStatus, render_todo_list};
 pub use tool::*;
 pub use tool_policy::{AgentToolPolicyService, ToolActivationPolicy, ToolSource};
 pub use tool_registry::{
-    BlockedToolCall, DispatchedToolCall, McpToolEntry, PendingToolTask, PreflightResult,
-    PrepareResult, PreparedToolCall, RejectedToolCall, SyntheticToolCall, ToolManager,
-    ValidatedToolCall, execute_tool_batch, preflight_tool_call, prepare_tool_call, run_tool_batch,
-    schedule_and_execute,
+    BlockedToolCall, CANCELLED_BY_USER_STOP_NOTE, CancellationClass, DispatchedToolCall,
+    ExecutionOrigin, McpToolEntry, PendingToolTask, PreflightResult, PrepareResult,
+    PreparedToolCall, RejectedToolCall, SyntheticToolCall, ToolManager, ValidatedToolCall,
+    cancellation_class_for, execute_tool_batch, midflight_confession, not_started_confession,
+    preflight_tool_call, prepare_tool_call, run_tool_batch, schedule_and_execute,
 };
 pub use tool_result_truncation::{
     MAX_BYTES as TRUNCATION_MAX_BYTES, PREVIEW_CHARS as TRUNCATION_PREVIEW_CHARS,

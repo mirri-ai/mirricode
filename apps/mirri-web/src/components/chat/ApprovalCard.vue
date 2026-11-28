@@ -14,7 +14,6 @@ import Tooltip from '../ui/Tooltip.vue';
 import { isCompositionKeyEvent } from '../../lib/keyboard';
 import { describeScheduledTaskApproval } from '../../lib/scheduledTaskApproval';
 import { expirySecondsLeft, formatExpiryCountdown } from '../../lib/approvalExpiry';
-import { useAlwaysAllowConfirm } from '../../composables/useAlwaysAllowConfirm';
 
 const props = defineProps<{
   block: ApprovalBlock;
@@ -124,8 +123,6 @@ const feedbackRef = ref<HTMLTextAreaElement | null>(null);
 
 function openFeedback(): void {
   if (props.busy) return;
-  // Mutual exclusion with the always-allow strip: one inline strip at a time.
-  closeAlwaysConfirm();
   feedbackOpen.value = true;
   feedbackText.value = '';
   // Focus textarea next tick
@@ -189,10 +186,6 @@ function act(
   // A second click (or number key) while the first decide is in flight must
   // not fire a duplicate request.
   if (props.busy) return;
-  // Deciding through any other entry (footer buttons, number keys) answers
-  // the plain question the strip was asking — close it so it cannot linger
-  // open over a decision the user already made.
-  if (action !== 'alwaysAllow') closeAlwaysConfirm();
   pendingAction.value = action;
   emit('decide', response);
 }
@@ -200,34 +193,6 @@ function act(
 function approve(): void { act('approve', { decision: 'approved' }); }
 function approveSession(): void { act('approveSession', { decision: 'approved', scope: 'session' }); }
 function reject(): void { act('reject', { decision: 'rejected' }); }
-
-// ---------------------------------------------------------------------------
-// "Always allow" one-click upgrade (B9 / P-012). Rendered only when the
-// engine reported the approval-rule facet this call was gated on — the
-// confirm strip shows the exact pattern (no exaggeration of granularity)
-// before it is persisted as a user-level allow rule.
-// ---------------------------------------------------------------------------
-
-/** The engine facet this card was gated on, when the tool reported one. */
-const approvalRule = computed(() => props.block.approvalRule);
-
-const { confirmOpen: alwaysConfirmOpen, open: openAlwaysConfirm, close: closeAlwaysConfirm } =
-  useAlwaysAllowConfirm({ isBusy: () => props.busy === true });
-
-function confirmAlwaysAllow(): void {
-  if (props.busy || approvalRule.value === undefined) return;
-  // The strip stays open while the decide is in flight: its confirm button
-  // shows the loading state, and on failure (busy flips back) the strip is
-  // still there to retry or cancel. On success the card unmounts.
-  act('alwaysAllow', { decision: 'approved', alwaysAllowRule: approvalRule.value });
-}
-
-/** Open the always-allow strip, closing the feedback textarea first —
- *  one inline strip at a time. */
-function showAlwaysConfirm(): void {
-  cancelFeedback();
-  openAlwaysConfirm();
-}
 
 // plan_review actions
 function approvePlan(): void { act('approvePlan', { decision: 'approved' }); }
@@ -257,16 +222,6 @@ function handleKeydown(e: KeyboardEvent): void {
   if (props.busy) return;
   // Hidden actions shouldn't fire from number keys while minimized.
   if (minimized.value) return;
-  // The always-allow confirm strip is modal-like: Escape cancels it, and
-  // number keys must not silently decide AROUND the explicit confirmation
-  // the strip is asking for.
-  if (alwaysConfirmOpen.value) {
-    if (e.key === 'Escape') {
-      e.preventDefault();
-      closeAlwaysConfirm();
-    }
-    return;
-  }
   const pr = planReview.value;
   if (pr) {
     if (e.key === '1') { e.preventDefault(); approvePlan(); return; }
@@ -427,6 +382,9 @@ onUnmounted(() => {
       <div v-else class="body-generic">
         <div v-if="block.toolName" class="gen-tool">{{ t('approval.genericTool', { tool: block.toolName }) }}</div>
         <span class="gen-text">{{ block.summary || t('approval.title.generic') }}</span>
+        <div v-if="block.incomplete" class="gen-incomplete" data-testid="approval-incomplete">
+          {{ t('approval.incomplete') }}
+        </div>
         <details v-if="block.raw" class="gen-raw">
           <summary>{{ t('approval.genericRaw') }}</summary>
           <pre class="gen-raw-pre">{{ block.raw }}</pre>
@@ -451,21 +409,12 @@ onUnmounted(() => {
         </div>
       </div>
 
-      <!-- Always-allow confirm strip (B9 / P-012) — the exact pattern to be
-           persisted as a user-level allow rule, honestly stated. -->
-      <div v-if="alwaysConfirmOpen" class="always-wrap" data-testid="always-allow-confirm">
-        <div class="always-text">
-          {{ t('approval.alwaysAllowConfirm', { pattern: approvalRule ?? '' }) }}
-        </div>
-        <div class="always-actions">
-          <Button size="sm" variant="primary" :loading="pendingAction === 'alwaysAllow'" :disabled="busy" @click="confirmAlwaysAllow">
-            {{ t('approval.alwaysAllowConfirmBtn') }}
-          </Button>
-          <Button size="sm" variant="secondary" :disabled="busy" @click="closeAlwaysConfirm">
-            {{ t('approval.alwaysAllowCancel') }}
-          </Button>
-        </div>
-      </div>
+      <!-- The engine's two-variant hint (SDR-009 / ADR-012) — a content-carrying
+           fact the user needs to judge the call, shown above the decision
+           buttons. -->
+      <p v-if="block.hint" class="approval-hint" data-testid="approval-hint">
+        ⓘ {{ block.hint.text }}
+      </p>
     </template>
 
     <!-- Actions -->
@@ -501,15 +450,6 @@ onUnmounted(() => {
       <div v-else class="abtn">
         <Button class="kbtn" size="sm" variant="primary" :loading="pendingAction === 'approve'" :disabled="busy" @click="approve">{{ t('approval.approve') }}<span class="k">[1]</span></Button>
         <Button class="kbtn" size="sm" variant="secondary" :loading="pendingAction === 'approveSession'" :disabled="busy" @click="approveSession">{{ t('approval.approveSession') }}<span class="k">[2]</span></Button>
-        <Button
-          v-if="approvalRule !== undefined"
-          class="kbtn"
-          size="sm"
-          variant="secondary"
-          :disabled="busy"
-          data-testid="always-allow-button"
-          @click="showAlwaysConfirm"
-        >{{ t('approval.alwaysAllow') }}</Button>
         <Button class="kbtn" size="sm" variant="secondary" :loading="pendingAction === 'reject'" :disabled="busy" @click="reject">{{ t('approval.reject') }}<span class="k">[3]</span></Button>
         <Button class="kbtn" size="sm" variant="secondary" :disabled="busy" @click="openFeedback">{{ t('approval.feedback') }}<span class="k">[4]</span></Button>
       </div>
@@ -524,9 +464,32 @@ onUnmounted(() => {
 /* Warning attention-card head band layered on top of the shared flat Card
    primitive (Card supplies the border, radius and surface; no shadow). */
 .appr.ui-card { border-color: var(--color-warning-bd); }
+/* The card is a column with head / scrolling body / pinned actions. This is
+   what keeps the decision buttons reachable when the payload is large — the
+   dock caps the card's height (`flex: 0 1 auto` + `min-height: 0`), the body
+   absorbs the overflow, and the footer never scrolls away. */
+.appr.ui-card {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
 .appr :deep(.ui-card__head) {
   background: var(--color-warning-soft);
   border-bottom-color: var(--color-warning-bd);
+  flex: none;
+}
+/* The card's single scroll region. `overscroll-behavior` stops the wheel at
+   the card's edges instead of chaining into the message list behind it. */
+.appr :deep(.ui-card__body) {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+/* Actions are pinned: they shrink only after the body has given up all its
+   space, and they never scroll away with the payload. */
+.appr :deep(.ui-card__foot) {
+  flex: none;
 }
 /* When minimized the body/foot slots are not rendered; collapse the (always-
    rendered) Card body and drop the head border so the card is a thin bar. */
@@ -616,8 +579,6 @@ onUnmounted(() => {
   padding: var(--space-2) var(--space-3);
   white-space: pre-wrap;
   word-break: break-all;
-  max-height: 160px;
-  overflow-y: auto;
   color: var(--color-text);
 }
 .shell-dollar { color: var(--color-accent-hover); font-weight: var(--weight-medium); margin-right: var(--space-2); }
@@ -650,8 +611,6 @@ onUnmounted(() => {
   padding: var(--space-2) 0;
   font: var(--text-sm)/1.7 var(--font-mono);
   background: var(--color-surface-sunken);
-  max-height: 240px;
-  overflow-y: auto;
 }
 .file-line { display: flex; padding: 0 var(--space-3); }
 .file-ln { width: 30px; color: var(--color-text-muted); text-align: right; padding-right: var(--space-3); user-select: none; flex: none; }
@@ -723,10 +682,6 @@ onUnmounted(() => {
   border-radius: var(--radius-sm);
 }
 
-/* Plan review — Markdown body, capped at half the viewport height with scroll
-   for longer plans. */
-.body-plan { max-height: 50vh; overflow-y: auto; }
-
 /* Goal — objective text with the optional completion criterion below. */
 /* Scheduled-task creation — a label / value sheet in plain language. */
 .body-sched {
@@ -787,25 +742,20 @@ onUnmounted(() => {
 }
 .feedback-hint { font: var(--text-xs) var(--font-ui); color: var(--color-text-muted); }
 
-/* Always-allow confirm strip (B9) — the pattern verbatim in mono, actions
-   right-aligned to mirror the feedback strip's layout. */
-.always-wrap {
-  margin-top: var(--space-3);
-  padding: var(--space-2) var(--space-3);
-  border: 1px solid var(--color-warning-bd);
-  border-radius: var(--radius-md);
-  background: var(--color-warning-soft);
-}
-.always-text {
+/* The engine's two-variant hint (SDR-009 / ADR-012) — a quiet fact line above
+   the decision row. Muted, so it informs without competing with the payload. */
+.approval-hint {
+  margin: var(--space-3) 0 0;
   font: var(--text-sm)/var(--leading-normal) var(--font-ui);
-  color: var(--color-text);
-  word-break: break-word;
+  color: var(--color-text-muted);
 }
-.always-actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: var(--space-2);
+
+/* The explicit incomplete marker (SDR-009 decision 6) — the card says out
+   loud that it could not render the payload, rather than posing as complete. */
+.gen-incomplete {
   margin-top: var(--space-2);
+  font: var(--text-sm)/var(--leading-normal) var(--font-ui);
+  color: var(--color-warning);
 }
 
 /* Actions row — right-aligned sm buttons (primary / secondary / ghost-danger). */
@@ -825,25 +775,20 @@ onUnmounted(() => {
    stack of ≥44px tall, easily-tappable targets.
    ========================================================================= */
 @media (max-width: 640px) {
-  /* Diff / file code blocks: scroll sideways for long lines (mono stays pre). */
+  /* Diff / file code blocks: scroll sideways for long lines (mono stays pre).
+     Their vertical extent is bounded by the card body, so only the x axis
+     needs its own scroller here — a second vertical cap would nest scrollbars
+     and, with the stacked action column below, could squeeze the buttons out. */
   .diff,
   .file-content {
     overflow-x: auto;
     -webkit-overflow-scrolling: touch;
   }
-  .file-content { max-height: 50vh; }
 
   /* Actions → full-width stacked rows, each a tall ≥44px tap target. */
   .abtn,
   .plan-actions { flex-direction: column; }
   .kbtn {
-    width: 100%;
-    min-height: 46px;
-  }
-
-  /* Always-allow confirm strip actions stack the same way. */
-  .always-actions { flex-direction: column; }
-  .always-actions > * {
     width: 100%;
     min-height: 46px;
   }

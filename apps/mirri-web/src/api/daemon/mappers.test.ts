@@ -19,7 +19,12 @@ import {
 } from './mappers';
 import { createAgentProjector } from './agentEventProjector';
 import type { AppEvent } from '../types';
-import { approvalRequestFromAskParams, routeRpcEventToAppEvents } from './ws-rpc-event-bridge';
+import {
+  approvalRequestFromAskParams,
+  isSessionlessFrameRoutable,
+  routeRpcEventToAppEvents,
+} from './ws-rpc-event-bridge';
+import { buildApprovalBlock } from '../../lib/approvalDisplay';
 import type { RpcEvent } from './json-rpc-client';
 import { toAppRetentionEntry, toAppSessionFromRpcView } from './ws-rpc-api';
 import type { WireBackgroundTask, WireCatalogModel, WireCatalogProvider, WireEvent, WireSession } from './wire';
@@ -1103,5 +1108,111 @@ describe('toAppRetentionEntry (retention.list wire → app shape)', () => {
     } as unknown as Parameters<typeof toAppRetentionEntry>[0];
     const mapped = toAppRetentionEntry(wireRow);
     expect(mapped.createdAt).toBe('');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// SDR-009 / ADR-012 — approval payload inseparability
+// ---------------------------------------------------------------------------
+
+describe('approval payload inseparability (SDR-009 / ADR-012)', () => {
+  // SDR-009 red test 1: the broadcast event alone must be self-sufficient —
+  // a frame carrying ONLY the event payload must route to a full approval
+  // card (command text + cwd), not a tool-name-only generic row.
+  it('should render the full command card when only the broadcast event frame is available', () => {
+    const frame = {
+      type: 'event.approval.requested',
+      sessionId: 's1',
+      payload: {
+        requestId: 'req-evt-1',
+        agentId: 'agent-1',
+        toolName: 'Bash',
+        action: 'run `cargo test -p mirri-core`',
+        tool_call_id: 'c1',
+        display: { kind: 'command', command: 'cargo test -p mirri-core', cwd: '/repo/rust' },
+        hint: { kind: 'resolved_fact', text: 'this URL actually resolves to a private address' },
+      },
+    };
+    const events = routeRpcEventToAppEvents(createAgentProjector(), frame as never);
+    const approvalEvent = events.find((e) => e.type === 'approvalRequested');
+    expect(approvalEvent).toBeDefined();
+    if (approvalEvent?.type !== 'approvalRequested') throw new Error('expected approvalRequested');
+    expect(approvalEvent.approval.display).toEqual({
+      kind: 'command',
+      command: 'cargo test -p mirri-core',
+      cwd: '/repo/rust',
+    });
+    const block = buildApprovalBlock(approvalEvent.approval);
+    expect(block.kind).toBe('shell');
+    // ADR-012: the two-variant hint rides the event line (T3 emits, T7
+    // reads) — red today because no mapper reads `hint` yet.
+    expect(approvalEvent.approval.hint).toEqual({
+      kind: 'resolved_fact',
+      text: 'this URL actually resolves to a private address',
+    });
+  });
+
+  // SDR-009 red test 2: the replayed approval.ask notification (id-less, no
+  // session frame) must be consumed — two gates currently drop it (the
+  // no-sessionId early return, then the unknown-type default branch).
+  it('should consume the replayed approval payload when it arrives as an id-less notification', () => {
+    const frame = {
+      type: 'approval.ask',
+      sessionId: 's1', // the api layer injects lastSessionId before routing (T7 Step 2)
+      payload: {
+        request_id: 'req-replay-1',
+        tool_name: 'Bash',
+        tool_call_id: 'c9',
+        action: 'run `make build`',
+        display: { kind: 'command', command: 'make build', cwd: '/repo' },
+      },
+    };
+    const events = routeRpcEventToAppEvents(createAgentProjector(), frame as never);
+    expect(events.length).toBeGreaterThan(0);
+    const approvalEvent = events.find((e) => e.type === 'approvalRequested');
+    expect(approvalEvent).toBeDefined();
+    if (approvalEvent?.type !== 'approvalRequested') throw new Error('expected approvalRequested');
+    expect(approvalEvent.approval.display).toEqual({
+      kind: 'command',
+      command: 'make build',
+      cwd: '/repo',
+    });
+  });
+
+  // F2 companion: the sessionless frame (BEFORE the api layer injects the
+  // session id) is routable, not dropped — this pins gate one (the
+  // routability check the api layer's early return delegates to).
+  it('should keep the sessionless replayed ask routable when no session id was injected yet', () => {
+    const frame = {
+      type: 'approval.ask',
+      sessionId: undefined,
+      payload: {
+        request_id: 'req-replay-2',
+        tool_name: 'Bash',
+        tool_call_id: 'c10',
+        action: 'run `make test`',
+        display: { kind: 'command', command: 'make test', cwd: '/repo' },
+      },
+    };
+    // Gate one is the shared routability predicate (T7 Step 2 item 3).
+    expect(isSessionlessFrameRoutable('approval.ask')).toBe(true);
+    // And with a session id injected the full chain routes the payload.
+    const events = routeRpcEventToAppEvents(createAgentProjector(), { ...frame, sessionId: 's1' } as never);
+    expect(events.some((e) => e.type === 'approvalRequested')).toBe(true);
+  });
+
+  // ADR-012 decision 6: the event line's payload must pass the contract
+  // schema — mapping correctness AND completeness are both enforced.
+  it('should pass the approval event schema when the engine-shaped event payload is parsed', async () => {
+    const { approvalEventPayloadSchema } = await import('@mirri-ai/protocol');
+    const parsed = approvalEventPayloadSchema.parse({
+      requestId: 'req-evt-3',
+      agentId: 'agent-1',
+      toolName: 'Bash',
+      action: 'run `ls -la`',
+      tool_call_id: 'c2',
+      display: { kind: 'command', command: 'ls -la', cwd: '/repo' },
+    });
+    expect(parsed.display).toEqual({ kind: 'command', command: 'ls -la', cwd: '/repo' });
   });
 });

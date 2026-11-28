@@ -68,8 +68,8 @@ pub enum MetadataStoreError {
 /// port exists to enforce. Two writers touching disjoint fields can never revert
 /// each other, because neither ever names the other's field. The columns that
 /// cannot hold NULL (`title`, `tags`, `archived`, `compressed`, `updated_at`,
-/// `pinned`) stay two-valued: their "empty" is a value (`""` / `[]` / `false`),
-/// so no third state exists to express.
+/// `pinned`, `halted`) stay two-valued: their "empty" is a value (`""` / `[]` /
+/// `false`), so no third state exists to express.
 ///
 /// A write point therefore states its own intent and nothing else:
 ///
@@ -145,6 +145,10 @@ pub struct MetadataPatch {
     /// text through verbatim — the enumeration is enforced above this layer;
     /// `Some(None)` = no color chosen).
     pub pin_color: Option<Option<String>>,
+    /// Whether the session is halted — the user stopped it and has not spoken
+    /// since (turn-cancellation-and-halt §1.1). Two-valued like `pinned`: the
+    /// "empty" state is `false`, so `Some(false)` is the explicit un-halt.
+    pub halted: Option<bool>,
 }
 
 /// The whole-row read-back shape — what [`MetadataStorePort::get`] returns.
@@ -190,6 +194,9 @@ pub struct SessionMetadataRecord {
     pub pinned_at: Option<DateTime<Utc>>,
     /// The pin's semantic color name.
     pub pin_color: Option<String>,
+    /// Whether the session is halted (the user stopped it and has not spoken
+    /// since).
+    pub halted: bool,
 }
 
 /// The metadata store seam: row existence plus field-level writes.
@@ -350,6 +357,7 @@ impl MetadataStorePort for InMemoryMetadataStore {
                         pinned: false,
                         pinned_at: None,
                         pin_color: None,
+                        halted: false,
                     },
                 )
             });
@@ -403,6 +411,9 @@ impl MetadataStorePort for InMemoryMetadataStore {
         }
         if let Some(pin_color) = touched.pin_color {
             record.pin_color = pin_color;
+        }
+        if let Some(halted) = touched.halted {
+            record.halted = halted;
         }
         Ok(())
     }
@@ -493,6 +504,53 @@ mod tests {
         let record = store.get(&id).await.expect("the row exists");
         assert_eq!(record.title, "Renamed");
         assert!(record.archived);
+    }
+
+    /// Given a halted row, When a patch touches other fields, Then the halt
+    /// flag stays as it was; when a patch names `halted: false`, Then it
+    /// clears — the halt flag is a disjoint field like the pin trio, and its
+    /// "empty" is a value (`false`), never a NULL clear.
+    #[tokio::test]
+    async fn should_keep_the_halt_flag_when_a_disjoint_patch_applies() {
+        let store = InMemoryMetadataStore::new();
+        let id = session_id("sess-1");
+
+        store
+            .apply(
+                &id,
+                "ws-1",
+                MetadataPatch {
+                    halted: Some(true),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("the halt patch applies");
+        assert!(store.get(&id).await.expect("the row exists").halted);
+
+        store
+            .apply(&id, "ws-1", title_only("Renamed"))
+            .await
+            .expect("the disjoint patch applies");
+        let record = store.get(&id).await.expect("the row exists");
+        assert_eq!(record.title, "Renamed");
+        assert!(
+            record.halted,
+            "a patch that does not name `halted` never reverts it"
+        );
+
+        store
+            .apply(
+                &id,
+                "ws-1",
+                MetadataPatch {
+                    halted: Some(false),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("the clear applies");
+        assert!(!store.get(&id).await.expect("the row exists").halted);
     }
 
     #[tokio::test]
@@ -597,6 +655,7 @@ mod tests {
                     pinned: false,
                     pinned_at: None,
                     pin_color: None,
+                    halted: false,
                 },
             )
             .await
@@ -667,6 +726,7 @@ mod tests {
                     pinned: Some(true),
                     pinned_at: Some(Some(stamp)),
                     pin_color: Some(Some("red".to_string())),
+                    halted: Some(true),
                 },
             )
             .await
@@ -687,6 +747,7 @@ mod tests {
         assert!(record.pinned);
         assert_eq!(record.pinned_at, Some(stamp));
         assert_eq!(record.pin_color.as_deref(), Some("red"));
+        assert!(record.halted);
     }
 
     /// The tri-state clear: `Some(None)` writes NULL. Every nullable column is
@@ -782,6 +843,7 @@ mod tests {
                     pinned: Some(true),
                     pinned_at: Some(Some(stamp)),
                     pin_color: Some(Some("red".to_string())),
+                    halted: Some(true),
                 },
             )
             .await
@@ -810,6 +872,7 @@ mod tests {
         assert_eq!(after.pinned, before.pinned);
         assert_eq!(after.pinned_at, before.pinned_at);
         assert_eq!(after.pin_color, before.pin_color);
+        assert_eq!(after.halted, before.halted);
         assert_eq!(after.created_at, before.created_at);
     }
 

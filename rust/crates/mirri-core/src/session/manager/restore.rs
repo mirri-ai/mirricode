@@ -169,8 +169,16 @@ impl SessionManager {
         //    window-keeper). The row's output-only `created_at` stamps
         //    today for such a replay-backfill; the created_at=now /
         //    updated_at=historical inversion is accepted (ledger-open).
+        //
+        //    `halted` is read separately into `halted` here: the halt flag
+        //    is the scope's atomic, not a `SessionMetadata` field, so it is
+        //    carried to the scope's backfill below instead of into the
+        //    metadata snapshot. A row-less `state.json` fallback carries no
+        //    halt record (the flag postdates it) and reads as un-halted.
+        let mut halted = false;
         let metadata = match self.metadata_store.get(session_id).await {
             Some(record) => {
+                halted = record.halted;
                 // The row carries no custom-title column (ADR-006: the
                 // scope-layer guard `set_auto_title` refuses a title that is
                 // already derived, so a non-placeholder title needs no flag to
@@ -193,6 +201,9 @@ impl SessionManager {
                     cache_root_id: None,
                     custom: None,
                     last_used_at: record.last_used_at,
+                    // Not a `state.json` field: the row's halt column was
+                    // read into the resume's `halted` backfill instead.
+                    halted: false,
                 }
             }
             None => self.persistence.load_state(session_id).await?,
@@ -242,6 +253,11 @@ impl SessionManager {
             )
             .await
             .map_err(|e| SessionError::AlreadyExists(e.to_string()))?;
+        // The halt flag is the scope's in-memory truth (the row only carries
+        // it across restarts), so the resumed scope is seeded from the row
+        // here — before the replay and before the session becomes ready, so
+        // no gate can observe a halted session as un-halted.
+        session.set_halted(halted);
         // Buffer the wire ops the restore window attracts (a cron manager
         // mutation, a task notification) instead of discarding them: the
         // replayed history is written by the replay itself, and the installed

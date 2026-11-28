@@ -380,13 +380,13 @@ async fn should_approve_when_resolved_via_harness() {
         .expect("event received");
     let SessionEvent::ToolApprovalRequested {
         request_id,
-        tool_name,
+        payload,
         ..
     } = event
     else {
         panic!("expected ToolApprovalRequested, got {event:?}");
     };
-    assert_eq!(tool_name, "Echo");
+    assert_eq!(payload.tool_name, "Echo");
     assert_ne!(request_id, Uuid::nil());
 
     // When the harness resolves the request as approved

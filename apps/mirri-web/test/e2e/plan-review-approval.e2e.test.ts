@@ -109,6 +109,68 @@ afterEach(() => {
 });
 
 // ---------------------------------------------------------------------------
+// Reachability of the decision buttons (large payloads)
+//
+// The card renders inside the bottom dock, and the dock sits in a shell pinned
+// to the viewport with `overflow: hidden`. A payload taller than the space left
+// over therefore used to be clipped outright: the header stayed, the action row
+// was pushed below the window edge, and nothing scrolled — the user could see
+// the approval but not answer it.
+//
+// jsdom does not compute layout, so these pin the STRUCTURE the fix rests on:
+// the actions are a sibling of the scrollable body (never inside it, or they
+// would scroll away with the payload), and the card is a column so the body is
+// what yields. The pixel-level geometry is verified in a real browser.
+// ---------------------------------------------------------------------------
+
+describe('approval card structure for large payloads', () => {
+  /** A diff approval whose payload dwarfs any viewport. */
+  function hugeDiffBlock(): ApprovalBlock {
+    const lines = Array.from({ length: 200 }, (_, i) => ({
+      kind: 'rem' as const,
+      gutter: String(i + 1),
+      text: `- const value${i} = compute(${i});`,
+    }));
+    return { kind: 'diff', path: 'src/big.ts', diff: lines };
+  }
+
+  it('should keep the decision buttons outside the scrolling body when the payload is huge', () => {
+    const { wrapper } = mountPlanReview(hugeDiffBlock());
+
+    const body = wrapper.find('.ui-card__body');
+    const foot = wrapper.find('.ui-card__foot');
+    expect(body.exists()).toBe(true);
+    expect(foot.exists()).toBe(true);
+
+    // The payload lives in the body…
+    expect(body.find('.diff').exists()).toBe(true);
+    // …and the actions are NOT inside it, so scrolling the payload cannot
+    // carry them off-screen.
+    expect(body.find('.abtn').exists()).toBe(false);
+    expect(foot.find('.abtn').exists()).toBe(true);
+
+    // Every decision is present and reachable.
+    const labels = foot.findAll('.abtn button').map((b) => b.text());
+    expect(labels.some((l) => l.startsWith('Approve'))).toBe(true);
+    expect(labels.some((l) => l.startsWith('Reject'))).toBe(true);
+
+    wrapper.unmount();
+  });
+
+  it('should render head, one scroll body and actions in that order so the body is the only flexible region', () => {
+    const { wrapper } = mountPlanReview(hugeDiffBlock());
+
+    // Card.vue emits exactly these three slots when all are provided; the
+    // order is what makes `head: none / body: 1 1 auto / foot: none` work.
+    const card = wrapper.find('.ui-card');
+    const children = Array.from(card.element.children).map((el) => el.className);
+    expect(children).toEqual(['ui-card__head', 'ui-card__body', 'ui-card__foot']);
+
+    wrapper.unmount();
+  });
+});
+
+// ---------------------------------------------------------------------------
 // plan_review without offered approaches — approve / revise / reject-and-exit
 // ---------------------------------------------------------------------------
 

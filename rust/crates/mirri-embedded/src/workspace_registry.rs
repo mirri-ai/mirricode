@@ -1422,6 +1422,7 @@ mod tests {
                 pin_color: None,
                 last_used_at: None,
                 pre_compressed_size: None,
+                halted: false,
             })
             .expect("upsert the row");
         drop(index);
@@ -1619,6 +1620,7 @@ mod tests {
             pin_color: None,
             last_used_at: None,
             pre_compressed_size: None,
+            halted: false,
         };
         index
             .upsert_session(&row("wd_split_bucket", Some("/tmp/w5/split")))

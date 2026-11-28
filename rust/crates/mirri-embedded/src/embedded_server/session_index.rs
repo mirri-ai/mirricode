@@ -422,6 +422,7 @@ impl EmbeddedServer {
                         pinned: row.pinned,
                         pinned_at: row.pinned_at,
                         pin_color: row.pin_color,
+                        halted: row.halted,
                     },
                 );
             }
@@ -448,6 +449,10 @@ impl EmbeddedServer {
                 ),
                 None => (false, None, None),
             };
+            // The halt flag's row value (same "row when present, resting
+            // value otherwise" rule — the live view reads the scope, which
+            // is this list's live authority).
+            let halted = row.as_ref().is_some_and(|row| row.halted);
             let info = live;
             // The merged view's carrier is SessionInfo's own fields — pin
             // rides the MergedSessionEntry instead (the listing view
@@ -459,6 +464,7 @@ impl EmbeddedServer {
                     pinned,
                     pinned_at,
                     pin_color,
+                    halted,
                     info,
                     cwd: None,
                 },
@@ -504,6 +510,11 @@ pub(super) struct MergedSessionEntry {
     pub pinned: bool,
     pub pinned_at: Option<chrono::DateTime<chrono::Utc>>,
     pub pin_color: Option<String>,
+    /// Whether the session is halted (turn-cancellation-and-halt §2 step
+    /// ③) — the metadata row's value, the restart carrier the listing
+    /// overlays onto persisted-only rows (a live row's view reads the
+    /// scope's own flag).
+    pub halted: bool,
 }
 
 /// ADR-009 turn-settle write-through: a turn just ended (completed or

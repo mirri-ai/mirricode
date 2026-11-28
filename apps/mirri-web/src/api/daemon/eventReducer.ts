@@ -734,6 +734,9 @@ export function reduceAppEvent(
                     pinnedAt: event.pinned ? (event.pinnedAt ?? s.pinnedAt) : undefined,
                     pinColor: event.pinned ? event.pinColor : undefined,
                   }),
+              // The halt flag patch (turn-cancellation-and-halt): the
+              // reducer is where the announced stop/revive reaches the row.
+              ...(event.halted === undefined ? {} : { halted: event.halted }),
             }
           : s,
       );
@@ -1106,8 +1109,9 @@ export function reduceAppEvent(
         // same request id, and either can arrive first. Whatever the row
         // already carries wins; whatever it lacks is filled in — so a
         // display-less event-first row still gets the structured display,
-        // action, facet, expiry, and member identity from the ask (and
-        // vice versa). See 01-protocol-unification.md §7.6.
+        // action, facet, expiry, member identity and hint from the ask (and
+        // vice versa — ADR-012: both sides carry the full payload). See
+        // 01-protocol-unification.md §7.6.
         const existing = list[idx]!;
         const incoming = event.approval;
         const merged = {
@@ -1124,6 +1128,11 @@ export function reduceAppEvent(
             : {}),
           ...(existing.agentId === undefined && incoming.agentId !== undefined
             ? { agentId: incoming.agentId }
+            : {}),
+          // ADR-012: the hint rides both the event and the ask payload —
+          // whichever arrives first wins, the other fills it in.
+          ...(existing.hint === undefined && incoming.hint !== undefined
+            ? { hint: incoming.hint }
             : {}),
         };
         if (merged !== existing) {

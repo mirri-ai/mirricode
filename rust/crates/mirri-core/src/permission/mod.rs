@@ -20,6 +20,7 @@ use crate::cancel::CancelToken;
 use crate::hook_engine::{HookEngine, HookEventType, PermissionResultOutcome};
 use crate::hooks::AuthorizeToolResult;
 use crate::plan::PlanManager;
+use crate::session::approval_payload::{ApprovalHint, NonEmptyString};
 use crate::tool::{ToolAccess, ToolInputDisplay};
 
 pub mod command_facet;
@@ -320,6 +321,11 @@ pub enum PermissionPolicyResult {
     Ask {
         reason: Option<String>,
         grant_dir: Option<PathBuf>,
+        /// A user-facing fact the parameters alone cannot reveal
+        /// (SDR-009 decision 4 / ADR-012 decision 2): only the two legal
+        /// kinds are constructible, so a policy identifier can never ride
+        /// the approval card. The vast majority of asks carry `None`.
+        hint: Option<ApprovalHint>,
         /// Headless/no-approver translation must REJECT, not auto-approve
         /// (SDR-007 d: no user present ⇒ no private-network fetch).
         deny_when_unattended: bool,
@@ -595,6 +601,7 @@ impl PermissionManager {
         PermissionPolicyResult::Ask {
             reason: Some("No policy decided".into()),
             grant_dir: None,
+            hint: None,
             deny_when_unattended: false,
             never_auto_approve: false,
         }
@@ -822,7 +829,8 @@ pub(super) mod tests {
             Self {
                 args: serde_json::Value::Null,
                 display: ToolInputDisplay::Generic {
-                    summary: "t".to_string(),
+                    summary: crate::session::approval_payload::NonEmptyString::new("t")
+                        .expect("literal summary is non-empty"),
                 },
                 cancel: CancelToken::new(),
             }
@@ -896,12 +904,13 @@ pub(super) mod tests {
             let ctx_rules = manager.effective_rules();
             let ctx_rules: &[PermissionRule] = &ctx_rules;
             manager.record_approval("Bash(ls)".to_string());
-            let approvals: HashSet<String> =
-                manager.all_session_approvals().into_iter().collect();
+            let approvals: HashSet<String> = manager.all_session_approvals().into_iter().collect();
             let bundle = CtxBundle::new();
             let args = serde_json::json!({ "command": "ls", "cwd": outside.path() });
             let display = crate::tool::ToolInputDisplay::Command {
                 command: "ls".to_string(),
+                cwd: None,
+                danger: None,
             };
             let ctx = PermissionPolicyContext {
                 tool_name: "Bash",
@@ -1286,11 +1295,28 @@ pub(super) mod tests {
         match manager.evaluate(&ctx) {
             PermissionPolicyResult::Ask {
                 deny_when_unattended,
+                hint,
                 ..
-            } => assert!(
-                deny_when_unattended,
-                "a private-network ask must reject when unattended"
-            ),
+            } => {
+                assert!(
+                    deny_when_unattended,
+                    "a private-network ask must reject when unattended"
+                );
+                // SDR-009 decision 4: the resolution is a fact the URL
+                // alone cannot reveal, so the ask carries it as a
+                // `resolved_fact` hint — never a policy identifier.
+                match hint {
+                    Some(ApprovalHint::ResolvedFact { text }) => {
+                        assert!(
+                            text.as_str().contains("10.0.0.1"),
+                            "the resolution hint must name the address it actually reaches: {text}"
+                        );
+                    }
+                    other => {
+                        panic!("a private fetch must carry a resolved-fact hint, got {other:?}")
+                    }
+                }
+            }
             other => panic!("an Auto-mode private fetch must Ask, got {other:?}"),
         }
     }
@@ -1518,6 +1544,7 @@ pub(super) mod tests {
                 PermissionPolicyResult::Ask {
                     reason: Some("workspace scheduled task creation".to_string()),
                     grant_dir: None,
+                    hint: None,
                     deny_when_unattended: false,
                     never_auto_approve: true,
                 }
@@ -1569,6 +1596,7 @@ mod never_auto_approve_matrix_tests {
         PermissionPolicyResult::Ask {
             reason: Some("workspace scheduled task creation".to_string()),
             grant_dir: None,
+            hint: None,
             deny_when_unattended: false,
             never_auto_approve: never,
         }

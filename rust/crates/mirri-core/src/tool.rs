@@ -103,7 +103,7 @@ impl ToolAccess {
 
 /// The structured payload of [`ToolInputDisplay::ScheduledTaskCreate`] —
 /// every parameter of the scheduled task the user is asked to approve.
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ScheduledTaskCreateDisplay {
     pub cron: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -134,16 +134,31 @@ pub struct ScheduledTaskCreateDisplay {
 /// 01-protocol-unification.md` $defs): internally tagged `kind`, snake_case
 /// variant names, optional fields omitted (never null) when absent.
 //
-// New-variant checklist (ADR-011 / SDR-008 decision 2): a new variant
-// must update all three parity consumers, or the contract drifts silently:
+// New-variant checklist (ADR-011 / SDR-008 decision 2, tightened by ADR-012
+// decision 6): a new variant must update all three parity consumers, or the
+// contract drifts silently:
 //   1. rust/crates/mirri-core/test-fixtures/tool-input-display.json (wire sample)
 //   2. packages/protocol/src/display.ts (ToolInputDisplaySchema)
 //   3. apps/mirri-web/test/approval-display-parity.test.ts (expectedBlockKind map)
-#[derive(Debug, Clone, serde::Serialize)]
+// Item 1 is machine-enforced: `VariantNames` is derived below, and
+// `should_cover_every_display_variant_in_the_fixture_when_the_variant_list_drives_the_check`
+// fails until every variant has a fixture sample. Items 2-3 stay on review.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, strum::VariantNames)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ToolInputDisplay {
     Command {
         command: String,
+        /// The directory the command actually runs in (SDR-009 decision
+        /// 3: engine-completed parameters are part of "what happens").
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        /// A conservative user-facing danger fact for the command
+        /// (ADR-012 decision 7, produced by
+        /// [`danger_reason`](crate::permission::command_facet::danger_reason)).
+        /// Absent means "no certain danger signal" — never a claim of
+        /// safety.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        danger: Option<String>,
     },
     FileIo {
         path: String,
@@ -196,8 +211,12 @@ pub enum ToolInputDisplay {
     /// approving travels here (never a one-line summary). Boxed so the
     /// many-field payload does not inflate every other display variant.
     ScheduledTaskCreate(Box<ScheduledTaskCreateDisplay>),
+    /// A fallback shape for tools with nothing richer to show. The summary
+    /// is [`NonEmptyString`] (ADR-012 decision 2): `describe_action` returns
+    /// it verbatim, and it is also the approval's `action` text — a blank
+    /// summary would be an approval with no content.
     Generic {
-        summary: String,
+        summary: crate::session::approval_payload::NonEmptyString,
     },
 }
 
@@ -205,8 +224,22 @@ impl ToolInputDisplay {
     /// Semantic action text (verb + object) for approval requests — the
     /// user-readable answer to "what is being approved" (SDR-008).
     /// `tool_name` is the fallback object for shapes that carry none.
-    /// The return value is never empty.
-    pub fn describe_action(&self, tool_name: &str) -> String {
+    /// The return value is a [`NonEmptyString`]: every arm produces a
+    /// literal-prefixed text or the display's own non-empty field, so the
+    /// approval content guarantee is carried by the type instead of being
+    /// re-checked at the construction site (ADR-012 decision 2).
+    pub fn describe_action(
+        &self,
+        tool_name: &str,
+    ) -> crate::session::approval_payload::NonEmptyString {
+        use crate::session::approval_payload::NonEmptyString;
+
+        // Every arm below carries a non-empty literal prefix (or, for
+        // `Generic`, a summary the type already proved non-empty), so this
+        // `expect` is unreachable by construction.
+        fn guaranteed(text: String) -> NonEmptyString {
+            NonEmptyString::new(text).expect("describe_action output carries a literal prefix")
+        }
         fn clip(text: &str) -> String {
             const MAX: usize = 80;
             let mut out: String = text.chars().take(MAX).collect();
@@ -216,29 +249,44 @@ impl ToolInputDisplay {
             out
         }
         match self {
-            ToolInputDisplay::Command { command } => format!("run `{}`", clip(command)),
-            ToolInputDisplay::FileIo { path, operation } => format!("{operation} `{path}`"),
-            ToolInputDisplay::Diff { path, .. } => format!("edit `{path}`"),
-            ToolInputDisplay::Search { query, .. } => format!("search `{}`", clip(query)),
-            ToolInputDisplay::UrlFetch { url } => format!("fetch `{url}`"),
-            ToolInputDisplay::AgentCall { agent_name, .. } => {
-                format!("dispatch agent `{agent_name}`")
+            ToolInputDisplay::Command { command, .. } => {
+                guaranteed(format!("run `{}`", clip(command)))
             }
-            ToolInputDisplay::SkillCall { skill_name, .. } => format!("use skill `{skill_name}`"),
-            ToolInputDisplay::TodoList => "update the todo list".to_string(),
-            ToolInputDisplay::BackgroundTask => format!("manage a background task ({tool_name})"),
-            ToolInputDisplay::TaskStop { task_id } => format!("stop task `{task_id}`"),
-            ToolInputDisplay::PlanReview { .. } => "submit a plan for review".to_string(),
-            ToolInputDisplay::GoalStart { objective, .. } => format!("start goal `{}`", clip(objective)),
-            ToolInputDisplay::ScheduledTaskCreate(_) => "create a scheduled task".to_string(),
-            ToolInputDisplay::Generic { summary } if !summary.is_empty() => summary.clone(),
-            ToolInputDisplay::Generic { .. } => format!("execute {tool_name}"),
+            ToolInputDisplay::FileIo { path, operation } => {
+                guaranteed(format!("{operation} `{path}`"))
+            }
+            ToolInputDisplay::Diff { path, .. } => guaranteed(format!("edit `{path}`")),
+            ToolInputDisplay::Search { query, .. } => {
+                guaranteed(format!("search `{}`", clip(query)))
+            }
+            ToolInputDisplay::UrlFetch { url } => guaranteed(format!("fetch `{url}`")),
+            ToolInputDisplay::AgentCall { agent_name, .. } => {
+                guaranteed(format!("dispatch agent `{agent_name}`"))
+            }
+            ToolInputDisplay::SkillCall { skill_name, .. } => {
+                guaranteed(format!("use skill `{skill_name}`"))
+            }
+            ToolInputDisplay::TodoList => guaranteed("update the todo list".to_string()),
+            ToolInputDisplay::BackgroundTask => {
+                guaranteed(format!("manage a background task ({tool_name})"))
+            }
+            ToolInputDisplay::TaskStop { task_id } => guaranteed(format!("stop task `{task_id}`")),
+            ToolInputDisplay::PlanReview { .. } => {
+                guaranteed("submit a plan for review".to_string())
+            }
+            ToolInputDisplay::GoalStart { objective, .. } => {
+                guaranteed(format!("start goal `{}`", clip(objective)))
+            }
+            ToolInputDisplay::ScheduledTaskCreate(_) => {
+                guaranteed("create a scheduled task".to_string())
+            }
+            ToolInputDisplay::Generic { summary } => summary.clone(),
         }
     }
 }
 
 /// One selectable approach offered by an `ExitPlanMode` plan review.
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PlanReviewOption {
     pub label: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -570,7 +618,12 @@ impl Tool for RpcTool {
         let plan = ExecutionPlan {
             accesses: vec![],
             display: ToolInputDisplay::Generic {
-                summary: format!("RPC tool: {}", tool_name),
+                // The literal prefix guarantees non-empty content.
+                summary: crate::session::approval_payload::NonEmptyString::new(format!(
+                    "RPC tool: {}",
+                    tool_name
+                ))
+                .expect("summary carries a literal prefix"),
             },
             approval_rule: tool_name.clone(),
             stop_batch_after_this: false,
@@ -645,6 +698,8 @@ mod tests {
     use async_trait::async_trait;
     use serde_json::Value;
     use serde_json::json;
+    // Brings `ToolInputDisplay::VARIANTS` into scope (ADR-012 d6).
+    use strum::VariantNames;
 
     /// A mock reverse-RPC callback that returns a canned response.
     struct MockCallback {
@@ -951,7 +1006,21 @@ mod tests {
             serde_json::from_str(include_str!("../test-fixtures/tool-input-display.json"))
                 .expect("wire sample fixture parses");
         let cases: Vec<ToolInputDisplay> = vec![
-            ToolInputDisplay::Command { command: "ls".into() },
+            ToolInputDisplay::Command {
+                command: "ls".into(),
+                cwd: None,
+                danger: None,
+            },
+            ToolInputDisplay::Command {
+                command: "cargo build".into(),
+                cwd: Some("/repo/rust".into()),
+                danger: None,
+            },
+            ToolInputDisplay::Command {
+                command: "rm -rf /".into(),
+                cwd: Some("/repo".into()),
+                danger: Some("this command recursively force-deletes outside the workspace".into()),
+            },
             ToolInputDisplay::FileIo {
                 path: "/a.md".into(),
                 operation: "write".into(),
@@ -1011,7 +1080,10 @@ mod tests {
                 max_fires: None,
                 reason: None,
             })),
-            ToolInputDisplay::Generic { summary: "s".into() },
+            ToolInputDisplay::Generic {
+                summary: crate::session::approval_payload::NonEmptyString::new("s")
+                    .expect("test summary is non-empty"),
+            },
         ];
         let case_count = cases.len();
         let mut seen_kinds = std::collections::BTreeSet::new();
@@ -1056,13 +1128,64 @@ mod tests {
         }
     }
 
+    /// Given the fixture sample set, when compared against the variant
+    /// list, then every variant has a registered sample and vice versa —
+    /// a new variant without a fixture sample fails (ADR-012 d6:
+    /// variant enumeration is test-driven, not process discipline).
+    #[test]
+    fn should_cover_every_display_variant_in_the_fixture_when_the_variant_list_drives_the_check() {
+        // Rust variant name → serde snake_case tag (`Command` → `command`,
+        // `FileIo` → `file_io`, `TaskStop` → `task_stop`). Boundary: this
+        // walks chars one at a time, so a variant whose name has consecutive
+        // uppercase runes (`HTTPServer`) would diverge from serde's
+        // algorithm — such a name must fail the test loudly rather than be
+        // silently mapped, so extend this converter only together with a
+        // fixture sample proving the mapping.
+        fn to_wire_tag(variant: &str) -> String {
+            let mut out = String::new();
+            for (i, ch) in variant.chars().enumerate() {
+                if i > 0 && ch.is_uppercase() {
+                    out.push('_');
+                }
+                out.push(ch.to_ascii_lowercase());
+            }
+            out
+        }
+
+        let fixture: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("../test-fixtures/tool-input-display.json"))
+                .expect("fixture parses");
+        let fixture_kinds: std::collections::BTreeSet<String> = fixture
+            .iter()
+            .map(|sample| {
+                sample["kind"]
+                    .as_str()
+                    .expect("every fixture sample carries a kind tag")
+                    .to_string()
+            })
+            .collect();
+        let variant_kinds: std::collections::BTreeSet<String> = ToolInputDisplay::VARIANTS
+            .iter()
+            .map(|variant| to_wire_tag(variant))
+            .collect();
+
+        assert_eq!(
+            variant_kinds, fixture_kinds,
+            "every ToolInputDisplay variant must have a fixture sample (and vice versa)"
+        );
+    }
+
     /// Given a structured display, when the action is described, then it
     /// reads as verb + object — never a bare tool placeholder (SDR-008).
     #[test]
     fn should_describe_the_action_as_verb_plus_object_for_every_display_shape() {
         let cases: Vec<(ToolInputDisplay, &str)> = vec![
             (
-                ToolInputDisplay::Command { command: "ls".into() },
+                ToolInputDisplay::Command {
+                    command: "ls".into(),
+                    cwd: None,
+                    danger: None,
+                },
                 "run `ls`",
             ),
             (
@@ -1152,23 +1275,26 @@ mod tests {
             ),
             (
                 ToolInputDisplay::Generic {
-                    summary: "ping the host".into(),
+                    summary: crate::session::approval_payload::NonEmptyString::new("ping the host")
+                        .expect("test summary is non-empty"),
                 },
                 "ping the host",
             ),
         ];
         for (display, expected) in cases {
-            assert_eq!(display.describe_action("Task"), expected);
+            assert_eq!(display.describe_action("Task").as_str(), expected);
         }
     }
 
-    /// Given a generic display with an empty summary, when the action is
-    /// described, then it falls back to the tool name — never empty.
+    /// Given a generic display, when the action is described, then it is the
+    /// summary verbatim — the same text the approval carries as its `action`
+    /// (ADR-012: one content source, no second derivation).
     #[test]
-    fn should_fall_back_to_the_tool_name_when_a_generic_display_has_no_summary() {
+    fn should_describe_a_generic_display_as_its_non_empty_summary_when_asked() {
         let display = ToolInputDisplay::Generic {
-            summary: String::new(),
+            summary: crate::session::approval_payload::NonEmptyString::new("ping the host")
+                .expect("literal summary is non-empty"),
         };
-        assert_eq!(display.describe_action("Echo"), "execute Echo");
+        assert_eq!(display.describe_action("Echo").as_str(), "ping the host");
     }
 }

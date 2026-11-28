@@ -1707,6 +1707,339 @@ async fn should_reconnect_successfully_when_mock_server_is_running() {
 
 }
 
+mod cancel_tests {
+    //! Cancellation through the MCP stack (turn-cancellation chokepoint ①,
+    //! external-tool leg).
+    //!
+    //! Only transports that keep a pending-response map can leak anything when a
+    //! wait is abandoned — stdio and SSE. HTTP is not applicable rather than
+    //! "not tested": it answers each request on its own response body (no map
+    //! to unwind) and inherits the no-op `send_notification` default, so a
+    //! server-side withdrawal structurally cannot happen there. SSE is
+    //! structurally capable but currently unexercised end-to-end (see the
+    //! SSE reader's pending-map defect recorded in the task report); the
+    //! loopback cancellation still settles client-side for every transport.
+    //!
+    //! The child process is a real resource, but every assertion is
+    //! condition-driven with a bounded backstop, so the tests stay in the
+    //! default pool.
+
+    use std::time::Duration;
+
+    use mirri_mcp::{McpConnectionManager, McpError, McpServerConfig, McpTransportConfig};
+    use mirri_test_support::wait_for::wait_for_async;
+    use tokio_util::sync::CancellationToken;
+
+    /// How long a test lets the real server come up / answer before failing —
+    /// a backstop, never the synchronisation primitive.
+    const BOUND: Duration = Duration::from_secs(15);
+
+    /// Polling step for [`wait_for_async`] (helper-internal stepping is exempt
+    /// from the bare-sleep rule).
+    const STEP: Duration = Duration::from_millis(10);
+
+    /// A stdio mock server whose tool calls mimic a cooperative server:
+    ///
+    /// - `hang` never answers on its own — the shape a cancelled call sees — and
+    ///   is answered only when a `notifications/cancelled` for it arrives, so a
+    ///   cancelled test leaves no child blocked on its own bookkeeping.
+    /// - `echo` answers immediately, so a test can prove the same connection
+    ///   still works after a cancellation.
+    ///
+    /// Every received message (notifications included) is appended as one JSON
+    /// line `{"method": ..., "params": ...}` to the file named by `argv[1]`, so a
+    /// test can observe what the server has actually read — the only trustworthy
+    /// "the request is now in flight" signal from the client side.
+    const CANCELLATION_MOCK_SERVER: &str = r#"
+import json, sys
+
+TOOLS = [
+    {"name": "hang", "description": "Answers only on cancel", "inputSchema": {"type": "object"}},
+    {"name": "echo", "description": "Echo input", "inputSchema": {"type": "object"}},
+]
+
+record_path = sys.argv[1]
+held = set()
+
+def record(msg):
+    with open(record_path, "a") as handle:
+        handle.write(json.dumps({"method": msg.get("method"), "params": msg.get("params")}) + "\n")
+
+def emit(payload):
+    sys.stdout.write(json.dumps(payload) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        msg = json.loads(line)
+    except Exception:
+        continue
+    record(msg)
+    method = msg.get("method")
+    if method == "initialize":
+        emit({"jsonrpc": "2.0", "id": msg["id"], "result": {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "serverInfo": {"name": "cancellation-mock", "version": "1.0.0"}}})
+    elif method == "notifications/cancelled":
+        request_id = (msg.get("params") or {}).get("requestId")
+        if request_id in held:
+            held.discard(request_id)
+            emit({"jsonrpc": "2.0", "id": request_id, "result": {
+                "content": [{"type": "text", "text": "cancelled"}], "isError": False}})
+    elif method == "tools/list":
+        emit({"jsonrpc": "2.0", "id": msg["id"], "result": {"tools": TOOLS}})
+    elif method == "tools/call":
+        params = msg.get("params") or {}
+        if params.get("name") == "echo":
+            text = (params.get("arguments") or {}).get("text", "")
+            emit({"jsonrpc": "2.0", "id": msg["id"], "result": {
+                "content": [{"type": "text", "text": text}], "isError": False}})
+        else:
+            held.add(msg["id"])
+    "#;
+
+    /// Check whether `python3` is runnable here, so the tests that spawn the
+    /// stdio mock skip (instead of failing) on a python3-less environment.
+    fn python3_available() -> bool {
+        std::process::Command::new("python3") // hygiene-allow: D: python3 能力探测
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok()
+    }
+
+    /// One spawned mock server plus the directory its files live in.
+    struct MockServer {
+        script: std::path::PathBuf,
+        dir: std::path::PathBuf,
+    }
+
+    impl MockServer {
+        fn spawn(source: &str) -> Self {
+            static COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "mirri_mcp_cancel_{}_{}",
+                std::process::id(),
+                unique
+            ));
+            std::fs::create_dir_all(&dir).expect("mock server dir");
+            let script = dir.join("mock.py");
+            std::fs::write(&script, source).expect("mock server script");
+            Self { script, dir }
+        }
+
+        fn record_path(&self) -> std::path::PathBuf {
+            self.dir.join("notifications.jsonl")
+        }
+    }
+
+    impl Drop for MockServer {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// The messages the mock has recorded so far.
+    fn recorded_messages(path: &std::path::Path) -> Vec<serde_json::Value> {
+        let Ok(contents) = std::fs::read_to_string(path) else {
+            return Vec::new();
+        };
+        contents
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect()
+    }
+
+    /// The `notifications/cancelled` params the mock has recorded so far.
+    fn recorded_cancellations(path: &std::path::Path) -> Vec<serde_json::Value> {
+        recorded_messages(path)
+            .into_iter()
+            .filter(|message| message["method"] == "notifications/cancelled")
+            .filter_map(|message| message.get("params").cloned())
+            .collect()
+    }
+
+    /// Connect a manager to the stdio cancellation mock under the name `stdio`,
+    /// with a tool timeout far above anything a test waits for — so a
+    /// cancellation is never confusable with a timeout.
+    async fn connect_stdio_mock() -> (McpConnectionManager, MockServer) {
+        let mock = MockServer::spawn(CANCELLATION_MOCK_SERVER);
+        let config = McpServerConfig {
+            transport: McpTransportConfig::Stdio {
+                command: "python3".to_string(),
+                args: vec![
+                    mock.script.to_string_lossy().to_string(),
+                    mock.record_path().to_string_lossy().to_string(),
+                ],
+                env: None,
+                cwd: None,
+            },
+            enabled: None,
+            startup_timeout_ms: Some(10_000),
+            tool_timeout_ms: Some(60_000),
+            enabled_tools: None,
+            disabled_tools: None,
+            auth: None,
+        };
+        let manager = McpConnectionManager::new();
+        manager
+            .connect_one("stdio", config)
+            .await
+            .expect("the stdio cancellation mock should connect");
+        (manager, mock)
+    }
+
+    /// Wait until `condition` holds, panicking with `what` once [`BOUND`]
+    /// elapses.
+    async fn until<F>(what: &str, mut condition: F)
+    where
+        F: FnMut() -> bool,
+    {
+        wait_for_async(BOUND, STEP, || condition().then_some(()))
+            .await
+            .unwrap_or_else(|error| panic!("{what}: {error}"));
+    }
+
+    /// Wait until the server has read a `tools/call` — the observed "in flight"
+    /// instant. Waiting on the server, not the client, keeps the cancellation
+    /// from winning the race before the request ever goes out.
+    async fn until_tool_call_received(path: &std::path::Path) {
+        until("the server should read the tool call", || {
+            recorded_messages(path)
+                .iter()
+                .any(|message| message["method"] == "tools/call")
+        })
+        .await;
+    }
+
+    /// Given a server whose tool call never answers, when the cancel token fires
+    /// mid-call, then the call settles as cancelled without the server's reply
+    /// and the server received a `notifications/cancelled` naming the request
+    /// that went out.
+    #[tokio::test]
+    async fn should_send_cancelled_notification_and_return_promptly_when_the_token_fires_mid_call()
+    {
+        if !python3_available() {
+            eprintln!("python3 not available, skipping");
+            return;
+        }
+
+        let (manager, mock) = connect_stdio_mock().await;
+        let manager = std::sync::Arc::new(manager);
+        let cancel = CancellationToken::new();
+        let record_path = mock.record_path();
+
+        let call = tokio::spawn({
+            let manager = std::sync::Arc::clone(&manager);
+            let cancel = cancel.clone();
+            async move {
+                manager
+                    .call_tool_cancellable("stdio", "hang", serde_json::json!({}), cancel)
+                    .await
+            }
+        });
+
+        until_tool_call_received(&record_path).await;
+        cancel.cancel();
+
+        let outcome = tokio::time::timeout(BOUND, call)
+            .await
+            .expect("a cancelled call must not wait for the server's reply")
+            .expect("the call task should finish");
+        assert!(
+            matches!(outcome, Err(McpError::Cancelled)),
+            "expected Cancelled, got {outcome:?}"
+        );
+
+        until("the server should receive notifications/cancelled", || {
+            !recorded_cancellations(&record_path).is_empty()
+        })
+        .await;
+        let recorded = recorded_cancellations(&record_path);
+        assert_eq!(recorded.len(), 1, "exactly one withdrawal: {recorded:?}");
+        let request_id = recorded[0]
+            .get("requestId")
+            .expect("the notification must name the request id");
+        assert!(
+            request_id.as_u64().is_some(),
+            "the withdrawal must carry the numeric id the request went out with, got {request_id}"
+        );
+    }
+
+    /// Given a server whose tool call never answers, when a call is cancelled
+    /// mid-flight, then no in-flight bookkeeping is left behind and the same
+    /// connection still answers the next call.
+    #[tokio::test]
+    async fn should_not_leak_in_flight_count_when_a_call_is_cancelled() {
+        if !python3_available() {
+            eprintln!("python3 not available, skipping");
+            return;
+        }
+
+        let (manager, mock) = connect_stdio_mock().await;
+        let manager = std::sync::Arc::new(manager);
+        let cancel = CancellationToken::new();
+        let record_path = mock.record_path();
+
+        let call = tokio::spawn({
+            let manager = std::sync::Arc::clone(&manager);
+            let cancel = cancel.clone();
+            async move {
+                manager
+                    .call_tool_cancellable("stdio", "hang", serde_json::json!({}), cancel)
+                    .await
+            }
+        });
+
+        until_tool_call_received(&record_path).await;
+        cancel.cancel();
+
+        let outcome = tokio::time::timeout(BOUND, call)
+            .await
+            .expect("a cancelled call must settle without the server's reply")
+            .expect("the call task should finish");
+        assert!(
+            matches!(outcome, Err(McpError::Cancelled)),
+            "expected Cancelled, got {outcome:?}"
+        );
+
+        // The leak this guards against: an inflated count keeps the reconcile
+        // teardown — which drains on exactly this — blocked for a whole window.
+        assert!(
+            manager.wait_for_idle("stdio", Duration::ZERO).await,
+            "a cancelled call must leave no in-flight bookkeeping behind"
+        );
+
+        // And the connection is still usable: the abandoned request left no
+        // stale pending entry in the way of the next one.
+        let result = manager
+            .call_tool_cancellable(
+                "stdio",
+                "echo",
+                serde_json::json!({"text": "after-cancel"}),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("the next call on the same connection should succeed");
+        let text = result
+            .content
+            .iter()
+            .find_map(|block| match block {
+                mirri_mcp::McpContentBlock::Text { text } => Some(text.clone()),
+                _ => None,
+            })
+            .expect("the echo result should carry a text block");
+        assert_eq!(text, "after-cancel");
+        assert!(!result.is_error);
+    }
+}
+
 mod naming_tests {
 //! Tests for MCP tool naming: sanitize, qualify, truncate, and FNV-1a hash.
 

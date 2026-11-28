@@ -18,6 +18,7 @@ import type { RpcEvent } from './json-rpc-client';
 import { toAppEvent } from './mappers';
 import type { WireEvent } from './wire';
 import type {
+  AppApprovalHint,
   AppApprovalRequest,
   AppEvent,
   AppQuestionRequest,
@@ -28,6 +29,23 @@ import type {
 // ---------------------------------------------------------------------------
 // Event routing
 // ---------------------------------------------------------------------------
+
+/** True when a sessionless frame must still be routed (not dropped):
+ * the server-scoped lifecycle events and the replayed approval ask
+ * (ADR-012 — the id-less notification carries the full payload).
+ *
+ * The single source of truth for "no session id, still routable": both
+ * gates (the api layer's `onAnyEvent` early return and the bridge's early
+ * return below) delegate here so the exemption list cannot drift apart
+ * between them — a hand-maintained list in two places is exactly how the
+ * replayed ask got dropped. */
+export function isSessionlessFrameRoutable(type: string): boolean {
+  return (
+    type.startsWith('event.workspace.') ||
+    type === 'event.session.created' ||
+    type === 'approval.ask'
+  );
+}
 
 /**
  * Route one engine event through the shared classification into AppEvents.
@@ -40,20 +58,30 @@ export function routeRpcEventToAppEvents(
   projector: AgentProjector,
   event: RpcEvent,
 ): AppEvent[] {
-  // A sessionless frame is unroutable EXCEPT the server-scoped lifecycle
-  // events (`event.session.created`, `event.workspace.*`): they carry the
-  // synthesized empty session id — the W2 unseal routes them through the
-  // same toAppEvent path the session-scoped protocol events take, so the
-  // multi-client adoption (a session the client never subscribed to) and
-  // the workspace mirror both reach their consumers.
-  if (
-    event.sessionId === undefined &&
-    !event.type.startsWith('event.workspace.') &&
-    event.type !== 'event.session.created'
-  ) {
+  // A sessionless frame is unroutable EXCEPT the frames
+  // `isSessionlessFrameRoutable` exempts: the server-scoped lifecycle
+  // events (`event.session.created`, `event.workspace.*` — the W2 unseal
+  // routes them through the same toAppEvent path the session-scoped
+  // protocol events take, so the multi-client adoption and the workspace
+  // mirror both reach their consumers) and the replayed `approval.ask`
+  // notification (ADR-012).
+  if (event.sessionId === undefined && !isSessionlessFrameRoutable(event.type)) {
     return [];
   }
   const sessionId = event.sessionId ?? '';
+  // ADR-012: the id-less replayed approval.ask notification carries the
+  // full payload — route it to the approvalRequested reducer shape. The
+  // caller (ws-rpc-api onAnyEvent) attributes it via lastSessionId (the
+  // ask handler pattern at :546). It is checked ahead of the classifier:
+  // `approval.ask` is the reverse-RPC method name, not a protocol event,
+  // so the classifier would only know it as an unknown name.
+  if (event.type === 'approval.ask') {
+    const approval = approvalRequestFromAskParams(event.payload, sessionId);
+    if (approval !== null) {
+      return [{ type: 'approvalRequested', sessionId: approval.sessionId, approval }];
+    }
+    return [];
+  }
   const decision = classifyFrame(event.type, event.payload);
   if (decision.route === 'ignore') return [];
   if (decision.route === 'protocol') {
@@ -159,6 +187,15 @@ export function approvalRequestFromAskParams(
   // flow runs as a member — the full agent id (`agent-<uuid>`), the same key
   // the subagents roster uses.
   const agentId = asString(p['agent_id']);
+  // ADR-012 decision 6: the two-variant hint rides the approval payload —
+  // only a known kind with text survives (a half-formed hint is dropped).
+  const hintRecord = asRecord(p['hint']);
+  const hintKind = hintRecord !== null ? asString(hintRecord['kind']) : null;
+  const hintText = hintRecord !== null ? asString(hintRecord['text']) : null;
+  const hint: AppApprovalHint | undefined =
+    (hintKind === 'resolved_fact' || hintKind === 'protected_area') && hintText !== null
+      ? { kind: hintKind, text: hintText }
+      : undefined;
   return {
     approvalId: asString(p['request_id']) ?? toolCallId,
     sessionId,
@@ -169,6 +206,7 @@ export function approvalRequestFromAskParams(
     ...(expiresAt !== null ? { expiresAt } : {}),
     ...(approvalRule !== null ? { approvalRule } : {}),
     ...(agentId !== null ? { agentId } : {}),
+    ...(hint !== undefined ? { hint } : {}),
     createdAt: now,
   };
 }

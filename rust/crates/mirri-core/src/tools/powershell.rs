@@ -221,6 +221,14 @@ impl Tool for PowerShellTool {
             }],
             display: ToolInputDisplay::Command {
                 command: input.command.clone(),
+                // SDR-009 decision 3: the effective directory the command
+                // runs in (the same value handed to the spawn) is part of
+                // "what happens" the user approves.
+                cwd: cwd.as_ref().map(|p| p.display().to_string()),
+                // PowerShell has no engine-side danger vocabulary: the
+                // classifier reads POSIX shell shapes (`sudo`, `rm -rf`),
+                // so a PowerShell script never gets a fabricated fact.
+                danger: None,
             },
             approval_rule: "PowerShell".to_string(),
             stop_batch_after_this: false,

@@ -39,7 +39,7 @@ use super::side_title::{
     SideTitleContext, SideTitlePhase, apply_fallback_title, spawn_in_turn_title_watch,
 };
 use super::{
-    DEFAULT_MAIN_AGENT_ID, EmbeddedServer, InFlightTurn, WaitTurnGuard,
+    DEFAULT_MAIN_AGENT_ID, EmbeddedServer, FireSettleState, InFlightTurn, WaitTurnGuard,
     coerce_aborted_if_cancelled, engine_error, goal_snapshot_json, invalid_params,
     live_chunk_callback, mirror_reverse_rpc_callback_into_agent_config, normalize_params,
     not_found, prompt_text, resolve_session_agent, session_error, summarize, turn_end_to_json,
@@ -85,6 +85,43 @@ pub(super) use mirri_core::session::gates::now_ms as now_epoch_ms;
 ///
 /// 30 minutes per the ADR-006 裁决参数 (统一兜底窗口, 不按 WaitKind 分窗).
 pub(super) const ENGINE_TURN_BACKSTOP_TIMEOUT: Duration = Duration::from_secs(1800);
+
+/// How long a cancelled FIRE turn's spawned task gets to settle ITSELF
+/// before `message.abort`'s settle gate forces the turn's closure
+/// (`turn-cancellation-and-halt-architecture.md` §2 step ②).
+///
+/// The cooperative path is the normal one: the cancel token reaches the
+/// engine turn, the racing tool batch returns, and the task writes the
+/// wire `turn.ended{cancelled}` plus its own `TurnCompleted`. The gate only
+/// waits for that handshake, so the window must be long enough that a
+/// cooperative settle lands well inside it (it normally takes
+/// milliseconds) and short enough that a non-cooperating tool cannot hold
+/// the session hostage.
+///
+/// 2000 ms is O-1's STARTING value, not the target: `turn-cancellation-and-
+/// halt-ROADMAP.md` O-1 owns tightening it toward 500 ms, and the
+/// tightening must land with a fresh measured baseline (the `SETTLE_DEADLINE_
+/// MS` target is a contract, not a guess to tune by test pressure).
+pub(super) const SETTLE_DEADLINE_MS: Duration = Duration::from_millis(2000);
+
+/// Upper bound on how long a forced settle waits for the cancelled turn
+/// body to bank the tool batch it already produced, before cutting the
+/// shell.
+///
+/// This is NOT a grace period used to win a race: the wait ends on the
+/// body's own `tool_batch_banked` latch (see `ContextMemory`), and this
+/// value only bounds a body that never reaches it. It is separately
+/// configured from [`SETTLE_DEADLINE_MS`] so a zero/deadline-pinned test
+/// still observes the arbitration.
+///
+/// Worst case for ONE cancelled turn is the SUM of the two waits — the
+/// settle gate's deadline, then this latch wait (~4 s at the shipped
+/// values). They are separate on purpose (the gate waits for the turn to
+/// settle, this waits for a batch to be banked), but their budget is shared:
+/// tightening either against an O-1 latency target must tighten both
+/// together, or the pair's total silently exceeds the target.
+pub(super) const BODY_APPEND_WAIT_CAP: Duration = Duration::from_secs(2);
+
 // ===========================================================================
 // Engine turn execution
 // ===========================================================================
@@ -284,6 +321,7 @@ pub(super) async fn run_engine_turn(
     stall_timeout: Duration,
     backstop_timeout: Duration,
     turn_abort_guard: Option<mirri_core::loop_engine::TurnAbortGuard>,
+    session_halted: Option<mirri_core::loop_engine::TurnAbortGuard>,
     stall_log_ids: (String, String),
 ) -> Result<TurnEndResult, EngineTurnError> {
     // The ADR-006 pull-model registry: fetch the turn's wait registry from
@@ -335,6 +373,12 @@ pub(super) async fn run_engine_turn(
         // [`turn_abort_guard_for`] for the verdict; `None` (flag off)
         // leaves the loop guard-free.
         turn_flow.set_turn_abort_guard(turn_abort_guard);
+        // The inner session-halt hard gate (turn-cancellation-and-halt §5):
+        // the engine loop probes this before each step. Only the SYSTEM
+        // drivers pass `Some` (a trigger turn a stop must refuse); the user
+        // dispatch paths pass `None` (their entry already revived the
+        // session, so probing would only refuse a turn the user revived).
+        turn_flow.set_session_halted(session_halted);
         turn_flow.set_external_hooks(agent_hook_engine, external_hook_env);
         // The engine's flag registry — carries the config `[experimental]`
         // layer, so the turn's hooks resolve flags through the same
@@ -1115,6 +1159,14 @@ impl EmbeddedServer {
             }));
         }
 
+        // The revive entry (turn-cancellation-and-halt §5): a user message
+        // IS the user speaking again, so the session stops being halted
+        // BEFORE anything of this send lands — the no-provider failure and
+        // the fence rejection below still count as "the user spoke", and
+        // the turn this send may start must never run against a halted
+        // scope. Idempotent on an un-halted session (no write, no event).
+        self.resume_session_from_halt(&params.session_id).await;
+
         // Apply the caller's model param before anything else touches the
         // agent config, so the LLM factory below resolves the requested
         // model — "this request is the new model" (spec 11 A9). An empty
@@ -1752,6 +1804,9 @@ impl EmbeddedServer {
                     self.turn_stall_timeout,
                     self.turn_backstop_timeout,
                     turn_abort_guard,
+                    // User turn: the send already revived the session, so
+                    // the inner halt gate does not apply.
+                    None,
                     (params.session_id.clone(), agent_id.clone()),
                 )
                 .await;
@@ -2005,6 +2060,14 @@ impl EmbeddedServer {
                 let settle_cancel = cancel_token_for_task.clone();
                 let stall_timeout = self.turn_stall_timeout;
                 let backstop_timeout = self.turn_backstop_timeout;
+                // The settle handshake `message.abort`'s gate reads: the task
+                // declares how it settled (`SettledWireClosed` after its wire
+                // write, `SettledNoWire` after a bare `TurnFailed`), and the
+                // aborting side forces the closure otherwise. A panic sends
+                // nothing, so the receiver observes a closed channel — the
+                // same "not settled" verdict as a deadline.
+                let (settle_tx, settle_rx) = tokio::sync::watch::channel(FireSettleState::Pending);
+                let settle_tx_for_task = settle_tx.clone();
 
                 let handle = tokio::spawn(async move {
                     let outcome = run_engine_turn(
@@ -2015,8 +2078,8 @@ impl EmbeddedServer {
                         agent_hook_engine,
                         external_hook_env,
                         turn_flag_registry,
-                        agent_tools,
-                        memory,
+                        Arc::clone(&agent_tools),
+                        Arc::clone(&memory),
                         // Switch-aware resolver — see the wait path's comment.
                         llm_resolver,
                         prompt,
@@ -2041,9 +2104,17 @@ impl EmbeddedServer {
                         stall_timeout,
                         backstop_timeout,
                         turn_abort_guard,
-                        (session_id.clone(), task_agent_id.to_string()),
+                        // User turn (send fire arm): revived at entry.
+                        None,
+                        (session_id.clone(), task_agent_id.clone()),
                     )
                     .await;
+
+                    // The teams are captured before the registry handle
+                    // moves on and `outcome` is consumed below; the owed
+                    // close needs them (the confession factory reads the
+                    // tool registry).
+                    let settle_teams = (Arc::clone(&agent_tools), Arc::clone(&memory));
 
                     in_flight_turns_for_task
                         .lock()
@@ -2059,32 +2130,62 @@ impl EmbeddedServer {
                             // `cancelled`.
                             let turn_end =
                                 &coerce_aborted_if_cancelled(turn_end.clone(), &settle_cancel);
-                            // Persist the turn's terminal record, exactly as
-                            // the wait path does after a successful turn —
-                            // on the turn's own journal.
-                            task_recorder
-                                .record_op(WireOp::TurnEnded {
-                                    turn_id: turn_end.turn_id,
-                                    reason: turn_stop_reason_wire(&turn_end.stop_reason)
+                            // The close claim comes BEFORE the wire write:
+                            // a won claim is what tells a gate released on
+                            // its deadline that this side owns the bracket
+                            // (it then adds nothing), and a lost claim means
+                            // the gate already owns the bracket AND the
+                            // turn's one ending — so this side writes
+                            // neither (a second `turn.ended` for the same
+                            // numeric turn would corrupt the replay bracket).
+                            let claim_won = FireSettleState::claim(
+                                &settle_tx_for_task,
+                                FireSettleState::SettledWireClosed,
+                            );
+                            if claim_won {
+                                // A cancelled turn may still owe the pending
+                                // calls their confessions: the blocking body
+                                // can return with an open exchange (the race
+                                // had not settled the batch yet, or the turn
+                                // ended normally). The gate appends the same
+                                // synthesis when it owns the close.
+                                let (tools, memory) = (settle_teams.0, settle_teams.1);
+                                close_owed_pending_calls(&task_session, memory, tools).await;
+                                // Persist the turn's terminal record, exactly
+                                // as the wait path does after a successful
+                                // turn — on the turn's own journal.
+                                task_recorder
+                                    .record_op(WireOp::TurnEnded {
+                                        turn_id: turn_end.turn_id,
+                                        reason: turn_stop_reason_wire(&turn_end.stop_reason)
+                                            .to_string(),
+                                        error: None,
+                                        duration_ms: Some(turn_end.duration_ms),
+                                        ended_at: Some(turn_end.ended_at),
+                                    })
+                                    .await;
+                                // The turn's one ending. A gate that owns
+                                // this turn publishes its own instead.
+                                event_bus.publish(SessionEvent::TurnCompleted {
+                                    agent_id: task_agent_id.clone(),
+                                    session_id: session_id.clone(),
+                                    turn_id: turn_id_for_task.clone(),
+                                    stop_reason: turn_stop_reason_wire(&turn_end.stop_reason)
                                         .to_string(),
-                                    error: None,
+                                    wire_turn_id: turn_end.turn_id,
                                     duration_ms: Some(turn_end.duration_ms),
-                                    ended_at: Some(turn_end.ended_at),
-                                })
-                                .await;
-                            // Success counterpart of TurnFailed below:
-                            // exactly one of the two closes the turn bracket
-                            // TurnStarted opened above.
-                            event_bus.publish(SessionEvent::TurnCompleted {
-                                agent_id: task_agent_id.clone(),
-                                session_id: session_id.clone(),
-                                turn_id: turn_id_for_task.clone(),
-                                stop_reason: turn_stop_reason_wire(&turn_end.stop_reason)
-                                    .to_string(),
-                                wire_turn_id: turn_end.turn_id,
-                                duration_ms: Some(turn_end.duration_ms),
-                                ended_at_ms: Some(turn_end.ended_at),
-                            });
+                                    ended_at_ms: Some(turn_end.ended_at),
+                                });
+                            } else {
+                                tracing::info!(
+                                    session_id = %session_id,
+                                    agent_id = %task_agent_id,
+                                    turn_id = %turn_id_for_task,
+                                    "turn close claimed by the settle gate; the task's \
+                                     own bracket and ending are skipped"
+                                );
+                            }
+
                             // spec 09 / ADR-020 + SDR-016: the settle-site
                             // retry is not dispatched here — the in-turn
                             // watch spawned at dispatch time owns both
@@ -2143,21 +2244,43 @@ impl EmbeddedServer {
                                     core_error,
                                 );
                             }
-                            // The turn will never complete — tell the
-                            // session's subscribers so their UI can stop
-                            // waiting.
-                            event_bus.publish(SessionEvent::TurnFailed {
-                                agent_id: task_agent_id.clone(),
-                                turn_id: turn_id_for_task,
-                                error: error_message,
-                                error_code: error.domain_code().to_string(),
-                                // The fire task died before a TurnEndResult —
-                                // no numeric id was allocated for the client.
-                                wire_turn_id: 0,
-                                // No TurnEndResult on this path — the
-                                // failure moment is the terminal instant.
-                                ended_at_ms: Some(now_epoch_ms()),
-                            });
+                            // The handshake (Err arm) is claimed BEFORE the
+                            // event: `SettledNoWire` means "the task
+                            // published its own ending and still owes the
+                            // wire bracket", which only a won claim may
+                            // assert. A lost claim means the gate owns this
+                            // turn — it closes the bracket AND publishes the
+                            // one ending, so this side publishes nothing.
+                            let claim_won = FireSettleState::claim(
+                                &settle_tx_for_task,
+                                FireSettleState::SettledNoWire,
+                            );
+                            if claim_won {
+                                // The turn will never complete — tell the
+                                // session's subscribers so their UI can stop
+                                // waiting.
+                                event_bus.publish(SessionEvent::TurnFailed {
+                                    agent_id: task_agent_id.clone(),
+                                    turn_id: turn_id_for_task,
+                                    error: error_message,
+                                    error_code: error.domain_code().to_string(),
+                                    // The fire task died before a TurnEndResult
+                                    // — no numeric id was allocated for the
+                                    // client.
+                                    wire_turn_id: 0,
+                                    // No TurnEndResult on this path — the
+                                    // failure moment is the terminal instant.
+                                    ended_at_ms: Some(now_epoch_ms()),
+                                });
+                            } else {
+                                tracing::info!(
+                                    session_id = %session_id,
+                                    agent_id = %task_agent_id,
+                                    turn_id = %turn_id_for_task,
+                                    "turn close claimed by the settle gate; the task's own \
+                                     failure ending is skipped"
+                                );
+                            }
                             // A failed turn is still a settled user turn for
                             // the naming question (ADR-017 §6): the fallback
                             // runs — see the wait arm's site.
@@ -2214,6 +2337,8 @@ impl EmbeddedServer {
                         InFlightTurn::Fire {
                             handle,
                             cancel: cancel_token,
+                            settle_tx,
+                            settle_rx,
                         },
                     );
                 }
@@ -2241,12 +2366,14 @@ impl EmbeddedServer {
     /// `message.abort` — cancel in-flight engine turns of a session
     /// (mirrors `mirri-server`'s `message.abort`): a specific `turnId`
     /// cancels only that turn (unknown id → not found); omitting it
-    /// cancels every in-flight turn of the session. Fire-mode turns are
-    /// additionally hard-aborted (their task dies, and the `turn_failed`
-    /// event below tells subscribers to stop waiting); wait-mode turns
-    /// settle their own `message.send` response with the aborted stop
-    /// reason. The blocking engine turn itself cannot be unwound
-    /// mid-LLM-call; it stays bounded by [`ENGINE_TURN_STALL_TIMEOUT`]
+    /// cancels every in-flight turn of the session. Wait-mode turns settle
+    /// their own `message.send` response with the aborted stop reason;
+    /// fire-mode turns go through the bounded settle gate
+    /// ([`Self::cancel_in_flight_turns`]) — the task settles itself when it
+    /// can, and only a task that does not is hard-aborted and force-settled
+    /// here (the blocking engine turn itself cannot be unwound
+    /// mid-LLM-call; the gate is what bounds the stop, not the stall
+    /// watchdog).
     pub(super) async fn dispatch_cancel(&self, params: Value) -> Result<Value, EngineError> {
         #[derive(Debug, Deserialize)]
         struct CancelParams {
@@ -2266,25 +2393,166 @@ impl EmbeddedServer {
             &params.session_id,
             params.turn_id.as_deref(),
             "the user via message.abort",
+            // The ack must not wait for the owed bracket (see the
+            // `SettledNoWire` arm); only a shutdown drains it.
+            false,
+            // The user's stop halts the session (step ③).
+            true,
         )
         .await?;
         ack()
+    }
+
+    /// Set the session's halt flag — the stop side of
+    /// `turn-cancellation-and-halt` (§2 step ③ / A.6's idle stop).
+    ///
+    /// The live [`SessionScope`] flag is the runtime truth (every
+    /// turn-driving gate reads it zero-lock); the metadata ROW is the
+    /// restart carrier, written with the pin posture — a stop is not
+    /// usage, so `updated_at` / `last_used_at` stay untouched
+    /// (SDR-004/014). A row write failure only warns: the in-memory flag
+    /// already holds, and failing the caller (a user's stop) over a
+    /// storage hiccup would be the worse outcome. The
+    /// `SessionMetaUpdated` event announces the change to connected UIs —
+    /// projected to `event.session.meta.updated`, whose `patch.halted` the
+    /// web reducer folds onto the session row (the same channel the pin
+    /// patch and the auto-title patch use).
+    ///
+    /// Idempotent: an already-halted session writes no row and publishes
+    /// no event — a repeated stop is silence, not a second bump.
+    pub(super) async fn halt_session(&self, session_id: &str) {
+        let Ok(session) = self.resolve_session(session_id).await else {
+            // No live session to flag (its row, if any, is not this
+            // path's concern — nothing can be halted that cannot run).
+            return;
+        };
+        if session.is_halted() {
+            return;
+        }
+        session.set_halted(true);
+        self.persist_halt_flag(session_id, true).await;
+        self.publish_session_event(
+            session_id,
+            SessionEvent::SessionMetaUpdated {
+                title: None,
+                patch: Some(json!({ "halted": true })),
+            },
+        );
+    }
+
+    /// Clear the session's halt flag — the revive side: every user entry
+    /// (a `message.send`, a steer, a resumed goal, a run-now `cron.trigger`)
+    /// calls this BEFORE its turn-driving write, so the turn about to run is
+    /// not the halted session's first post-stop turn.
+    ///
+    /// Mirrors [`Self::halt_session`]: same pin posture, same
+    /// warn-don't-fail row write, same event channel. Idempotent AND
+    /// quiet — an un-halted session gets no row write and no event (no
+    /// noise on the common path).
+    pub(super) async fn resume_session_from_halt(&self, session_id: &str) {
+        let Ok(session) = self.resolve_session(session_id).await else {
+            return;
+        };
+        if !session.is_halted() {
+            return;
+        }
+        session.set_halted(false);
+        self.persist_halt_flag(session_id, false).await;
+        self.publish_session_event(
+            session_id,
+            SessionEvent::SessionMetaUpdated {
+                title: None,
+                patch: Some(json!({ "halted": false })),
+            },
+        );
+    }
+
+    /// The halt flag's row write (pin posture: only the `halted` column).
+    ///
+    /// Resolves the owner through the routing seam exactly like the pin
+    /// handlers — the row lives in the owning workspace's metadata store,
+    /// not necessarily the default's. Best-effort by design (see
+    /// [`Self::halt_session`]): a failure is logged and swallowed.
+    ///
+    /// Writes NOTHING when the session has no row yet: `apply` inserts a
+    /// missing row (every other column defaulted), which would materialize
+    /// a session that has never conversed — SDR-004 keeps exactly those
+    /// sessions out of the listing until their first send. The live flag
+    /// still holds (see the caller); an unmaterialized session cannot run a
+    /// turn anyway, and a later stop on the materialized session persists
+    /// then.
+    async fn persist_halt_flag(&self, session_id: &str, halted: bool) {
+        let Ok((owner_manager, _owning_workspace)) =
+            self.resolve_session_owner(session_id)
+        else {
+            return;
+        };
+        if owner_manager
+            .metadata_store()
+            .get(&SessionId::new(session_id))
+            .await
+            .is_none()
+        {
+            return;
+        }
+        if let Err(error) = owner_manager
+            .metadata_store()
+            .apply(
+                &SessionId::new(session_id),
+                &owner_manager.metadata_workspace_id(),
+                mirri_core::session::metadata_port::MetadataPatch {
+                    halted: Some(halted),
+                    ..Default::default()
+                },
+            )
+            .await
+        {
+            tracing::warn!(
+                session_id = %session_id,
+                halted,
+                %error,
+                "persisting the session halt flag failed; the in-memory flag still holds"
+            );
+        }
     }
 
     /// Cancel in-flight turns of the session (all, or one `turn_id`) —
     /// the shared kernel of `message.abort` and the goal lifecycle
     /// handlers (`goal.pause` / `goal.cancel` freeze the machine by
     /// cancelling whatever is running). Wait entries only observe the
-    /// cooperative token and settle themselves; fire entries are
-    /// hard-aborted and settled here (the dead task cannot publish its
-    /// own bracket close).
+    /// cooperative token and settle themselves on their own `message.send`
+    /// future.
+    ///
+    /// Fire entries go through the bounded settle gate
+    /// (`turn-cancellation-and-halt-architecture.md` §2): the token is
+    /// cancelled, the spawned task gets [`SETTLE_DEADLINE_MS`] to declare
+    /// its own settle, and only a task that does not is hard-aborted and
+    /// force-settled here. See [`Self::force_settle_fire_turn`] for the
+    /// forced path.
+    ///
+    /// `halt_after` is the caller's INTENT, not a consequence of cancelling:
+    /// a user-visible stop (`message.abort`, `goal.pause`, `goal.cancel`)
+    /// passes `true` and leaves the session halted (step ③); a planned
+    /// graceful shutdown passes `false` — it interrupts turns so the exit is
+    /// clean, but the halt belongs to the user's stop, and a restart must
+    /// not find every session silently halted (§5 / C.1).
     pub(super) async fn cancel_in_flight_turns(
         &self,
         session_id: &str,
         turn_id: Option<&str>,
         cause: &str,
+        drain_backfill: bool,
+        halt_after: bool,
     ) -> Result<(), EngineError> {
         let session_prefix = format!("{session_id}:");
+        // The `SettledNoWire` arm appends its bracket on a detached task so
+        // the user-facing ack never waits for it. A graceful shutdown has no
+        // such ack to protect and does have a runtime to lose the write to,
+        // so it asks for the drain (`drain_backfill`) and awaits every
+        // handle before returning. Same split stated at
+        // `spawn_owed_wire_closure` below: a user abort never drains (its ack
+        // does not wait for the backfill), a graceful shutdown does.
+        let mut backfills: Vec<tokio::task::JoinHandle<()>> = Vec::new();
         let mut targeted: Vec<(String, InFlightTurn)> = Vec::new();
         {
             let mut turns = self
@@ -2312,14 +2580,26 @@ impl EmbeddedServer {
                     "no in-flight turn '{turn_id}' in session '{session_id}'"
                 )));
             }
-            // Nothing in flight and no specific turn requested: idempotent.
+            // Nothing in flight and no specific turn requested: the A.6
+            // idle stop — the session is halted so no later system
+            // trigger (task notification, cron injection, goal
+            // continuation) starts a turn in a conversation the user
+            // stopped. Still idempotent (an already-halted session
+            // writes nothing); a turn-id abort that found nothing stays
+            // the not-found above — it names a turn, not "stop". A caller
+            // that did not mean "stop" (a planned shutdown) halts nothing.
+            if halt_after {
+                self.halt_session(session_id).await;
+            }
             return Ok(());
         }
 
-        // A fire-mode abort settles its turn HERE (the aborted task never
-        // runs its own settle) — resolve the session once for the loop so
-        // the turn-failed publish can be followed by the ADR-009 write
-        // through.
+        // A fire-mode abort's forced path settles the turn HERE — resolve
+        // the session once for the loop. The per-turn cancel anchor is
+        // sampled later, right before each turn's gate starts waiting (the
+        // in-flight map is already snapshotted, so that turn's opener is on
+        // the wire by then and no concurrent follow-up can be mistaken for
+        // it).
         let aborted_session = self.resolve_session(session_id).await.ok();
 
         // TS parity (`pauseOnInterrupt`, agent/turn/index.ts:446): any
@@ -2375,22 +2655,28 @@ impl EmbeddedServer {
         }
 
         for (key, inflight) in targeted {
-            // Both modes take the cooperative cancel (checked at loop
+            // Both modes take the cooperative cancel first (checked at loop
             // tops, selected on in the HITL gates, observed by cancel-aware
-            // provider streams). Only fire mode additionally hard-aborts
-            // its task — and only fire mode needs the aborting side to
-            // publish the `TurnFailed` that closes the turn bracket: a
-            // wait-mode turn runs inline on its `message.send` future and
-            // closes its own bracket with `TurnCompleted`, settling the
-            // response with the aborted stop reason.
-            let fire_handle = match &inflight {
-                InFlightTurn::Fire { handle, .. } => Some(handle),
-                InFlightTurn::Wait { .. } => None,
+            // provider streams). A wait-mode turn runs inline on its
+            // `message.send` future and closes its own bracket with
+            // `TurnCompleted`; a fire-mode turn's blocking body settles on
+            // its own too (batch 2's scheduler race), but its async SHELL
+            // can be cut — so it alone goes through the settle gate below.
+            let fire = match inflight {
+                InFlightTurn::Wait { .. } => {
+                    inflight.cancel_token().cancel();
+                    None
+                }
+                InFlightTurn::Fire {
+                    handle,
+                    cancel,
+                    settle_tx,
+                    settle_rx,
+                } => {
+                    cancel.cancel();
+                    Some((handle, settle_tx, settle_rx))
+                }
             };
-            inflight.cancel_token().cancel();
-            if let Some(handle) = fire_handle {
-                handle.abort();
-            }
             let mut parts = key.splitn(3, ':');
             let _session_id = parts.next();
             let agent_id = parts.next().unwrap_or_default();
@@ -2402,51 +2688,127 @@ impl EmbeddedServer {
                 cause = %cause,
                 "cancelled in-flight turn"
             );
-            if !agent_id.is_empty()
-                && !turn_id.is_empty()
-                && matches!(inflight, InFlightTurn::Fire { .. })
-                && let Ok(artifacts) = self.resolve_session_artifacts(session_id)
-            {
-                // ADR-009: the aborted turn is still conversation activity —
-                // refresh and persist the session's recency (the wait-mode
-                // abort settles inline on its own `message.send` future; the
-                // fire-mode abort closes the bracket here). Settled BEFORE
-                // the terminal event publish: no await may separate the
-                // publish from the `message.abort` ack below, or the relay
-                // delivers `event.turn.ended` ahead of the response and
-                // response-scanning clients discard the event.
-                if let Some(session) = &aborted_session {
-                    // spec 09 / ADR-017 §6 (review F-1b): the hard-aborted
-                    // fire turn never reaches its settle sites, so THIS side
-                    // settles the naming question — the A10 fallback runs
-                    // lock-free against the session metadata (the tokio
-                    // RwLock the atomic naming guard lives behind).
-                    // `last_prompt` was stamped at dispatch time (SDR-004),
-                    // before the turn ever started. Wait-mode turns settle
-                    // their own fallback inline and need nothing here.
-                    if agent_id == DEFAULT_MAIN_AGENT_ID
-                        && let Some(user_text) = session.metadata().await.last_prompt.clone()
-                    {
-                        let _ = apply_fallback_title(
-                            &artifacts.event_bus,
-                            &session.meta_handle(),
-                            &user_text,
-                        )
-                        .await;
-                    }
-                    note_turn_settled(self.session_index(), &self.registry, session).await;
-                }
-                artifacts.event_bus.publish(SessionEvent::TurnFailed {
-                    agent_id: agent_id.to_string(),
-                    turn_id: turn_id.to_string(),
-                    error: format!("turn aborted by {cause}"),
-                    error_code: "abort.user_cancelled".to_string(),
-                    wire_turn_id: 0,
-                    // The abort path has no `TurnEndResult` — the abort
-                    // moment is the turn's terminal instant.
-                    ended_at_ms: Some(now_epoch_ms()),
-                });
+            let Some((handle, settle_tx, settle_rx)) = fire else {
+                continue;
+            };
+            if agent_id.is_empty() || turn_id.is_empty() {
+                // An unparsable key cannot be settled by name — the task
+                // itself is still cut.
+                handle.abort();
+                continue;
             }
+            // THIS turn's cancel anchor: everything it could have opened by
+            // is already on the wire (the map snapshot preceded the loop).
+            let fire_anchor = aborted_session.as_ref().map(|session| FireTurnAnchor {
+                session: Arc::clone(session),
+                opened_at_ms: now_epoch_ms(),
+            });
+            // ② The bounded settle gate: wait for the task's own settle
+            // handshake, up to the deadline.
+            let settled = wait_for_fire_settle(settle_rx, self.settle_deadline).await;
+            // The one settled state that needs nothing from this side: the
+            // task claimed the close, wrote its bracket and published its own
+            // `TurnCompleted`. Everything else leaves work here — and the
+            // claim below decides whether the task's shell may still publish.
+            if settled == FireSettleState::SettledWireClosed {
+                continue;
+            }
+            // Forced closure. The claim comes BEFORE any wire append or
+            // event: winning it is what tells a task shell still holding the
+            // turn (it reads `GateTookOver` after its own claim fails) that
+            // this side owns the bracket and the ending. Losing it means the
+            // task claimed the close first — it writes both, so abort it (a
+            // user stop) and add nothing.
+            if !FireSettleState::claim(&settle_tx, FireSettleState::GateTookOver) {
+                // The task claimed the close first — it writes both.
+                handle.abort();
+                continue;
+            }
+            // The body's own results outrank this side's confessions. Wait
+            // for the body to finish appending the batch it holds (or to
+            // end): only then is "still pending" the same thing as
+            // "genuinely unanswered".
+            //
+            // This waits on a SIGNAL the body sets, not on a duration: a
+            // body that already banked its batch answers immediately, and a
+            // body that is merely slow answers when it gets there. The
+            // deadline only bounds a body that never answers, and the shell
+            // is cut at that point exactly as before.
+            let settled_memory = match aborted_session.as_ref() {
+                Some(session) => resolve_session_agent(session, Some(agent_id))
+                    .await
+                    .map(|agent| agent.context_memory()),
+                None => None,
+            };
+            if let Some(memory) = settled_memory.as_ref() {
+                let ready = async {
+                    loop {
+                        let batch_banked = memory
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .tool_batch_is_banked();
+                        if batch_banked || handle.is_finished() {
+                            return;
+                        }
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                };
+                let _ = tokio::time::timeout(self.body_append_wait_cap, ready).await;
+            }
+            handle.abort();
+            // The event this side may need to publish, decided BEFORE any
+            // await: `SettledNoWire` means the task's Err arm already
+            // published its `TurnFailed` (only the wire bracket is owed), so
+            // publishing here would double the ending.
+            let publish_event = settled == FireSettleState::Pending;
+            if publish_event {
+                // The event-owning arm: everything awaited — confessions,
+                // bracket, naming, recency — lands before the publish, and
+                // the publish is the last statement before the ack.
+                self.force_settle_fire_turn_now(
+                    session_id,
+                    agent_id,
+                    turn_id,
+                    fire_anchor.as_ref(),
+                    cause,
+                )
+                .await;
+            } else {
+                // The event is already out (the task's own `TurnFailed`), so
+                // this side owes only wire work. Waiting for it before the
+                // ack would let the relay deliver `event.turn.ended` ahead of
+                // the `message.abort` response (response-scanning clients
+                // discard it) — so the closure runs on its own task and the
+                // ack is immediate. Wire-before-event is preserved by
+                // construction here: there is no event left to order it
+                // against.
+                if let Some(anchor) = fire_anchor.as_ref() {
+                    let handle =
+                        self.spawn_owed_wire_closure(anchor, session_id, agent_id, turn_id, cause);
+                    if drain_backfill {
+                        backfills.push(handle);
+                    }
+                }
+            }
+        }
+
+        // A graceful shutdown awaits the owed brackets before it lets the
+        // runtime go: an abandoned write replays as `interrupted`, which is
+        // the wrong verdict for a turn the shutdown cancelled.
+        for handle in backfills {
+            let _ = handle.await;
+        }
+
+        // The stop side (§2 step ③), only for a caller that meant to stop:
+        // `message.abort`, `goal.pause` (resume revives) and `goal.cancel`
+        // alike leave the session halted — a graceful shutdown does not
+        // (it interrupts turns; halting everything the user never stopped
+        // would greet the next boot with a silent library). Set HERE
+        // (before the ack returns) on purpose: a fire turn's shell runs
+        // `maybe_launch_goal_chain` after its own settle, and the halt must
+        // already be visible to that gate.
+        if halt_after {
+            self.halt_session(session_id).await;
         }
 
         Ok(())
@@ -2545,6 +2907,12 @@ impl EmbeddedServer {
         let is_main_agent = agent_id == DEFAULT_MAIN_AGENT_ID;
 
         if turn_running {
+            // A steer is user input (turn-cancellation-and-halt §5): it
+            // revives a halted session before it parks, so the running
+            // turn's next step — which flushes this buffer — is not a
+            // post-stop turn, and the gates that consult halt from here
+            // on see an un-halted session.
+            self.resume_session_from_halt(&session_id).await;
             // Park path — write-before-mutate: the `turn.steer` record
             // (blob-offloaded, the same pass `message.send` applies to
             // prompts) lands before the buffer push, so a crash between
@@ -2668,6 +3036,12 @@ impl EmbeddedServer {
         // log, any other agent's in its own journal (see
         // [`turn_recorder_for`]) — loop events and step usage emitted by the
         // engine ride the same recorder.
+        //
+        // Revive first (turn-cancellation-and-halt §5): an idle-arm steer
+        // LAUNCHES a turn, and a user entry revives a halted session —
+        // before the turn's opener lands, so the turn it starts is never
+        // a halted session's turn.
+        self.resume_session_from_halt(&session_id).await;
         let turn_recorder = turn_recorder_for(&session, &agent_id).await;
         if let Some(session_dir) = session_dir {
             let blob_service = AgentBlobService::new(session_dir);
@@ -2856,6 +3230,11 @@ impl EmbeddedServer {
         } else {
             None
         };
+        // The settle handshake (same contract as the message-send fire
+        // arm): the task declares how it settled, the abort gate waits for
+        // it and forces the closure otherwise.
+        let (settle_tx, settle_rx) = tokio::sync::watch::channel(FireSettleState::Pending);
+        let settle_tx_for_task = settle_tx.clone();
 
         let handle = tokio::spawn(async move {
             let outcome = run_engine_turn(
@@ -2866,8 +3245,8 @@ impl EmbeddedServer {
                 agent_hook_engine,
                 external_hook_env,
                 turn_flag_registry,
-                agent_tools,
-                memory,
+                Arc::clone(&agent_tools),
+                Arc::clone(&memory),
                 // Switch-aware: rebuilt on a model change, so a mid-turn
                 // `agent.setModel` applies from the next step's LLM call.
                 llm_resolver,
@@ -2893,9 +3272,16 @@ impl EmbeddedServer {
                 stall_timeout,
                 backstop_timeout,
                 turn_abort_guard,
+                // User turn (steer arm): revived at entry.
+                None,
                 (session_id.clone(), agent_id.clone()),
             )
             .await;
+
+            // The teams are captured before the registry handle moves on
+            // and `outcome` is consumed below; the owed close needs them
+            // (see the message-send fire arm).
+            let settle_teams = (Arc::clone(&agent_tools), Arc::clone(&memory));
 
             in_flight_turns_for_task
                 .lock()
@@ -2910,24 +3296,43 @@ impl EmbeddedServer {
                     // a watchdog kill must record `stalled`, never a user
                     // `cancelled` (the session-fdf98268 turn 47 incident).
                     let turn_end = &coerce_aborted_if_cancelled(turn_end.clone(), &settle_cancel);
-                    task_recorder
-                        .record_op(WireOp::TurnEnded {
-                            turn_id: turn_end.turn_id,
-                            reason: turn_stop_reason_wire(&turn_end.stop_reason).to_string(),
-                            error: None,
+                    // The close claim comes BEFORE the wire write (see the
+                    // message-send fire arm): a won claim owns the bracket
+                    // and the ending; a lost one leaves both to the gate.
+                    let claim_won = FireSettleState::claim(
+                        &settle_tx_for_task,
+                        FireSettleState::SettledWireClosed,
+                    );
+                    if claim_won {
+                        let (tools, memory) = (settle_teams.0, settle_teams.1);
+                        close_owed_pending_calls(&task_session, memory, tools).await;
+                        task_recorder
+                            .record_op(WireOp::TurnEnded {
+                                turn_id: turn_end.turn_id,
+                                reason: turn_stop_reason_wire(&turn_end.stop_reason).to_string(),
+                                error: None,
+                                duration_ms: Some(turn_end.duration_ms),
+                                ended_at: Some(turn_end.ended_at),
+                            })
+                            .await;
+                        event_bus.publish(SessionEvent::TurnCompleted {
+                            agent_id: task_agent_id.clone(),
+                            session_id: session_id.clone(),
+                            turn_id: turn_id_for_task.clone(),
+                            stop_reason: turn_stop_reason_wire(&turn_end.stop_reason).to_string(),
+                            wire_turn_id: turn_end.turn_id,
                             duration_ms: Some(turn_end.duration_ms),
-                            ended_at: Some(turn_end.ended_at),
-                        })
-                        .await;
-                    event_bus.publish(SessionEvent::TurnCompleted {
-                        agent_id: task_agent_id.clone(),
-                        session_id: session_id.clone(),
-                        turn_id: turn_id_for_task.clone(),
-                        stop_reason: turn_stop_reason_wire(&turn_end.stop_reason).to_string(),
-                        wire_turn_id: turn_end.turn_id,
-                        duration_ms: Some(turn_end.duration_ms),
-                        ended_at_ms: Some(turn_end.ended_at),
-                    });
+                            ended_at_ms: Some(turn_end.ended_at),
+                        });
+                    } else {
+                        tracing::info!(
+                            session_id = %session_id,
+                            agent_id = %task_agent_id,
+                            turn_id = %turn_id_for_task,
+                            "turn close claimed by the settle gate; the task's own \
+                             bracket and ending are skipped"
+                        );
+                    }
                     // spec 09 / ADR-020 + SDR-016 (A11: a steer launched on
                     // an idle agent is a user turn): the settle-site retry
                     // is not dispatched here — the in-turn watch spawned at
@@ -2979,16 +3384,31 @@ impl EmbeddedServer {
                             core_error,
                         );
                     }
-                    event_bus.publish(SessionEvent::TurnFailed {
-                        agent_id: task_agent_id.clone(),
-                        turn_id: turn_id_for_task.clone(),
-                        error: error_message,
-                        error_code: error.domain_code().to_string(),
-                        wire_turn_id: 0,
-                        // No TurnEndResult on this path — the failure
-                        // moment is the terminal instant.
-                        ended_at_ms: Some(now_epoch_ms()),
-                    });
+                    // The handshake (Err arm), claimed BEFORE the event —
+                    // see the message-send fire arm: a lost claim means the
+                    // gate owns this turn and publishes its one ending.
+                    let claim_won =
+                        FireSettleState::claim(&settle_tx_for_task, FireSettleState::SettledNoWire);
+                    if claim_won {
+                        event_bus.publish(SessionEvent::TurnFailed {
+                            agent_id: task_agent_id.clone(),
+                            turn_id: turn_id_for_task.clone(),
+                            error: error_message,
+                            error_code: error.domain_code().to_string(),
+                            wire_turn_id: 0,
+                            // No TurnEndResult on this path — the failure
+                            // moment is the terminal instant.
+                            ended_at_ms: Some(now_epoch_ms()),
+                        });
+                    } else {
+                        tracing::info!(
+                            session_id = %session_id,
+                            agent_id = %task_agent_id,
+                            turn_id = %turn_id_for_task,
+                            "turn close claimed by the settle gate; the task's own \
+                             failure ending is skipped"
+                        );
+                    }
                     // A failed turn is still a settled user turn for the
                     // naming question (ADR-017 §6): the fallback runs —
                     // see the wait arm's site.
@@ -3043,11 +3463,366 @@ impl EmbeddedServer {
                 InFlightTurn::Fire {
                     handle,
                     cancel: cancel_token,
+                    settle_tx,
+                    settle_rx,
                 },
             );
         }
 
         ack()
+    }
+
+    /// The forced closure of a fire turn the settle gate gave up on
+    /// (`turn-cancellation-and-halt-architecture.md` §2 step ②, the
+    /// 超时/任务死亡 branch), for the arm where THIS side also owns the
+    /// terminal event.
+    ///
+    /// The caller has already claimed [`FireSettleState::GateTookOver`], so
+    /// no task-side closer can run concurrently. The order below IS the
+    /// invariant (each step's effect must be on disk or published before the
+    /// next begins; nothing awaits after the publish):
+    ///
+    /// 1. every still-pending tool call gets its cancellation confession
+    ///    (`ContextMemory::close_cancelled`, classed by the agent's own tool
+    ///    registry), appended to the session wire — the conversation never
+    ///    replays an open exchange;
+    /// 2. the numeric wire turn id comes from the journal itself (the
+    ///    dangling `turn.prompt`'s ordinal) — see [`close_forced_bracket`];
+    /// 3. the `turn.ended{cancelled}` bracket close, carrying the cancel
+    ///    cause as its diagnostic error payload;
+    /// 4. the ADR-017 §6 naming fallback and the ADR-009 recency settle —
+    ///    both awaited BEFORE the event, because no await may separate the
+    ///    `TurnFailed` publish from the `message.abort` ack (or the relay
+    ///    delivers `event.turn.ended` ahead of the response and
+    ///    response-scanning clients discard the event);
+    /// 5. the terminal `TurnFailed` (`abort.user_cancelled`, the existing
+    ///    ADR-007 shape) — the last statement before the ack.
+    async fn force_settle_fire_turn_now(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        turn_id: &str,
+        anchor: Option<&FireTurnAnchor>,
+        cause: &str,
+    ) {
+        let started = std::time::Instant::now();
+        let Some(anchor) = anchor else {
+            return;
+        };
+        let session = &anchor.session;
+
+        let (interrupted_calls, bracket) = self
+            .close_forced_turn_wire(session_id, session, anchor, agent_id, turn_id, cause)
+            .await;
+
+        // Naming + recency, before any event (see the invariant above).
+        let artifacts = self.resolve_session_artifacts(session_id).ok();
+        if let Some(artifacts) = &artifacts
+            && agent_id == DEFAULT_MAIN_AGENT_ID
+            && let Some(user_text) = session.metadata().await.last_prompt.clone()
+        {
+            let _ = apply_fallback_title(&artifacts.event_bus, &session.meta_handle(), &user_text)
+                .await;
+        }
+        note_turn_settled(self.session_index(), &self.registry, session).await;
+
+        // The terminal event — last, and with no await after it.
+        if let Some(artifacts) = &artifacts {
+            artifacts.event_bus.publish(SessionEvent::TurnFailed {
+                agent_id: agent_id.to_string(),
+                turn_id: turn_id.to_string(),
+                error: format!("turn aborted by {cause}"),
+                error_code: "abort.user_cancelled".to_string(),
+                // The forced path has no `TurnEndResult` — the cancel moment
+                // is the turn's terminal instant.
+                wire_turn_id: 0,
+                ended_at_ms: Some(now_epoch_ms()),
+            });
+        }
+
+        // The settlement's third observability anchor (N2): what the forced
+        // closure had to confess, and how it classed each call.
+        tracing::info!(
+            session_id = %session_id,
+            agent_id = %agent_id,
+            turn_id = %turn_id,
+            cause = %cause,
+            interrupted_calls = ?interrupted_calls,
+            bracket = %bracket,
+            event_owner = "gate",
+            took_ms = started.elapsed().as_millis() as u64,
+            "forced fire-turn settlement completed"
+        );
+    }
+
+    /// The `SettledNoWire` arm: the task's Err arm already published its own
+    /// `TurnFailed` and left the wire bracket open. This side has claimed the
+    /// bracket, but waiting for the append before the ack would let the relay
+    /// deliver `event.turn.ended` ahead of the `message.abort` response — so
+    /// the closure runs on its own task and the ack is immediate.
+    ///
+    /// Wire-before-event holds by construction on this arm: the only event
+    /// belongs to the task and is already published, so the later wire write
+    /// cannot precede it.
+    ///
+    /// The returned handle is the only way to know the bracket landed. A user
+    /// abort never drains it (the ack must not wait for the backfill); a
+    /// graceful shutdown does, through
+    /// [`Self::cancel_in_flight_turns`]'s `drain_backfill` flag, or the
+    /// runtime teardown drops the write and the turn replays as
+    /// `interrupted` instead of `cancelled`.
+    fn spawn_owed_wire_closure(
+        &self,
+        anchor: &FireTurnAnchor,
+        session_id: &str,
+        agent_id: &str,
+        turn_id: &str,
+        cause: &str,
+    ) -> tokio::task::JoinHandle<()> {
+        // Everything the closure needs travels with the task: the scope, the
+        // journal resolver inputs, and the recency settle's handles (the
+        // same cloned-field-Arcs stance the fire spawns take).
+        let anchor = FireTurnAnchor {
+            session: Arc::clone(&anchor.session),
+            opened_at_ms: anchor.opened_at_ms,
+        };
+        let (session_id, agent_id, turn_id, cause) = (
+            session_id.to_string(),
+            agent_id.to_string(),
+            turn_id.to_string(),
+            cause.to_string(),
+        );
+        let index = self.session_index();
+        let registry = Arc::clone(&self.registry);
+        let wire_log_path = self
+            .resolve_session_manager(&session_id)
+            .ok()
+            .map(|manager| manager.persistence().wire_log_path(anchor.session.id()));
+        tokio::spawn(async move {
+            let started = std::time::Instant::now();
+            let (interrupted_calls, bracket) = close_forced_turn_wire(
+                &anchor,
+                wire_log_path.as_deref(),
+                &session_id,
+                &agent_id,
+                &turn_id,
+                &cause,
+            )
+            .await;
+            // ADR-009 recency: a settled turn is conversation activity. The
+            // task's own Err arm already ran it, so this is a no-op write
+            // unless that arm was cut between its publish and its settle.
+            note_turn_settled(index, &registry, &anchor.session).await;
+            let took_ms = started.elapsed().as_millis() as u64;
+            tracing::info!(
+                session_id = %session_id,
+                agent_id = %agent_id,
+                turn_id = %turn_id,
+                cause = %cause,
+                interrupted_calls = ?interrupted_calls,
+                bracket = %bracket,
+                event_owner = "task",
+                took_ms,
+                "forced fire-turn settlement completed (wire closure after the ack)"
+            );
+        })
+    }
+
+    /// Steps 1–3 of the forced closure on the event-owning arm: confessions,
+    /// then the bracket. Returns the confessed call ids and what the bracket
+    /// step did (for the N2 log anchor).
+    async fn close_forced_turn_wire(
+        &self,
+        session_id: &str,
+        session: &Arc<mirri_core::SessionScope>,
+        anchor: &FireTurnAnchor,
+        agent_id: &str,
+        turn_id: &str,
+        cause: &str,
+    ) -> (Vec<String>, &'static str) {
+        let wire_log_path = self
+            .resolve_session_manager(session_id)
+            .ok()
+            .map(|manager| manager.persistence().wire_log_path(session.id()));
+        close_forced_turn_wire(
+            anchor,
+            wire_log_path.as_deref(),
+            session_id,
+            agent_id,
+            turn_id,
+            cause,
+        )
+        .await
+    }
+}
+
+/// The wire half of a forced closure — confessions then the bracket —
+/// shared by the event-owning arm (awaited before its publish) and the
+/// `SettledNoWire` arm (run on a background task after the ack).
+///
+/// The confessions are classed by the agent's own registry and appended
+/// before the bracket (a replay never sees a closed turn over an open
+/// exchange). The bracket is closed only for the open turn whose prompt
+/// stamp is no later than `anchor.opened_at_ms`; anything else is skipped
+/// with an N2 warning rather than closing the wrong (or an already closed)
+/// turn.
+async fn close_forced_turn_wire(
+    anchor: &FireTurnAnchor,
+    wire_log_path: Option<&std::path::Path>,
+    session_id: &str,
+    agent_id: &str,
+    turn_id: &str,
+    cause: &str,
+) -> (Vec<String>, &'static str) {
+    let session = &anchor.session;
+    let mut interrupted_calls: Vec<String> = Vec::new();
+    if let Some(agent) = resolve_session_agent(session, Some(agent_id)).await {
+        let memory = agent.context_memory();
+        let events = {
+            let mut memory = memory.lock().unwrap_or_else(|e| e.into_inner());
+            if memory.has_open_tool_exchange() {
+                let tools = agent.tool_manager();
+                let tools = tools.read();
+                memory.close_cancelled(&|name| {
+                    mirri_core::tool_registry::cancellation_class_for(name, &tools)
+                })
+            } else {
+                Vec::new()
+            }
+        };
+        for event in &events {
+            if let mirri_core::LoopEvent::ToolResult { tool_call_id, .. } = event {
+                interrupted_calls.push(tool_call_id.clone());
+            }
+            session
+                .record_op(WireOp::ContextAppendLoopEvent {
+                    event: event.to_wire_value(),
+                })
+                .await;
+        }
+        for call_id in &interrupted_calls {
+            tracing::info!(
+                session_id = %session_id,
+                agent_id = %agent_id,
+                turn_id = %turn_id,
+                tool_call_id = %call_id,
+                "cancellation confession recorded"
+            );
+        }
+    }
+
+    let numeric_turn_id = match wire_log_path {
+        Some(wire_log_path) => {
+            match mirri_core::session::recovery_scan::scan_recovery_summary(wire_log_path).await {
+                Ok(summary) => summary
+                    .and_then(|summary| summary.open_turn)
+                    .filter(|open_turn| open_turn.prompt_time_ms <= anchor.opened_at_ms)
+                    .map(|open_turn| open_turn.prompt_ordinal),
+                Err(error) => {
+                    tracing::warn!(
+                        session_id = %session_id,
+                        %error,
+                        "forced settle could not scan the wire log"
+                    );
+                    None
+                }
+            }
+        }
+        None => None,
+    };
+    let Some(numeric_turn_id) = numeric_turn_id else {
+        // N2 anchor: a skipped bracket is a diagnostic fact, never a
+        // silent drop.
+        tracing::warn!(
+            session_id = %session_id,
+            agent_id = %agent_id,
+            turn_id = %turn_id,
+            anchor_opened_at_ms = anchor.opened_at_ms,
+            "forced settle found no open turn to close; the bracket is already \
+             closed (or belongs to a newer turn)"
+        );
+        return (interrupted_calls, "skipped:no-open-turn");
+    };
+    session
+        .record_op(WireOp::TurnEnded {
+            turn_id: numeric_turn_id,
+            reason: "cancelled".to_string(),
+            error: Some(json!({ "cause": format!("turn aborted by {cause}") })),
+            duration_ms: None,
+            ended_at: Some(now_epoch_ms()),
+        })
+        .await;
+    (interrupted_calls, "closed")
+}
+
+/// What one forced settle needs from the session: the scope itself, plus
+/// the instant THAT turn was already open by.
+///
+/// Sampled per turn, right before the gate starts waiting for it (see
+/// `cancel_in_flight_turns`): the in-flight map is snapshotted first, so
+/// every cancelled turn's opener is on the wire by then, and a turn opened
+/// after this cancel (a concurrent follow-up) can never be mistaken for one
+/// of ours. The bracket step closes only an open turn stamped at or before
+/// this instant.
+struct FireTurnAnchor {
+    session: Arc<mirri_core::SessionScope>,
+    opened_at_ms: u64,
+}
+
+/// Wait for a cancelled fire task's settle handshake, bounded by
+/// `deadline`. A sender drop (the task panicked or was already aborted)
+/// answers like a deadline: the turn did not settle on its own.
+async fn wait_for_fire_settle(
+    mut settle_rx: tokio::sync::watch::Receiver<FireSettleState>,
+    deadline: Duration,
+) -> FireSettleState {
+    let gate = async {
+        loop {
+            if *settle_rx.borrow() != FireSettleState::Pending {
+                return *settle_rx.borrow();
+            }
+            if settle_rx.changed().await.is_err() {
+                // Every sender is gone without a settled state: the task
+                // died mid-settle.
+                return FireSettleState::Pending;
+            }
+        }
+    };
+    match tokio::time::timeout(deadline, gate).await {
+        Ok(state) => state,
+        Err(_) => FireSettleState::Pending,
+    }
+}
+
+/// Append the cancellation confessions for a fire task whose close this
+/// side owns (the task's own journal is detached by then, so it records on
+/// the session wire).
+///
+/// The task calls this after winning its own close claim; the gate runs the
+/// same synthesis when it claimed the close itself. Both are idempotent —
+/// nothing pending, no events — so the only overlap that can happen (the
+/// gate's claim lost to the task's) leaves one set of confessions.
+async fn close_owed_pending_calls(
+    session: &Arc<mirri_core::SessionScope>,
+    memory: Arc<std::sync::Mutex<mirri_core::ContextMemory>>,
+    tools: Arc<parking_lot::RwLock<mirri_core::ToolManager>>,
+) {
+    let events = {
+        let mut memory = memory.lock().unwrap_or_else(|e| e.into_inner());
+        if !memory.has_open_tool_exchange() {
+            return;
+        }
+        let tools = tools.read();
+        memory.close_cancelled(&|name| {
+            mirri_core::tool_registry::cancellation_class_for(name, &tools)
+        })
+    };
+    for event in &events {
+        session
+            .record_op(WireOp::ContextAppendLoopEvent {
+                event: event.to_wire_value(),
+            })
+            .await;
     }
 }
 

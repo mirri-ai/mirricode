@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use tokio::sync::Mutex as TokioMutex;
+use tokio_util::sync::CancellationToken;
 
 use tracing::{debug, instrument};
 
@@ -35,6 +36,14 @@ const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Default timeout for `tools/list` and `tools/call`.
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long the cancellation path spends trying to write
+/// `notifications/cancelled` before giving up on the wire and returning.
+///
+/// The notification is best effort: the caller's cancellation has already
+/// settled locally, so a stdin write that cannot complete (full pipe, a child
+/// that stopped reading) must not delay the return.
+const NOTIFY_CANCELLED_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// The MCP protocol version this client speaks.
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -197,23 +206,39 @@ impl McpClient {
             .send_request("tools/call", Some(params), DEFAULT_REQUEST_TIMEOUT)
             .await?;
 
-        // Check for JSON-RPC error.
-        if let Some(error) = &response.error {
-            if error.code == -32601 {
-                return Err(McpError::ToolNotFound(name.to_string()));
-            }
-            return Err(McpError::ToolExecutionFailed(format!(
-                "{} (code {})",
-                error.message, error.code
-            )));
-        }
+        tool_result_from_response(name, response)
+    }
 
-        let result: McpCallToolResult = serde_json::from_value(response.result.unwrap_or_default())
-            .map_err(|e| {
-                McpError::Protocol(format!("failed to deserialize tools/call result: {e}"))
-            })?;
+    /// Call a tool, racing the given cancellation token (turn-cancellation
+    /// chokepoint ① wiring, turn-cancellation-and-halt architecture §3).
+    ///
+    /// Same wire traffic as [`Self::call_tool`] on the normal path — one
+    /// `tools/call` request on the same transport lock — but when `cancel`
+    /// fires first the wait is abandoned instead of run to completion, and one
+    /// additional best-effort `notifications/cancelled` carrying the abandoned
+    /// request's id is sent on the same connection. The result is
+    /// [`McpError::Cancelled`] regardless of whether the notification (or the
+    /// server) heeds it.
+    ///
+    /// The token is a raw [`tokio_util::sync::CancellationToken`] rather than
+    /// the engine's `CancelToken`: this crate sits below the engine and must
+    /// not depend on it (callers convert).
+    pub async fn call_tool_with_cancel(
+        &self,
+        name: &str,
+        arguments: serde_json::Value,
+        cancel: &CancellationToken,
+    ) -> McpResult<McpCallToolResult> {
+        let params = serde_json::json!({
+            "name": name,
+            "arguments": arguments,
+        });
 
-        Ok(result)
+        let response = self
+            .send_request_with_cancel("tools/call", Some(params), DEFAULT_REQUEST_TIMEOUT, cancel)
+            .await?;
+
+        tool_result_from_response(name, response)
     }
 
     /// Get the server's identity (name + version) from the cached
@@ -280,9 +305,79 @@ impl McpClient {
         let request_json = serde_json::to_string(&request)
             .map_err(|e| McpError::Protocol(format!("failed to serialize request: {e}")))?;
 
-        let response = {
+        let mut transport = self.transport.lock().await;
+        let response = transport.send_request(&request_json, timeout).await?;
+
+        // If the response has a JSON-RPC error, convert it to McpError.
+        if let Some(error) = &response.error {
+            return Err(McpError::Protocol(format!(
+                "JSON-RPC error: {} (code {})",
+                error.message, error.code
+            )));
+        }
+
+        Ok(response)
+    }
+
+    /// Send a JSON-RPC request that abandons its wait when `cancel` fires.
+    ///
+    /// The request id is allocated up front because the cancellation
+    /// notification must name the request the server actually saw. The race
+    /// runs under the `transport` lock, and the best-effort
+    /// `notifications/cancelled` is written on a SECOND acquisition — once
+    /// the abandoned `send_request` future has been dropped. That ordering is
+    /// what keeps the transport's pending map clean: a cancelled stdio/SSE
+    /// wait leaves its entry behind only for the instant until the
+    /// notification write completes, instead of until the server answers.
+    async fn send_request_with_cancel(
+        &self,
+        method: &str,
+        params: Option<serde_json::Value>,
+        timeout: Duration,
+        cancel: &CancellationToken,
+    ) -> McpResult<JsonRpcResponse> {
+        let id = self.next_request_id();
+        let request_json = serialize_request(method, &id, params)?;
+
+        let raced = {
             let mut transport = self.transport.lock().await;
-            transport.send_request(&request_json, timeout).await?
+            // Non-biased, like the scheduler's race (`tool_registry::scheduler`,
+            // "The race spec"): both arms are polled in random order and there
+            // is NO guarantee which wins — the only thing ruled out is a
+            // systematic bias toward the token. So a response that lands in the
+            // same poll the token fires may still be discarded. That is
+            // accepted for the same reason the scheduler accepts it: the caller
+            // has stopped waiting, so reporting the cancellation is honest
+            // rather than a bug.
+            tokio::select! {
+                // A token that fired before the request went out settles the
+                // call without touching the wire — no notification is sent
+                // because the server never saw the request. The id allocated
+                // above is burned harmlessly: the client allocates
+                // monotonically increasing request ids, so a burned id just
+                // leaves a gap, and servers key pending entries by exact id,
+                // not by contiguity.
+                _ = cancel.cancelled() => None,
+                response = transport.send_request(&request_json, timeout) => Some(response?),
+            }
+        };
+
+        let response = match raced {
+            Some(response) => response,
+            None => {
+                // Best effort, and BOUNDED: a stuck stdin write (full pipe, a
+                // child that stopped reading) must not hold the cancel return
+                // hostage. The outcome is `Cancelled` either way.
+                let notification =
+                    self.notify_cancelled(&id, "the tool call was cancelled by the caller");
+                if tokio::time::timeout(NOTIFY_CANCELLED_TIMEOUT, notification)
+                    .await
+                    .is_err()
+                {
+                    debug!("notifications/cancelled did not write within the best-effort window");
+                }
+                return Err(McpError::Cancelled);
+            }
         };
 
         // If the response has a JSON-RPC error, convert it to McpError.
@@ -294,6 +389,30 @@ impl McpClient {
         }
 
         Ok(response)
+    }
+
+    /// Best-effort `notifications/cancelled` (MCP 2024-11-05) naming the
+    /// request to withdraw.
+    ///
+    /// Takes the transport lock on its own, so it must be called only after
+    /// the abandoned request's future has been dropped. A failed write is a
+    /// debug log and nothing more: the caller has already settled locally,
+    /// and the server's cooperation is an optimization. The caller also
+    /// bounds the whole send — see [`NOTIFY_CANCELLED_TIMEOUT`].
+    ///
+    /// A server that answers anyway leaks nothing — both response-mapped
+    /// transports drop a response whose id no caller awaits: the stdio
+    /// reader ([`crate::transport::stdio`] `read_stdout`) logs and drops it,
+    /// the SSE reader ([`crate::transport::sse`] `sse_reader_task`) drops it
+    /// silently.
+    async fn notify_cancelled(&self, id: &JsonRpcId, reason: &str) {
+        let params = serde_json::json!({ "requestId": id, "reason": reason });
+        if let Err(error) = self
+            .send_notification("notifications/cancelled", Some(params))
+            .await
+        {
+            debug!(%error, "failed to send notifications/cancelled (best effort)");
+        }
     }
 
     /// Send a JSON-RPC notification (no id, no response expected).
@@ -316,6 +435,37 @@ impl McpClient {
         let mut transport = self.transport.lock().await;
         transport.send_notification(&notification_json).await
     }
+}
+
+/// Serialize one JSON-RPC request.
+fn serialize_request(
+    method: &str,
+    id: &JsonRpcId,
+    params: Option<serde_json::Value>,
+) -> McpResult<String> {
+    let request = JsonRpcRequest::new(id.clone(), method, params);
+    serde_json::to_string(&request)
+        .map_err(|e| McpError::Protocol(format!("failed to serialize request: {e}")))
+}
+
+/// Map a `tools/call` response onto the tool result, translating a JSON-RPC
+/// error into the tool-level error it denotes.
+fn tool_result_from_response(
+    name: &str,
+    response: JsonRpcResponse,
+) -> McpResult<McpCallToolResult> {
+    if let Some(error) = &response.error {
+        if error.code == -32601 {
+            return Err(McpError::ToolNotFound(name.to_string()));
+        }
+        return Err(McpError::ToolExecutionFailed(format!(
+            "{} (code {})",
+            error.message, error.code
+        )));
+    }
+
+    serde_json::from_value(response.result.unwrap_or_default())
+        .map_err(|e| McpError::Protocol(format!("failed to deserialize tools/call result: {e}")))
 }
 
 /// Extension methods for [`McpTransportConfig`] used internally.

@@ -204,4 +204,40 @@ describe('pending-approval resync (ADR-011 e: reconnect rebuild from the gate re
     expect(pendingApprovalEventsFromSnapshot({}, 's1')).toEqual([]);
     expect(pendingApprovalEventsFromSnapshot({ pending_approvals: [] }, 's1')).toEqual([]);
   });
+
+  it('should carry the two-variant hint when the snapshot row carries one', () => {
+    const withHint = {
+      ...row,
+      hint: { kind: 'protected_area', text: 'touches /etc' },
+    };
+
+    const approval = toAppPendingApproval(withHint, 's1');
+
+    expect(approval.hint).toEqual({ kind: 'protected_area', text: 'touches /etc' });
+  });
+
+  it('should drop a half-formed hint when the snapshot row carries an unknown kind or empty text', () => {
+    const unknownKind = toAppPendingApproval(
+      { ...row, hint: { kind: 'policy_id', text: 'x' } },
+      's1',
+    );
+    const emptyText = toAppPendingApproval(
+      { ...row, hint: { kind: 'resolved_fact', text: '' } },
+      's1',
+    );
+    const noHint = toAppPendingApproval(row, 's1');
+
+    expect(unknownKind.hint).toBeUndefined();
+    expect(emptyText.hint).toBeUndefined();
+    expect(noHint.hint).toBeUndefined();
+  });
+
+  it('should prefer the canonical display when the snapshot row carries both display spellings', () => {
+    const approval = toAppPendingApproval(
+      { ...row, display: { summary: 'canonical' }, tool_input_display: { summary: 'legacy' } },
+      's1',
+    );
+
+    expect(approval.display).toEqual({ summary: 'canonical' });
+  });
 });

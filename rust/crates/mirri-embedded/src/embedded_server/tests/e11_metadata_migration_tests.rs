@@ -295,6 +295,7 @@ async fn should_consume_tombstoned_workspace_rows_when_migrating() {
                 pin_color: None,
                 last_used_at: None,
                 pre_compressed_size: None,
+                halted: false,
             })
             .expect("the residue row lands");
         index

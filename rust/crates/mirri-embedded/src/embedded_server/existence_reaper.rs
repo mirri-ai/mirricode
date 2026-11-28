@@ -130,6 +130,7 @@ mod tests {
             pinned: false,
             pinned_at: None,
             pin_color: None,
+            halted: false,
         }
     }
 

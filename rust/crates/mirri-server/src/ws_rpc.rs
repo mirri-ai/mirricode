@@ -1194,39 +1194,23 @@ impl RpcConnection {
         // notification is not answerable, so a revived ask can never race
         // the gate). This lets a reconnected client rebuild the approval
         // cards without depending on the pre-disconnect notification
-        // frames surviving. Payload shape mirrors the engine's original
-        // ask (`tool_name` / `tool_call_id` / `action` / `display` /
-        // `reason` / `request_id`, plus the optional `approval_rule` /
-        // `agent_id` facets) so existing ask consumers parse it unchanged.
+        // frames surviving.
+        //
+        // The params ARE the payload's serialization plus the gate-minted
+        // `request_id` (ADR-012 b: one construction point) — the same value
+        // the live ask sends, so a replayed card and a live card parse
+        // identically. The snapshot's registration uuid is not merged in as
+        // `agent_id`: the member id already rides the payload, and a second
+        // spelling could disagree with it.
         for (request_id, snapshot) in artifacts.approval_gate.list_pending() {
-            let mut params = serde_json::Map::new();
-            params.insert("request_id".into(), json!(request_id.to_string()));
-            params.insert("tool_name".into(), json!(snapshot.tool_name));
-            params.insert("action".into(), json!(snapshot.action));
-            params.insert("display".into(), snapshot.display);
-            params.insert("reason".into(), json!("approval required"));
-            if let Some(tool_call_id) = snapshot.tool_call_id {
-                params.insert("tool_call_id".into(), json!(tool_call_id));
-            }
-            // The requesting member's full agent id (supervision B1) — the
-            // snapshot's uuid is the `agent-<uuid>` namespace the host
-            // mints, nil when unattributed (never emit a fabricated id).
-            if snapshot.agent_id != Uuid::nil() {
-                params.insert(
-                    "agent_id".into(),
-                    json!(format!("agent-{}", snapshot.agent_id)),
-                );
-            }
-            // The engine approval-rule facet (B9) — emitted only when the
-            // snapshot carries one (absent ≠ empty).
-            if let Some(approval_rule) = snapshot.approval_rule {
-                params.insert("approval_rule".into(), json!(approval_rule));
-            }
-            let frame = JsonRpcFrame::Notification(JsonRpcNotification::new(
-                "approval.ask",
-                Value::Object(params),
-            ))
-            .to_value();
+            let mut params = serde_json::to_value(&snapshot.payload).expect("payload serializes");
+            params
+                .as_object_mut()
+                .expect("payload is an object")
+                .insert("request_id".into(), json!(request_id.to_string()));
+            let frame =
+                JsonRpcFrame::Notification(JsonRpcNotification::new("approval.ask", params))
+                    .to_value();
             if !self.enqueue_frame(frame).await {
                 return;
             }
@@ -2828,6 +2812,7 @@ mod tests {
                     cache_root_id: None,
                     custom: None,
                     last_used_at: None,
+                    halted: false,
                 },
                 mirri_core::SessionScopeConfig::default(),
             )
@@ -2919,11 +2904,15 @@ mod tests {
     /// pure notify face — the gate, not the revived notification, is where
     /// the decision lands via `approval.decide`) whose params carry the
     /// same ask shape the engine issues (`tool_name` / `tool_call_id` /
-    /// `action` / `display` / `request_id`). ADR-011 e: the card rebuild
-    /// must not depend on the pre-disconnect notification surviving.
+    /// `action` / `display` / `request_id`) — and whose `reason` is the
+    /// reason the gate registered (ADR-012: it must be the payload's own
+    /// field, never a hardcoded filler). ADR-011 e: the card rebuild must
+    /// not depend on the pre-disconnect notification surviving.
     #[tokio::test]
     async fn should_replay_pending_approvals_as_ask_notifications_when_a_client_subscribes() {
-        // Given a live session whose gate holds one pending approval
+        // Given a live session whose gate holds one pending approval, the
+        // ask carrying the policy reason it was gated on
+        const GATE_REASON: &str = "policy: workspace-write outside cwd";
         let tmp = tempfile::tempdir().expect("temp dir");
         let app = mirri_core::AppScope::new(mirri_core::AppScopeConfig::default());
         let workspace = app
@@ -2955,6 +2944,7 @@ mod tests {
                     cache_root_id: None,
                     custom: None,
                     last_used_at: None,
+                    halted: false,
                 },
                 mirri_core::SessionScopeConfig::default(),
             )
@@ -2963,20 +2953,28 @@ mod tests {
         let artifacts = manager
             .session_artifacts(&SessionId::new("replay-session"))
             .expect("created session has artifacts");
-        let (request_id, _receiver) =
-            artifacts
-                .approval_gate
-                .register(mirri_core::session::gates::ApprovalSnapshot {
-                    tool_name: "Bash".to_string(),
-                    action: "execute Bash".to_string(),
-                    display: json!({ "summary": "echo hi" }),
-                    agent_id: Uuid::nil(),
-                    turn_id: Some(7),
-                    tool_call_id: Some("call_replay".to_string()),
-                    created_at: 1_000,
-                    approval_rule: None,
-                    grant_dir: None,
-                });
+        let (request_id, _receiver) = artifacts.approval_gate.register({
+            use mirri_core::session::{ApprovalPayload, NonEmptyString};
+            let payload = ApprovalPayload {
+                tool_name: "Bash".to_string(),
+                action: NonEmptyString::new("execute Bash").unwrap(),
+                display: mirri_core::tool::ToolInputDisplay::Generic {
+                    summary: NonEmptyString::new("echo hi").unwrap(),
+                },
+                hint: None,
+                reason: Some(GATE_REASON.to_string()),
+                approval_rule: None,
+                grant_dir: None,
+                agent_id: None,
+                turn_id: Some(7),
+                tool_call_id: Some("call_replay".to_string()),
+            };
+            mirri_core::session::gates::ApprovalSnapshot {
+                payload,
+                agent_id: Uuid::nil(),
+                created_at: 1_000,
+            }
+        });
 
         // When a new client connects and subscribes to the session
         let engine: Arc<dyn EngineAdapter> = Arc::new(NoopEngine);
@@ -3018,11 +3016,153 @@ mod tests {
         assert_eq!(ask["params"]["tool_name"], "Bash");
         assert_eq!(ask["params"]["tool_call_id"], "call_replay");
         assert_eq!(ask["params"]["action"], "execute Bash");
-        assert_eq!(ask["params"]["display"], json!({ "summary": "echo hi" }));
+        assert_eq!(
+            ask["params"]["display"],
+            json!({ "kind": "generic", "summary": "echo hi" }),
+            "the replayed display is the payload's real wire shape"
+        );
         assert_eq!(
             ask["params"]["request_id"],
             request_id.to_string(),
             "the replayed ask names the gate entry: {ask}"
+        );
+        // ADR-012: the replayed reason is the payload's own reason — the
+        // one the gate registered — never a re-assembled filler.
+        assert_eq!(
+            ask["params"]["reason"],
+            json!(GATE_REASON),
+            "the replay must carry the registered reason, not a hardcoded one: {ask}"
+        );
+        assert_ne!(
+            ask["params"]["reason"].as_str(),
+            Some("approval required"),
+            "the hardcoded fallback reason must never reach a replayed ask: {ask}"
+        );
+    }
+
+    /// Given a session whose approval gate holds one pending approval
+    /// carrying EVERY payload field (hint, reason, approval_rule, grant_dir,
+    /// agent_id, turn_id, tool_call_id), when a NEW client subscribes,
+    /// then the replayed `approval.ask` params are EXACTLY the payload's
+    /// serialization plus the gate-minted `request_id` — same keys, same
+    /// values, no extra field, none dropped (ADR-012 b: one construction
+    /// point; a replayed card parses identically to a live one).
+    #[tokio::test]
+    async fn should_replay_the_exact_payload_serialization_when_a_client_subscribes() {
+        // Given a session whose gate holds one fully-populated approval
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let app = mirri_core::AppScope::new(mirri_core::AppScopeConfig::default());
+        let workspace = app
+            .create_workspace(
+                mirri_core::WorkspaceId::new("replay-exact-ws"),
+                tmp.path().to_path_buf(),
+            )
+            .await
+            .expect("create workspace");
+        let manager = Arc::new(mirri_core::SessionManager::with_persistence_dir(
+            workspace,
+            tmp.path().join(".mirri").join("sessions"),
+            std::sync::Arc::new(mirri_os::LocalFs::new()),
+        ));
+        let now = chrono::Utc::now();
+        manager
+            .create_session_with_id(
+                SessionId::new("replay-exact-session"),
+                mirri_core::SessionMetadata {
+                    title: "approval replay exact".to_string(),
+                    created_at: now,
+                    updated_at: now,
+                    tags: Default::default(),
+                    archived: false,
+                    is_custom_title: false,
+                    work_dir: None,
+                    last_prompt: None,
+                    forked_from: None,
+                    cache_root_id: None,
+                    custom: None,
+                    last_used_at: None,
+                    halted: false,
+                },
+                mirri_core::SessionScopeConfig::default(),
+            )
+            .await
+            .expect("create session");
+        let artifacts = manager
+            .session_artifacts(&SessionId::new("replay-exact-session"))
+            .expect("created session has artifacts");
+        let payload = {
+            use mirri_core::session::{ApprovalHint, ApprovalPayload, NonEmptyString};
+            ApprovalPayload {
+                tool_name: "Bash".to_string(),
+                action: NonEmptyString::new("run `cargo test`").unwrap(),
+                display: mirri_core::tool::ToolInputDisplay::Command {
+                    command: "cargo test".to_string(),
+                    cwd: Some("/repo/rust".to_string()),
+                    danger: None,
+                },
+                hint: Some(ApprovalHint::ResolvedFact {
+                    text: NonEmptyString::new("this runs the whole workspace suite").unwrap(),
+                }),
+                reason: Some("policy: command not in allowlist".to_string()),
+                approval_rule: Some("Bash(cargo *)".to_string()),
+                grant_dir: Some("/repo".to_string()),
+                agent_id: Some("agent-11111111-1111-4111-8111-111111111111".to_string()),
+                turn_id: Some(11),
+                tool_call_id: Some("call_exact".to_string()),
+            }
+        };
+        // The expected wire form is computed BEFORE the payload moves into
+        // the gate — the test compares the replay against this exact value.
+        let mut expected = serde_json::to_value(&payload).expect("payload serializes");
+        let (request_id, _receiver) =
+            artifacts
+                .approval_gate
+                .register(mirri_core::session::gates::ApprovalSnapshot {
+                    payload,
+                    agent_id: Uuid::nil(),
+                    created_at: 1_000,
+                });
+        expected
+            .as_object_mut()
+            .expect("payload is an object")
+            .insert("request_id".into(), json!(request_id.to_string()));
+
+        // When a new client connects and subscribes to the session
+        let engine: Arc<dyn EngineAdapter> = Arc::new(NoopEngine);
+        let (url, _state) = serve_engine(engine, Arc::clone(&manager)).await;
+        let mut socket = connect_ws(&url).await;
+        let hello = ws_next_frame(&mut socket).await;
+        assert_eq!(hello["method"], "server_hello");
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                r#"{"id":1,"method":"client_hello","params":{"clientId":"replay-exact-client","capabilities":{"reverseRpc":["approval"]}}}"#
+                    .into(),
+            ))
+            .await
+            .expect("send client_hello");
+        assert_eq!(
+            ws_next_response(&mut socket, 1).await["result"]["accepted"],
+            true
+        );
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                json!({ "id": 2, "method": "session.subscribe", "params": { "sessionId": "replay-exact-session" } })
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .expect("send subscribe");
+        assert!(ws_next_response(&mut socket, 2).await["result"].is_object());
+
+        // Then the replayed params equal the payload serialization plus
+        // the injected request_id — key-for-key, no re-assembly
+        let ask = tokio::time::timeout(Duration::from_secs(5), ws_next_frame(&mut socket))
+            .await
+            .expect("the replayed approval.ask arrives after subscribe");
+        assert_eq!(ask["method"], "approval.ask");
+        assert_eq!(
+            ask["params"], expected,
+            "the replay must be the exact payload serialization + request_id: {ask}"
         );
     }
 

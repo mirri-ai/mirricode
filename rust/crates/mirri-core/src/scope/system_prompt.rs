@@ -286,7 +286,18 @@ pub(crate) fn render_skills_section(catalog: &SkillCatalog) -> String {
     let skills = catalog.list();
     let invocable: Vec<&SkillDef> = skills
         .iter()
-        .filter(|skill| !skill.disable_model_invocation && !skill.is_sub_skill)
+        // The model-visible listing carries only entries the model can
+        // actually invoke: user-disabled skills (B8 D-32) are excluded
+        // alongside the model-gated (`disable_model_invocation`) and
+        // sub-skill families — the SkillTool disabled error is the second
+        // line of defense, never the first. A disabled skill the model
+        // keeps seeing would be advertised-but-uncallable, inviting the
+        // very blocked calls the disablement meant to prevent.
+        .filter(|skill| {
+            !skill.disable_model_invocation
+                && !skill.is_sub_skill
+                && !catalog.is_disabled(&skill.name)
+        })
         .collect();
     if invocable.is_empty() {
         return String::new();
@@ -852,6 +863,60 @@ mod tests {
         catalog
             .discover(&gated.path().join("skills"), SkillSource::User)
             .unwrap();
+
+        assert_eq!(render_skills_section(&catalog), "");
+    }
+
+    /// Given a catalog holding a user-disabled skill alongside enabled
+    /// ones, When the skills section renders, Then the disabled entry is
+    /// filtered out — user disablement is a listing concern, not just an
+    /// invocation gate, so the model must not be advertised a skill it
+    /// cannot call (B8 D-32; the SkillTool disabled error is the second
+    /// line of defense, never the first).
+    #[test]
+    fn should_filter_user_disabled_entries_when_rendering_the_model_listing() {
+        let enabled = write_skill("enabled", "an enabled skill");
+        let disabled = write_skill("silent", "a user-disabled skill");
+        let catalog = SkillCatalog::new();
+        catalog
+            .discover(&enabled.path().join("skills"), SkillSource::User)
+            .unwrap();
+        catalog
+            .discover(&disabled.path().join("skills"), SkillSource::User)
+            .unwrap();
+        assert!(
+            catalog.set_enabled("silent", false),
+            "the disablement must land on a registered skill"
+        );
+
+        let section = render_skills_section(&catalog);
+
+        assert!(
+            !section.contains("silent"),
+            "a user-disabled skill must not appear in the model listing: {section}"
+        );
+        assert!(
+            !section.contains("a user-disabled skill"),
+            "the disabled skill's description must not leak either: {section}"
+        );
+        assert!(
+            section.contains("- enabled: an enabled skill"),
+            "the enabled sibling must survive the filter: {section}"
+        );
+    }
+
+    /// Given a catalog whose every entry is user-disabled, When the skills
+    /// section renders, Then the section is the empty string — a fully
+    /// disabled catalog behaves like an empty one (no declaration line, no
+    /// group headings).
+    #[test]
+    fn should_render_an_empty_section_when_every_skill_is_user_disabled() {
+        let skill = write_skill("silent", "a user-disabled skill");
+        let catalog = SkillCatalog::new();
+        catalog
+            .discover(&skill.path().join("skills"), SkillSource::User)
+            .unwrap();
+        catalog.set_enabled("silent", false);
 
         assert_eq!(render_skills_section(&catalog), "");
     }

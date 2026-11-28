@@ -27,6 +27,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::{Mutex, RwLock};
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, instrument, warn};
 
 use crate::client::McpClient;
@@ -666,6 +667,115 @@ impl McpConnectionManager {
 
         match result {
             Ok(Ok(result)) => Ok(result),
+            // The error and timeout arms share the teardown re-attribution
+            // (T1 review F-T1-2): a call whose connection was torn down
+            // while it ran must fail naming the server, whether it failed
+            // outright or hung until its own tool timeout.
+            Ok(Err(e)) => {
+                if client_still_live {
+                    Err(e)
+                } else {
+                    Err(McpError::ConnectionFailed(format!(
+                        "MCP server '{server_name}' was disconnected while the tool call was in flight (server restarting)"
+                    )))
+                }
+            }
+            Err(_) => {
+                if client_still_live {
+                    Err(McpError::Timeout)
+                } else {
+                    Err(McpError::ConnectionFailed(format!(
+                        "MCP server '{server_name}' was disconnected while the tool call was in flight (server restarting)"
+                    )))
+                }
+            }
+        }
+    }
+
+    /// Call a tool on a cancellable basis (turn-cancellation chokepoint ①).
+    ///
+    /// Identical to [`Self::call_tool`] — same connection lookup, tool-filter
+    /// check, in-flight bookkeeping and teardown re-attribution — except that
+    /// the wait is abandoned when `cancel` fires. The two structural
+    /// differences that matter:
+    ///
+    /// - **The in-flight count always unwinds.** The settle runs on every
+    ///   path, including the cancelled one, so a cancelled call never leaves
+    ///   the connection looking busy (`wait_for_idle` cannot stall the
+    ///   reconcile teardown).
+    /// - **A cancellation beats a concurrent teardown.** `McpError::Cancelled`
+    ///   is returned as-is instead of being re-attributed to the disconnect:
+    ///   the user asked for this call to stop, and telling them the server
+    ///   went away would be a lie.
+    ///
+    /// The token is a raw [`tokio_util::sync::CancellationToken`]; the engine
+    /// callers pass `CancelToken::token()` so this crate stays below the
+    /// engine.
+    #[instrument(skip(self, args, cancel), fields(server = %server_name, tool = %tool_name))]
+    pub async fn call_tool_cancellable(
+        &self,
+        server_name: &str,
+        tool_name: &str,
+        args: serde_json::Value,
+        cancel: CancellationToken,
+    ) -> McpResult<McpCallToolResult> {
+        let conn_arc = {
+            let connections = self.connections.read().await;
+            connections.get(server_name).cloned()
+        };
+
+        let conn_arc = match conn_arc {
+            Some(arc) => arc,
+            None => {
+                return Err(McpError::ConnectionFailed(format!(
+                    "no MCP server named '{server_name}' is registered"
+                )));
+            }
+        };
+
+        // One lock section gathers the client, the tool-filter check and
+        // the call timeout, and marks the call as in flight so the
+        // reconcile path can drain before tearing the connection down.
+        let (client, tool_timeout) = {
+            let mut conn = conn_arc.lock().await;
+            let client = match &conn.client {
+                Some(c) => Arc::clone(c),
+                None => return Err(McpError::Disconnected),
+            };
+            if !conn.config.is_tool_allowed(tool_name) {
+                return Err(McpError::ToolNotFound(format!(
+                    "tool '{tool_name}' is not allowed for server '{server_name}'"
+                )));
+            }
+            conn.inflight_calls += 1;
+            (client, conn.config.tool_timeout())
+        };
+
+        // The client's own call races `cancel`; this outer timeout still
+        // bounds the whole thing, so a hung transport cannot outlive the
+        // configured tool timeout. Cancellation winning is the inner arm.
+        let result = tokio::time::timeout(
+            tool_timeout,
+            client.call_tool_with_cancel(tool_name, args, &cancel),
+        )
+        .await;
+
+        // Leaving the in-flight window and detecting teardown — the same
+        // settle `call_tool` runs, reached on every arm above so a
+        // cancelled call unwinds its count.
+        let client_still_live = {
+            let mut conn = conn_arc.lock().await;
+            conn.inflight_calls = conn.inflight_calls.saturating_sub(1);
+            conn.client
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &client))
+        };
+
+        match result {
+            Ok(Ok(result)) => Ok(result),
+            // Cancellation is the caller's own instruction, so it survives
+            // teardown re-attribution (see the method doc).
+            Ok(Err(e @ McpError::Cancelled)) => Err(e),
             // The error and timeout arms share the teardown re-attribution
             // (T1 review F-T1-2): a call whose connection was torn down
             // while it ran must fail naming the server, whether it failed

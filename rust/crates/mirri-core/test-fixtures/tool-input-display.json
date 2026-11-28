@@ -1,5 +1,7 @@
 [
   { "kind": "command", "command": "ls" },
+  { "kind": "command", "command": "cargo build", "cwd": "/repo/rust" },
+  { "kind": "command", "command": "rm -rf /", "cwd": "/repo", "danger": "this command recursively force-deletes outside the workspace" },
   { "kind": "file_io", "path": "/a.md", "operation": "write" },
   { "kind": "diff", "path": "/a.rs", "before": "old", "after": "new" },
   { "kind": "search", "query": "foo", "scope": "src" },

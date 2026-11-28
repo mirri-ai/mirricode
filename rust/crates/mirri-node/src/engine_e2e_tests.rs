@@ -629,6 +629,7 @@ async fn should_pin_the_shared_home_to_the_negotiated_root_when_the_registry_is_
             cache_root_id: None,
             custom: None,
             last_used_at: None,
+            halted: false,
         };
         let pinned = seeder
             .session_manager()

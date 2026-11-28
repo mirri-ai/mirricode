@@ -3,6 +3,12 @@ packages:
   - apps/*
   - docs
 
+# unplugin-icons resolves `@vue/compiler-sfc` through `local-pkg`, which
+# looks from its own `.pnpm` folder — without hoisting, vitest icon imports
+# fail even when mirri-web declares the peer directly.
+publicHoistPattern:
+  - '@vue/compiler-sfc'
+
 catalog:
   zod: 4.6.6
 

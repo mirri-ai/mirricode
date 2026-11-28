@@ -276,6 +276,15 @@ impl Tool for BashTool {
             }],
             display: ToolInputDisplay::Command {
                 command: input.command.clone(),
+                // SDR-009 decision 3: the effective directory the command
+                // runs in (the same value handed to the spawn) is part of
+                // "what happens" the user approves.
+                cwd: cwd.as_ref().map(|p| p.display().to_string()),
+                // ADR-012 decision 7: the conservative danger fact — present
+                // only when the command is definitely destructive, never a
+                // claim that an absent fact means "safe".
+                danger: crate::permission::command_facet::danger_reason(&input.command)
+                    .map(str::to_string),
             },
             approval_rule: format!(
                 "Bash({})",

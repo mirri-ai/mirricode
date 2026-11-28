@@ -58,7 +58,8 @@ impl Tool for GetGoalTool {
         let plan = ExecutionPlan {
             accesses: Vec::new(),
             display: ToolInputDisplay::Generic {
-                summary: "Get current goal".to_string(),
+                summary: crate::session::approval_payload::NonEmptyString::new("Get current goal")
+                    .expect("literal summary is non-empty"),
             },
             approval_rule: "GetGoal".to_string(),
             stop_batch_after_this: false,

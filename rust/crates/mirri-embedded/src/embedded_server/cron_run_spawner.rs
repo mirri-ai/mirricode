@@ -425,6 +425,9 @@ impl WorkspaceRunSpawner {
             cache_root_id: None,
             custom: None,
             last_used_at: None,
+            // An execution session is created un-halted (nothing stops it
+            // before it starts).
+            halted: false,
         };
         let scope_config = {
             let snapshot = self.server_config.read().unwrap_or_else(|e| e.into_inner());

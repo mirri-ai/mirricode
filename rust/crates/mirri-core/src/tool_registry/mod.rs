@@ -13,16 +13,26 @@
 
 pub mod arg_converter;
 pub mod args_validator;
+pub mod cancellation;
 pub mod execution;
 pub mod scheduler;
 
 // Re-export key types and functions for convenience.
 pub use args_validator::{ToolArgsValidator, ValidatorCache};
+pub use cancellation::{
+    CANCELLED_BY_USER_STOP_NOTE, CancellationClass, cancellation_class_for, midflight_confession,
+    not_started_confession,
+};
 pub use execution::{
     BlockedToolCall, DispatchedToolCall, PreflightResult, PrepareResult, PreparedToolCall,
     RejectedToolCall, SyntheticToolCall, ValidatedToolCall, execute_tool_batch,
     preflight_tool_call, prepare_tool_call, run_tool_batch,
 };
+// The scheduler's cancellation guards settle through the confession factory
+// (`cancellation`), so every surface that settles a cancelled tool call — the
+// scheduler's race, its not-started guards, `ContextMemory`'s forced
+// settlement, and a cooperating tool that settles itself (the MCP bridge) —
+// reads ONE narrative per kill mode.
 pub use scheduler::{PendingToolTask, schedule_and_execute};
 
 use std::collections::{HashMap, HashSet};
@@ -68,6 +78,21 @@ impl std::fmt::Debug for McpToolEntry {
             .field("loaded", &self.loaded)
             .finish()
     }
+}
+
+/// Which registry owns a tool's execution.
+///
+/// Mirrors [`ToolManager::find_tool`]'s lookup order, so the answer names the
+/// implementation that actually runs — the input the cancellation confession
+/// factory classifies from ([`cancellation_class_for`](crate::tool_registry::cancellation_class_for)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecutionOrigin {
+    /// A builtin tool constructed by the engine.
+    Builtin,
+    /// An RPC-backed tool registered by the host.
+    User,
+    /// A server-qualified tool from an MCP server.
+    Mcp,
 }
 
 /// The tool registry. Manages builtin, user, and MCP tools.
@@ -390,6 +415,24 @@ impl ToolManager {
             return Some(Arc::clone(&entry.tool));
         }
         None
+    }
+
+    /// Which registry owns `name`'s execution, in [`find_tool`](Self::find_tool)
+    /// order (builtin → user → MCP) — `None` when no registry holds the name.
+    ///
+    /// The cancellation confession factory classifies from this rather than
+    /// from the name's spelling: the registry that will actually run the tool
+    /// is the engine's own operation record, not an inference about the tool.
+    pub fn execution_origin(&self, name: &str) -> Option<ExecutionOrigin> {
+        if self.builtin_tools.contains_key(name) {
+            Some(ExecutionOrigin::Builtin)
+        } else if self.user_tools.contains_key(name) {
+            Some(ExecutionOrigin::User)
+        } else if self.mcp_tools.contains_key(name) {
+            Some(ExecutionOrigin::Mcp)
+        } else {
+            None
+        }
     }
 
     /// Get the tool definitions for the LLM call.

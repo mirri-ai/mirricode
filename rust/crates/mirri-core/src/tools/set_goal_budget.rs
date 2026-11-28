@@ -127,12 +127,14 @@ impl Tool for SetGoalBudgetTool {
         let plan = ExecutionPlan {
             accesses: Vec::new(),
             display: ToolInputDisplay::Generic {
-                summary: format!(
+                // The literal prefix guarantees non-empty content.
+                summary: crate::session::approval_payload::NonEmptyString::new(format!(
                     "Set goal budget: turns={}, tokens={}, wall_clock_ms={}",
                     fmt_opt(turns),
                     fmt_opt(tokens),
                     fmt_opt(wall_clock_ms),
-                ),
+                ))
+                .expect("summary carries a literal prefix"),
             },
             approval_rule: "SetGoalBudget".to_string(),
             // Setting a budget constrains future work but does not invalidate

@@ -468,6 +468,9 @@ fn seed_record(session_dir: &Path) -> mirri_core::session::metadata_port::Sessio
         pinned: false,
         pinned_at: None,
         pin_color: None,
+        // Halt state is row-native too (v5): a legacy document has no
+        // record of it, so the row migrates un-halted.
+        halted: false,
     }
 }
 
@@ -493,6 +496,7 @@ fn default_seed_record() -> mirri_core::session::metadata_port::SessionMetadataR
         pinned: false,
         pinned_at: None,
         pin_color: None,
+        halted: false,
     }
 }
 

@@ -94,9 +94,14 @@ describe('buildApprovalBlock (protocol dialect)', () => {
     expect(block).toMatchObject({ kind: 'search', query: 'foo', scope: 'src' });
   });
 
-  it('should fall back to the generic action summary when the display payload is missing', () => {
+  it('should fall back to the tool name when the display payload is missing', () => {
     const block = buildApprovalBlock(approval(undefined));
-    expect(block).toMatchObject({ kind: 'generic', summary: 'execute Write' });
+    expect(block).toMatchObject({
+      kind: 'generic',
+      summary: 'Write',
+      toolName: 'Write',
+      incomplete: true,
+    });
   });
 
   it('should show the engine summary when the engine sends a canonical generic display', () => {

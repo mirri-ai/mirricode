@@ -1008,7 +1008,10 @@ impl RpcHandler for ResolveApprovalHandler {
             .filter(|label| !label.trim().is_empty());
         let decision = if params.approved {
             let pending = artifacts.approval_gate.snapshot(request_id);
-            if let Some(dir) = pending.as_ref().and_then(|s| s.grant_dir.clone())
+            if let Some(dir) = pending
+                .as_ref()
+                .and_then(|s| s.payload.grant_dir.clone())
+                .map(std::path::PathBuf::from)
                 && let Some(scope) = params.scope.as_deref()
                 && (scope == "session" || scope == "persist")
             {
@@ -2297,55 +2300,46 @@ impl RpcHandler for SnapshotSessionHandler {
         // a fabricated timestamp; a real value rides the snapshot once the
         // engine gains one).
         let in_flight_turn = artifacts.in_flight_shadow.snapshot_value();
-        // Supervision B1 (US5.3): resolve the pending approvals' requesting
-        // member against the live roster first — a row carries `agent_id`
-        // only when the gate snapshot's agent uuid names a registered member
-        // agent (the `agent-<uuid>` namespace the host mints at spawn). The
-        // main agent and unresolvable requesters carry no identity on the
-        // row, so single-agent sessions stay byte-for-byte unchanged.
-        let agent_ids = session.list_agents().await;
-        let member_ids_by_uuid: std::collections::HashMap<uuid::Uuid, String> = agent_ids
-            .iter()
-            .filter_map(|id| {
-                id.as_str()
-                    .strip_prefix("agent-")
-                    .and_then(|tail| tail.parse::<uuid::Uuid>().ok())
-                    .map(|uuid| (uuid, id.as_str().to_string()))
-            })
-            .collect();
-        let pending_approvals = artifacts
+        // Pending rows are the payload's serialization plus the envelope
+        // keys the tracker contract needs (ADR-012 b: one construction
+        // point — the REST row and the WS replay parse from the same
+        // value, never a second per-key re-assembly).
+        //
+        // `expiresAt` is honest — the engine gate derives no expiry, so the
+        // field is an explicit `null` (never a fabricated timestamp; a real
+        // value rides the row once the engine gains one). `approvalRule`
+        // needs no special case: it rides the payload and serializes only
+        // when the tool reported one (absent ≠ empty).
+        //
+        // The requesting member's identity (B1) needs no roster lookup
+        // either: the payload's `agent_id` already carries the full
+        // `agent-<uuid>` id the client correlates with the roster, and it
+        // serializes only for member-originated asks (single-agent sessions
+        // stay unchanged).
+        let pending_approvals: Vec<Value> = artifacts
             .approval_gate
             .list_pending()
             .into_iter()
             .map(|(request_id, snapshot)| {
-                let mut row = json!({
-                    "approval_id": request_id.to_string(),
-                    "session_id": params.session_id,
-                    "tool_name": snapshot.tool_name,
-                    "action": snapshot.action,
-                    "tool_input_display": snapshot.display,
-                    "created_at": ms_to_iso(snapshot.created_at),
-                    "expiresAt": Value::Null,
-                });
-                if let Some(turn_id) = snapshot.turn_id {
-                    row["turn_id"] = json!(turn_id);
+                let mut row = serde_json::to_value(&snapshot.payload).expect("payload serializes");
+                let obj = row.as_object_mut().expect("payload is an object");
+                obj.insert("approval_id".into(), json!(request_id.to_string()));
+                obj.insert("session_id".into(), json!(params.session_id));
+                obj.insert("created_at".into(), json!(ms_to_iso(snapshot.created_at)));
+                obj.insert("expiresAt".into(), Value::Null);
+                // R3: the REST row keeps the legacy `tool_input_display`
+                // alias (existing consumers) alongside the canonical
+                // `display` key the payload serializes.
+                if let Some(display) = obj.get("display").cloned() {
+                    obj.insert("tool_input_display".into(), display);
                 }
-                if let Some(tool_call_id) = snapshot.tool_call_id {
-                    row["tool_call_id"] = json!(tool_call_id);
-                }
-                // The engine approval-rule facet the call was gated on
-                // (B9) — the pattern an "always allow" upgrade or a
-                // session-scoped approval memorizes. Emitted only when the
-                // tool reported one (the klient field is optional).
-                if let Some(approval_rule) = &snapshot.approval_rule {
-                    row["approvalRule"] = json!(approval_rule);
-                }
-                // The requesting member's identity (B1) — the full agent id,
-                // the same key the subagents roster and the WS subagent rows
-                // use, so the client correlates the badge without a second
-                // mapping. Emitted only for member-originated approvals.
-                if let Some(member_id) = member_ids_by_uuid.get(&snapshot.agent_id) {
-                    row["agent_id"] = json!(member_id);
+                // R3 (same ruling for the approval-rule facet): the row
+                // keeps the legacy camelCase `approvalRule` the klient rows
+                // spelled, mirroring the canonical `approval_rule` the
+                // payload serializes — present only when the payload
+                // carries one (absent ≠ empty).
+                if let Some(rule) = obj.get("approval_rule").cloned() {
+                    obj.insert("approvalRule".into(), rule);
                 }
                 row
             })
@@ -2377,8 +2371,10 @@ impl RpcHandler for SnapshotSessionHandler {
             })
             .collect();
 
-        // (`agent_ids` was fetched above the pending-approval rows so the
-        // member-identity resolution shares one consistent roster read.)
+        // The roster read feeding the session header (agent count / first
+        // agent) — taken here, after the pending rows, since those no longer
+        // resolve identities against it (the payload owns `agent_id`).
+        let agent_ids = session.list_agents().await;
         let agent_count = agent_ids.len();
         let first_agent = match agent_ids.first() {
             Some(agent_id) => session.get_agent(agent_id).await,
@@ -3046,15 +3042,16 @@ impl RpcHandler for ListMessagesHandler {
 /// Turn ids map to tasks through the shared in-flight registry
 /// (`"{session_id}:{agent_id}:{turn_id}"`). A specific `turnId` cancels only
 /// that turn (an unknown `turnId` is a [`RpcError::NotFound`]); omitting it
-/// cancels every in-flight turn of the session. Cancelled turns publish a
-/// [`SessionEvent::TurnFailed`] with an "aborted" message so subscribers
-/// waiting for a turn to end can stop waiting.
+/// cancels every in-flight turn of the session.
 ///
-/// Limitation: the engine turn itself runs on the blocking pool and cannot be
-/// unwound mid-LLM-call; the abort drops the client-visible task and its
-/// registration, while the blocking turn stays bounded by the engine's
-/// turn-stall watchdog (`ENGINE_TURN_STALL_TIMEOUT` in `mirri-embedded`,
-/// 600 s by default).
+/// The cancelled turn closes with exactly one `event.turn.ended`
+/// notification carrying reason "cancelled" (per ADR-007). Which settle arm
+/// produces it depends on the race the embedded engine arbitrates: the
+/// cooperative path (the normal one) lets the task settle itself and ends
+/// with a `SessionEvent::TurnCompleted` (no structured error payload),
+/// while the settle gate's forced closure publishes a
+/// `SessionEvent::TurnFailed` carrying the `abort.user_cancelled` domain
+/// code. Clients must treat both shapes as a lawful cancelled ending.
 pub struct CatalogToolsHandler {
     manager: Arc<SessionManager>,
 }
@@ -5404,6 +5401,35 @@ mod tests {
     /// `ExportSessionResult` contract — `{zipPath, entries, sessionDir,
     /// manifest}` with a 17-key camelCase manifest (`nodejsVersion`, not
     /// `runtimeVersion`).
+    /// A minimal legal pending-approval snapshot for server tests — a
+    /// `tool_name` ask with a Generic display, its facets filled by the
+    /// caller. The content is one `ApprovalPayload` (ADR-012): the pending
+    /// row decides display / approval_rule / agent attribution, never a
+    /// test-local default.
+    fn test_approval_snapshot(
+        tool_name: &str,
+        display: mirri_core::tool::ToolInputDisplay,
+        created_at: u64,
+    ) -> mirri_core::ApprovalSnapshot {
+        use mirri_core::session::{ApprovalPayload, NonEmptyString};
+        mirri_core::ApprovalSnapshot {
+            payload: ApprovalPayload {
+                tool_name: tool_name.to_string(),
+                action: NonEmptyString::new(format!("execute {tool_name}")).unwrap(),
+                display,
+                hint: None,
+                reason: None,
+                approval_rule: None,
+                grant_dir: None,
+                agent_id: None,
+                turn_id: None,
+                tool_call_id: None,
+            },
+            agent_id: Uuid::nil(),
+            created_at,
+        }
+    }
+
     async fn session_manager_with_session() -> (tempfile::TempDir, Arc<SessionManager>, String) {
         let tmp = tempfile::tempdir().expect("tempdir must be creatable");
         let workspace = Arc::new(WorkspaceScope::new(
@@ -5426,6 +5452,7 @@ mod tests {
             cache_root_id: None,
             custom: None,
             last_used_at: None,
+            halted: false,
         };
         let session = manager
             .create_session(metadata, SessionScopeConfig::default())
@@ -5787,6 +5814,7 @@ mod tests {
                     cache_root_id: None,
                     custom: None,
                     last_used_at: None,
+                    halted: false,
                 },
                 SessionScopeConfig::default(),
             )
@@ -7055,7 +7083,14 @@ mod tests {
             .event_bus
             .publish(mirri_core::SessionEvent::ToolApprovalRequested {
                 agent_id: uuid::Uuid::new_v4(),
-                tool_name: "Bash".to_string(),
+                payload: test_approval_snapshot(
+                    "Bash",
+                    mirri_core::tool::ToolInputDisplay::Generic {
+                        summary: mirri_core::session::NonEmptyString::new("echo hi").unwrap(),
+                    },
+                    0,
+                )
+                .payload,
                 request_id: uuid::Uuid::new_v4(),
             });
         // The pending approval landing in the folded state is the
@@ -7443,34 +7478,31 @@ mod tests {
         let artifacts = manager
             .session_artifacts(&SessionId::new(&session_id))
             .expect("created session has artifacts");
-        let (ruled_id, _ruled_rx) =
-            artifacts
-                .approval_gate
-                .register(mirri_core::session::gates::ApprovalSnapshot {
-                    tool_name: "Bash".to_string(),
-                    action: "execute Bash".to_string(),
-                    display: json!({ "summary": "echo hi" }),
-                    agent_id: Uuid::nil(),
-                    turn_id: Some(3),
-                    tool_call_id: Some("call_ruled".to_string()),
-                    created_at: 1_000,
-                    approval_rule: Some("Bash".to_string()),
-                    grant_dir: None,
-                });
-        let (bare_id, _bare_rx) =
-            artifacts
-                .approval_gate
-                .register(mirri_core::session::gates::ApprovalSnapshot {
-                    tool_name: "Read".to_string(),
-                    action: "execute Read".to_string(),
-                    display: json!({}),
-                    agent_id: Uuid::nil(),
-                    turn_id: Some(3),
-                    tool_call_id: Some("call_bare".to_string()),
-                    created_at: 1_001,
-                    approval_rule: None,
-                    grant_dir: None,
-                });
+        let (ruled_id, _ruled_rx) = artifacts.approval_gate.register({
+            let mut snapshot = test_approval_snapshot(
+                "Bash",
+                mirri_core::tool::ToolInputDisplay::Generic {
+                    summary: mirri_core::session::NonEmptyString::new("echo hi").unwrap(),
+                },
+                1_000,
+            );
+            snapshot.payload.turn_id = Some(3);
+            snapshot.payload.tool_call_id = Some("call_ruled".to_string());
+            snapshot.payload.approval_rule = Some("Bash".to_string());
+            snapshot
+        });
+        let (bare_id, _bare_rx) = artifacts.approval_gate.register({
+            let mut snapshot = test_approval_snapshot(
+                "Read",
+                mirri_core::tool::ToolInputDisplay::Generic {
+                    summary: mirri_core::session::NonEmptyString::new("read the file").unwrap(),
+                },
+                1_001,
+            );
+            snapshot.payload.turn_id = Some(3);
+            snapshot.payload.tool_call_id = Some("call_bare".to_string());
+            snapshot
+        });
         let event_channels = Arc::new(SessionEventChannelRegistry::new(256));
         let handler = snapshot_handler(&manager, &event_channels);
 
@@ -7517,15 +7549,16 @@ mod tests {
         }
     }
 
-    /// Given a session with a member agent (`agent-<uuid>`) and pending
-    /// approvals — one registered by that member (snapshot `agent_id` = the
-    /// member's uuid) and one unattributed (the main agent's nil), When
-    /// `session.snapshot` is taken, Then the member's row carries `agent_id`
-    /// naming the member (the full agent id — the same key the subagents
-    /// roster and the WS `subagent.*` rows use) while the unattributed row
-    /// omits the field (single-agent sessions stay unchanged) — and a
-    /// snapshot agent uuid that names no registered agent is honestly
-    /// dropped rather than fabricated (supervision B1 / US5.3).
+    /// Given a session with a member-originated pending approval (the
+    /// payload's `agent_id` names the registered member agent in its full
+    /// `agent-<uuid>` form) and an unattributed one, When `session.snapshot`
+    /// is taken, Then the member's row carries `agent_id` exactly as the
+    /// payload states it — a row whose payload names an agent the roster
+    /// does not know is passed through verbatim, not resolved or dropped —
+    /// while the unattributed row omits the field (single-agent sessions
+    /// stay unchanged). ADR-012: the payload is the single source of the
+    /// identity; the REST face never re-derives it from the roster
+    /// (supervision B1 / US5.3).
     #[tokio::test]
     async fn should_carry_the_requesting_member_identity_on_pending_approval_rows() {
         // Given a session with the main agent and one member agent whose id
@@ -7550,54 +7583,52 @@ mod tests {
         let artifacts = manager
             .session_artifacts(&SessionId::new(&session_id))
             .expect("created session has artifacts");
-        // The member's approval: the gate snapshot's `agent_id` is the
-        // member's uuid (the form the turn-flow seam records).
-        let (member_row_id, _member_rx) =
-            artifacts
-                .approval_gate
-                .register(mirri_core::session::gates::ApprovalSnapshot {
-                    tool_name: "Bash".to_string(),
-                    action: "execute Bash".to_string(),
-                    display: json!({ "summary": "cargo test" }),
-                    agent_id: member_uuid,
-                    turn_id: Some(1),
-                    tool_call_id: Some("call_member".to_string()),
-                    created_at: 2_000,
-                    approval_rule: None,
-                    grant_dir: None,
-                });
-        // The main agent's approval: unattributed (nil), the only form the
+        // The member's approval: the payload names the member in its full
+        // agent id form (the construction point seeds it from the flow).
+        let (member_row_id, _member_rx) = artifacts.approval_gate.register({
+            let mut snapshot = test_approval_snapshot(
+                "Bash",
+                mirri_core::tool::ToolInputDisplay::Generic {
+                    summary: mirri_core::session::NonEmptyString::new("cargo test").unwrap(),
+                },
+                2_000,
+            );
+            snapshot.payload.agent_id = Some(member_id.clone());
+            snapshot.payload.turn_id = Some(1);
+            snapshot.payload.tool_call_id = Some("call_member".to_string());
+            snapshot
+        });
+        // The main agent's approval: unattributed, the only form the
         // pre-supervision engine produced.
-        let (main_row_id, _main_rx) =
-            artifacts
-                .approval_gate
-                .register(mirri_core::session::gates::ApprovalSnapshot {
-                    tool_name: "Bash".to_string(),
-                    action: "execute Bash".to_string(),
-                    display: json!({ "summary": "ls" }),
-                    agent_id: Uuid::nil(),
-                    turn_id: Some(1),
-                    tool_call_id: Some("call_main".to_string()),
-                    created_at: 2_001,
-                    approval_rule: None,
-                    grant_dir: None,
-                });
-        // An approval whose agent uuid names no registered agent — must not
-        // fabricate an identity on the row.
-        let (ghost_row_id, _ghost_rx) =
-            artifacts
-                .approval_gate
-                .register(mirri_core::session::gates::ApprovalSnapshot {
-                    tool_name: "Bash".to_string(),
-                    action: "execute Bash".to_string(),
-                    display: json!({ "summary": "true" }),
-                    agent_id: Uuid::new_v4(),
-                    turn_id: Some(1),
-                    tool_call_id: Some("call_ghost".to_string()),
-                    created_at: 2_002,
-                    approval_rule: None,
-                    grant_dir: None,
-                });
+        let (main_row_id, _main_rx) = artifacts.approval_gate.register({
+            let mut snapshot = test_approval_snapshot(
+                "Bash",
+                mirri_core::tool::ToolInputDisplay::Generic {
+                    summary: mirri_core::session::NonEmptyString::new("ls").unwrap(),
+                },
+                2_001,
+            );
+            snapshot.payload.turn_id = Some(1);
+            snapshot.payload.tool_call_id = Some("call_main".to_string());
+            snapshot
+        });
+        // An approval whose payload names an agent the roster does not know
+        // — the row passes the payload's value through, never a fabricated
+        // one and never silently dropped.
+        let ghost_member_id = format!("agent-{}", Uuid::new_v4());
+        let (ghost_row_id, _ghost_rx) = artifacts.approval_gate.register({
+            let mut snapshot = test_approval_snapshot(
+                "Bash",
+                mirri_core::tool::ToolInputDisplay::Generic {
+                    summary: mirri_core::session::NonEmptyString::new("true").unwrap(),
+                },
+                2_002,
+            );
+            snapshot.payload.agent_id = Some(ghost_member_id.clone());
+            snapshot.payload.turn_id = Some(1);
+            snapshot.payload.tool_call_id = Some("call_ghost".to_string());
+            snapshot
+        });
         let event_channels = Arc::new(SessionEventChannelRegistry::new(256));
         let handler = snapshot_handler(&manager, &event_channels);
 
@@ -7608,7 +7639,8 @@ mod tests {
             .expect("snapshot resolves");
 
         // Then the member's row names the member by its full agent id, the
-        // unattributed and unresolvable rows carry no agent_id at all
+        // unattributed row carries no agent_id at all, and the row whose
+        // payload names an unregistered agent repeats that value verbatim
         let pending = value["pending_approvals"]
             .as_array()
             .expect("pending approvals is an array");
@@ -7622,7 +7654,7 @@ mod tests {
         assert_eq!(
             row(member_row_id.to_string().as_str())["agent_id"],
             json!(member_id),
-            "the member's row carries the full agent id (the roster key)"
+            "the member's row carries the full agent id the payload states"
         );
         assert!(
             row(main_row_id.to_string().as_str())
@@ -7630,12 +7662,88 @@ mod tests {
                 .is_none(),
             "the unattributed (main-agent) row omits agent_id"
         );
-        assert!(
-            row(ghost_row_id.to_string().as_str())
-                .get("agent_id")
-                .is_none(),
-            "an unresolvable agent uuid is honestly dropped — never fabricated"
+        assert_eq!(
+            row(ghost_row_id.to_string().as_str())["agent_id"],
+            json!(ghost_member_id),
+            "the row repeats the payload's agent id — the read face never re-derives it"
         );
+    }
+
+    /// Given a session with one fully-populated pending approval, When
+    /// `session.snapshot` is taken, Then the row is EXACTLY the payload's
+    /// serialization plus the envelope keys the tracker contract needs
+    /// (`approval_id`, `session_id`, `created_at`, `expiresAt`) and the R3
+    /// legacy alias `tool_input_display` mirroring the canonical `display` —
+    /// no field re-assembled per key, none of the payload dropped (ADR-012:
+    /// the REST read face and the WS replay parse from one value).
+    #[tokio::test]
+    async fn should_serialize_the_snapshot_row_as_the_exact_payload_plus_envelope() {
+        // Given a session holding one approval carrying every payload field
+        let (_tmp, manager, session_id) = session_manager_with_session().await;
+        let artifacts = manager
+            .session_artifacts(&SessionId::new(&session_id))
+            .expect("created session has artifacts");
+        let payload = {
+            use mirri_core::session::{ApprovalHint, NonEmptyString};
+            mirri_core::ApprovalPayload {
+                tool_name: "Bash".to_string(),
+                action: NonEmptyString::new("run `cargo test`").unwrap(),
+                display: mirri_core::tool::ToolInputDisplay::Command {
+                    command: "cargo test".to_string(),
+                    cwd: Some("/repo/rust".to_string()),
+                    danger: None,
+                },
+                hint: Some(ApprovalHint::ResolvedFact {
+                    text: NonEmptyString::new("this runs the whole workspace suite").unwrap(),
+                }),
+                reason: Some("policy: command not in allowlist".to_string()),
+                approval_rule: Some("Bash(cargo *)".to_string()),
+                grant_dir: Some("/repo".to_string()),
+                agent_id: Some("agent-11111111-1111-4111-8111-111111111111".to_string()),
+                turn_id: Some(11),
+                tool_call_id: Some("call_exact".to_string()),
+            }
+        };
+        let mut expected = serde_json::to_value(&payload).expect("payload serializes");
+        let display = expected["display"].clone();
+        let (request_id, _rx) =
+            artifacts
+                .approval_gate
+                .register(mirri_core::session::gates::ApprovalSnapshot {
+                    payload,
+                    agent_id: Uuid::nil(),
+                    created_at: 1_000,
+                });
+        let expected_row = expected.as_object_mut().expect("payload is an object");
+        expected_row.insert("approval_id".into(), json!(request_id.to_string()));
+        expected_row.insert("session_id".into(), json!(session_id));
+        expected_row.insert("created_at".into(), json!(ms_to_iso(1_000)));
+        expected_row.insert("expiresAt".into(), Value::Null);
+        // R3: the legacy `tool_input_display` alias mirrors `display`, and
+        // the legacy camelCase `approvalRule` mirrors `approval_rule`.
+        expected_row.insert("tool_input_display".into(), display);
+        expected_row.insert("approvalRule".into(), json!("Bash(cargo *)"));
+        let event_channels = Arc::new(SessionEventChannelRegistry::new(256));
+        let handler = snapshot_handler(&manager, &event_channels);
+
+        // When snapshotting the session
+        let value = handler
+            .handle(json!({ "sessionId": session_id }))
+            .await
+            .expect("snapshot resolves");
+
+        // Then the single row equals that exact object — key-for-key
+        let pending = value["pending_approvals"]
+            .as_array()
+            .expect("pending approvals is an array");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(
+            pending[0],
+            Value::Object(expected_row.clone()),
+            "the snapshot row must be the payload serialization plus the envelope keys"
+        );
+        // And the legacy alias is the canonical display, not a second shape.
+        assert_eq!(pending[0]["tool_input_display"], pending[0]["display"]);
     }
 
     /// Given a session with a pending question whose registered items carry
@@ -7764,6 +7872,7 @@ mod tests {
                     cache_root_id: None,
                     custom: None,
                     last_used_at: None,
+                    halted: false,
                 },
                 SessionScopeConfig::default(),
             )
@@ -9238,6 +9347,7 @@ mod tests {
                             cache_root_id: None,
                             custom: None,
                             last_used_at: None,
+                            halted: false,
                         },
                         SessionScopeConfig::default(),
                     )

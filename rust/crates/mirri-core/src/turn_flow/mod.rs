@@ -378,6 +378,17 @@ pub struct TurnFlow {
     /// write point, so the guard never sees its own partial writes as
     /// foreign. `None` (the default) keeps the loop guard-free.
     turn_abort_guard: Option<TurnAbortGuard>,
+    /// The inner session-halt hard gate (turn-cancellation-and-halt §5):
+    /// polled by the engine loop at the top of every step — a halted
+    /// session's turn closes as aborted before the next LLM call. Installed
+    /// per turn by the SYSTEM drivers (task / cron / goal — the triggers a
+    /// stop must detain) via [`set_session_halted`](Self::set_session_halted),
+    /// and on every subagent child flow by the subagent host (the stop
+    /// freezes the whole work family, C.4b); `None` for the user dispatch
+    /// paths, whose entry already revived the session. The probe reads the
+    /// LIVE halt, so a stale `Some` left on a reused flow only ever refuses
+    /// a turn while the session is really halted (see the setter's doc).
+    session_halted: Option<TurnAbortGuard>,
     /// The ADR-006 pull-model wait registry — created per turn in
     /// `run_one_turn_inner`, stored on the flow (alongside
     /// [`Self::activity`]) so the turn's await points (tools, stream
@@ -468,6 +479,7 @@ impl TurnFlow {
             wire_turn_id: None,
             agent_id: None,
             turn_abort_guard: None,
+            session_halted: None,
             wait_registry: Arc::new(WaitRegistry::new()),
             cache_root_id: None,
             pending_skill_reminder: None,
@@ -755,6 +767,50 @@ impl TurnFlow {
     /// installed guard.
     pub fn set_turn_abort_guard(&mut self, guard: Option<TurnAbortGuard>) {
         self.turn_abort_guard = guard;
+    }
+
+    /// Install the inner session-halt gate (turn-cancellation-and-halt §5):
+    /// the predicate the engine loop probes before each step. Call before
+    /// running the turn — the SYSTEM drivers (task notification, cron, goal
+    /// continuation) install a probe over the session's halt flag so a
+    /// trigger turn that starts (or loses a race with the stop) is refused
+    /// at its next LLM call, closing like a user abort
+    /// (`TurnStopReason::Aborted`, append-only closure). `None` (the user
+    /// dispatch paths, and the default) leaves the loop gate-free.
+    ///
+    /// The probe reads the LIVE session halt, never a snapshot: a probe
+    /// parked on a reused flow therefore refuses a turn only while the
+    /// session is ACTUALLY halted. Two consequences, both intended —
+    /// - user dispatches overwrite with `None` in `run_engine_turn` before
+    ///   the loop (their entry already revived the session), so a flow a
+    ///   driver left carrying `Some(probe)` never refuses the user's turn;
+    /// - a subagent / derived turn reading a live-halted session is
+    ///   C.4b's intended detention (the stop freezes the whole work family,
+    ///   not just the trigger that happened to arrive). The subagent host
+    ///   installs the same live probe on every child flow it builds (the
+    ///   spawn's fresh flow and the restart-restored adoption), so a
+    ///   child's turns — including a background child's follow-ups — are
+    ///   refused while the session is halted.
+    pub fn set_session_halted(&mut self, halted: Option<TurnAbortGuard>) {
+        self.session_halted = halted;
+    }
+
+    /// Whether this flow currently carries a session-halt probe. For the
+    /// halt regression tests: pins that a driver turn installed its probe on
+    /// the (reused) flow and that the next user dispatch overwrote it.
+    #[doc(hidden)]
+    pub fn has_session_halt_probe(&self) -> bool {
+        self.session_halted.is_some()
+    }
+
+    /// What the installed session-halt probe answers RIGHT NOW — `None`
+    /// when the flow carries no probe. Test-only (the engine loop calls the
+    /// probe itself at every step top); exists so a regression test can
+    /// prove a probe reads the LIVE flag rather than a construction-time
+    /// snapshot.
+    #[doc(hidden)]
+    pub fn session_halt_probe_verdict(&self) -> Option<bool> {
+        self.session_halted.as_deref().map(|halted| halted())
     }
 
     /// Wire the session-scoped turn-id allocator this flow draws from — the
@@ -2176,6 +2232,7 @@ impl TurnFlow {
                 max_retry_attempts: self.config.max_retry_attempts,
                 step_retry: Some(Arc::clone(&self.step_retry)),
                 turn_abort_guard: self.turn_abort_guard.clone(),
+                session_halted: self.session_halted.clone(),
                 cache_root_id: cache_root_id.clone(),
                 wait_registry: Some(Arc::clone(&wait_registry)),
             };

@@ -531,20 +531,19 @@ async fn should_handle_turn_timeout_when_llm_never_responds() {
 // ===========================================================================
 
 /// E2E: a fire-mode turn that is still streaming can be aborted. The server
-/// acknowledges the abort, publishes a `turn_failed` event (an
-/// `event.turn.ended` notification with reason "cancelled" per ADR-007 —
-/// the user-cancellation code projects into the cancelled vocabulary) so
-/// subscribers stop waiting for the turn, and drops the in-flight
-/// registration.
+/// acknowledges the abort, publishes exactly one `event.turn.ended`
+/// notification with reason "cancelled" (per ADR-007 — the user-cancellation
+/// vocabulary) so subscribers stop waiting for the turn, and drops the
+/// in-flight registration.
 ///
-/// The engine turn itself runs on the blocking pool and cannot be unwound
-/// mid-LLM-call (documented limitation of `message.abort` in `rpc.rs`), so
-/// the mock's stream keeps being consumed and the full reply still lands in
-/// context memory — bounded by the streaming duration, not by the
-/// turn-stall watchdog (`ENGINE_TURN_STALL_TIMEOUT`). If the engine is
-/// later taught to propagate the abort into the LLM call, this test's
-/// final assertion flips (and the mock's `cancel_seen` becomes the signal
-/// to assert).
+/// Which settle arm closes the turn is lawful: the cooperative path (the
+/// normal one) ends with the task's own `TurnCompleted` carrying no error
+/// payload, while the settle gate's forced `TurnFailed` carries the
+/// structured `abort.user_cancelled` error. The error object is therefore
+/// asserted only when present — the same relaxed contract the embedded
+/// `message.abort` tests already follow. The cooperative path also means the
+/// cancel token reaches the mock's stream: `cancel_seen` and the truncated
+/// stream are asserted unconditionally below.
 #[tokio::test]
 async fn should_allow_abort_when_turn_is_in_flight() {
     // Given a server whose mock streams a long reply (200 deltas × 25 ms ≈
@@ -602,18 +601,26 @@ async fn should_allow_abort_when_turn_is_in_flight() {
     // projector treat the frame as a subagent's (leaving the main turn's
     // "thinking" UI stuck until a page refresh).
     assert_eq!(event["params"]["agentId"], "main");
-    // The structured error object reports the real domain code of the
-    // failure — a user cancellation, not a generic internal — with its
-    // retryability verdict (aborts are terminal, never retried)
-    assert_eq!(event["params"]["error"]["code"], "abort.user_cancelled");
-    assert_eq!(event["params"]["error"]["retryable"], false);
-    let error = event["params"]["error"]["message"]
-        .as_str()
-        .expect("event.turn.ended carries the failure description");
-    assert!(
-        error.contains("aborted"),
-        "the failure names the abort: {error}"
-    );
+    // The structured error object rides the ending only on the forced arm:
+    // the cooperative settle's `TurnCompleted` carries no error, and the
+    // gate's `TurnFailed` reports the user-cancellation domain code (not a
+    // generic internal) with its retryability verdict (aborts are terminal,
+    // never retried). Either arm is lawful — check the fields only when the
+    // payload has an error, mirroring the embedded-side contract.
+    if let Some(error) = event["params"]["error"]
+        .as_object()
+        .filter(|error| !error.is_empty())
+    {
+        assert_eq!(error["code"], "abort.user_cancelled", "error: {error:?}");
+        assert_eq!(error["retryable"], false, "error: {error:?}");
+        let message = error["message"]
+            .as_str()
+            .expect("event.turn.ended carries the failure description");
+        assert!(
+            message.contains("aborted"),
+            "the failure names the abort: {message}"
+        );
+    }
 
     // And the abort reached the engine's LLM stream: the mock observed the
     // cancel token between deltas (the embedded engine's cooperative

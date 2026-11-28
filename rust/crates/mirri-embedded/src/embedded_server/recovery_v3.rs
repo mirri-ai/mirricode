@@ -161,6 +161,9 @@ fn rebuild_row(session_id: &str, workspace_id: &str, session_dir: &Path) -> Opti
         pinned: false,
         pinned_at: None,
         pin_color: None,
+        // A wire-log-only rebuild has no halt evidence: the flag postdates
+        // the shape this path reads.
+        halted: false,
     })
 }
 

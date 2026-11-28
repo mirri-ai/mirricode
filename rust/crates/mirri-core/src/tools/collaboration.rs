@@ -35,7 +35,9 @@ fn parse_session_id(input: &serde_json::Value) -> Result<Uuid, EngineResult<Tool
 }
 
 fn make_runnable(
-    display_summary: String,
+    // The display summary doubles as the approval's `action` text, so it
+    // cannot be blank (ADR-012 decision 2).
+    display_summary: crate::session::approval_payload::NonEmptyString,
     f: impl FnOnce() -> ToolResult + Send + 'static,
 ) -> EngineResult<ToolExecution> {
     let plan = ExecutionPlan {
@@ -174,14 +176,16 @@ impl Tool for CollaborationStartTool {
         // these names).
         let agents: Vec<String> = mode.roles.iter().map(|role| role.name.clone()).collect();
         let manager = Arc::clone(&self.manager);
-        make_runnable("collaboration.start".into(), move || {
-            match manager.start(mode, task) {
+        make_runnable(
+            crate::session::approval_payload::NonEmptyString::new("collaboration.start")
+                .expect("literal summary is non-empty"),
+            move || match manager.start(mode, task) {
                 Ok(session_id) => ToolResult::success(
                     json!({ "session_id": session_id, "agents": agents }).to_string(),
                 ),
                 Err(error) => ToolResult::error(error.to_string()),
-            }
-        })
+            },
+        )
     }
 }
 
@@ -376,12 +380,14 @@ impl Tool for CollaborationSendMessageTool {
             Err(e) => return err_result(format!("invalid agent message: {e}")),
         };
         let manager = Arc::clone(&self.manager);
-        make_runnable("collaboration.send_message".into(), move || {
-            match manager.send_message(session_id, message) {
+        make_runnable(
+            crate::session::approval_payload::NonEmptyString::new("collaboration.send_message")
+                .expect("literal summary is non-empty"),
+            move || match manager.send_message(session_id, message) {
                 Ok(()) => ToolResult::success("message sent"),
                 Err(e) => ToolResult::error(e.to_string()),
-            }
-        })
+            },
+        )
     }
 }
 
@@ -426,14 +432,16 @@ impl Tool for CollaborationGetMessagesTool {
             Err(e) => return e,
         };
         let manager = Arc::clone(&self.manager);
-        make_runnable("collaboration.get_messages".into(), move || {
-            match manager.messages(session_id) {
+        make_runnable(
+            crate::session::approval_payload::NonEmptyString::new("collaboration.get_messages")
+                .expect("literal summary is non-empty"),
+            move || match manager.messages(session_id) {
                 Ok(msgs) => ToolResult::success(
                     serde_json::to_string(&msgs).unwrap_or_else(|_| "[]".into()),
                 ),
                 Err(e) => ToolResult::error(e.to_string()),
-            }
-        })
+            },
+        )
     }
 }
 
@@ -479,14 +487,16 @@ impl Tool for CollaborationGetStateTool {
             Err(e) => return e,
         };
         let manager = Arc::clone(&self.manager);
-        make_runnable("collaboration.get_state".into(), move || {
-            match manager.state(session_id) {
+        make_runnable(
+            crate::session::approval_payload::NonEmptyString::new("collaboration.get_state")
+                .expect("literal summary is non-empty"),
+            move || match manager.state(session_id) {
                 Ok(state) => ToolResult::success(
                     serde_json::to_string(&state).unwrap_or_else(|_| "{}".into()),
                 ),
                 Err(e) => ToolResult::error(e.to_string()),
-            }
-        })
+            },
+        )
     }
 }
 
@@ -542,12 +552,14 @@ impl Tool for CollaborationInterveneTool {
             None => return err_result("CollaborationIntervene requires a 'directive'"),
         };
         let manager = Arc::clone(&self.manager);
-        make_runnable("collaboration.intervene".into(), move || {
-            match manager.intervene(session_id, &target, &directive) {
+        make_runnable(
+            crate::session::approval_payload::NonEmptyString::new("collaboration.intervene")
+                .expect("literal summary is non-empty"),
+            move || match manager.intervene(session_id, &target, &directive) {
                 Ok(()) => ToolResult::success("intervention directive delivered"),
                 Err(e) => ToolResult::error(e.to_string()),
-            }
-        })
+            },
+        )
     }
 }
 
@@ -613,14 +625,16 @@ impl Tool for CollaborationEscalateTool {
             })
             .unwrap_or_default();
         let manager = Arc::clone(&self.manager);
-        make_runnable("collaboration.escalate".into(), move || {
-            match manager.escalate_conflict(session_id, &from, &description, &parties) {
+        make_runnable(
+            crate::session::approval_payload::NonEmptyString::new("collaboration.escalate")
+                .expect("literal summary is non-empty"),
+            move || match manager.escalate_conflict(session_id, &from, &description, &parties) {
                 Ok(()) => {
                     ToolResult::success("conflict escalated — collaboration paused for arbitration")
                 }
                 Err(e) => ToolResult::error(e.to_string()),
-            }
-        })
+            },
+        )
     }
 }
 
@@ -666,11 +680,13 @@ impl Tool for CollaborationTerminateTool {
             Err(e) => return e,
         };
         let manager = Arc::clone(&self.manager);
-        make_runnable("collaboration.terminate".into(), move || {
-            match manager.terminate(session_id) {
+        make_runnable(
+            crate::session::approval_payload::NonEmptyString::new("collaboration.terminate")
+                .expect("literal summary is non-empty"),
+            move || match manager.terminate(session_id) {
                 Ok(()) => ToolResult::success("collaboration session terminated"),
                 Err(e) => ToolResult::error(e.to_string()),
-            }
-        })
+            },
+        )
     }
 }

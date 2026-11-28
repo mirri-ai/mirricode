@@ -91,7 +91,12 @@ impl Tool for SelectToolsTool {
         }
 
         let tool_select = Arc::clone(&self.tool_select);
-        let display_summary = format!("Loading tools: {}", names.join(", "));
+        // The literal prefix guarantees non-empty content.
+        let display_summary = crate::session::approval_payload::NonEmptyString::new(format!(
+            "Loading tools: {}",
+            names.join(", ")
+        ))
+        .expect("summary carries a literal prefix");
         let execution_plan = ExecutionPlan {
             accesses: Vec::new(),
             display: ToolInputDisplay::Generic {

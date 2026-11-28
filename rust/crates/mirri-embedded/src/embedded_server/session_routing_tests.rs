@@ -131,6 +131,7 @@ async fn create_session_on_second_workspace(
                 cache_root_id: None,
                 custom: None,
                 last_used_at: None,
+                halted: false,
             },
             SessionScopeConfig::default(),
         )
@@ -357,6 +358,7 @@ async fn should_reconcile_the_index_across_both_workspaces_buckets() {
         cache_root_id: None,
         custom: None,
         last_used_at: None,
+        halted: false,
     };
     let default_session = server
         .session_manager()
@@ -1469,8 +1471,8 @@ async fn should_migrate_a_v0_session_index_database_when_the_engine_boots_on_an_
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("user_version reads");
     assert_eq!(
-        version, 4,
-        "the v0 database was migrated fully in place (v0→v1→v2→v3→v4)"
+        version, 5,
+        "the v0 database was migrated fully in place (v0→v1→v2→v3→v4→v5)"
     );
 }
 
@@ -1828,6 +1830,7 @@ async fn should_converge_forked_alias_buckets_when_history_was_split_across_spel
         cache_root_id: None,
         custom: None,
         last_used_at: None,
+        halted: false,
     };
     let default_session = server
         .session_manager()
@@ -1963,6 +1966,7 @@ async fn should_keep_posix_case_and_tilde_spellings_in_separate_scopes_when_they
                 cache_root_id: None,
                 custom: None,
                 last_used_at: None,
+                halted: false,
             },
             SessionScopeConfig::default(),
         )

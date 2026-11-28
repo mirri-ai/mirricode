@@ -240,8 +240,9 @@ impl InteractionKernel {
             // would over-approve every later read).
             if decision == "approved"
                 && let Some(snapshot) = self.approval_gate.snapshot(request_id)
-                && let Some(dir) = snapshot.grant_dir
+                && let Some(dir) = snapshot.payload.grant_dir.clone()
             {
+                let dir = std::path::PathBuf::from(dir);
                 match scope {
                     Some("session") | Some("persist") => {
                         if let Some(sink) = &self.grant_sink {
@@ -293,32 +294,46 @@ impl InteractionKernel {
 }
 
 /// One klient `approvalRequest` row for a pending approval snapshot.
+///
+/// Key renaming for the klient wire, values from the single payload
+/// (ADR-012): the row starts as the [`ApprovalPayload`] serialization and is
+/// renamed — never re-assembled field by field. Binding key map:
+///
+/// ```text
+/// | payload key     | klient row key       |
+/// |-----------------|----------------------|
+/// | `tool_name`     | `toolName`           |
+/// | `agent_id`      | `agentId`            |
+/// | `turn_id`       | `turnId`             |
+/// | `tool_call_id`  | `toolCallId`         |
+/// | `approval_rule` | `approvalRule`       |
+/// | `grant_dir`     | `grant: { dir }` (nested — old klient shape) |
+/// | anything else (`action`, `display`, `hint`, …) | unchanged |
+/// ```
+///
+/// `id` is the request id the caller injected; `reason` stays off the row
+/// (internal policy telemetry, same posture as the event projection).
 fn approval_request_row(id: Uuid, snapshot: &ApprovalSnapshot) -> Value {
-    let mut row = json!({
-        "id": id.to_string(),
-        "toolName": snapshot.tool_name,
-        "action": snapshot.action,
-        "display": snapshot.display,
-    });
-    if !snapshot.agent_id.is_nil() {
-        row["agentId"] = json!(snapshot.agent_id.to_string());
+    let mut row = serde_json::to_value(&snapshot.payload).expect("payload serializes");
+    let obj = row.as_object_mut().expect("payload is an object");
+    for (from, to) in [
+        ("tool_name", "toolName"),
+        ("agent_id", "agentId"),
+        ("turn_id", "turnId"),
+        ("tool_call_id", "toolCallId"),
+        ("approval_rule", "approvalRule"),
+    ] {
+        if let Some(value) = obj.remove(from) {
+            obj.insert(to.to_string(), value);
+        }
     }
-    if let Some(turn_id) = snapshot.turn_id {
-        row["turnId"] = json!(turn_id);
+    obj.remove("reason");
+    // The grantable directory (plan D3) keeps the nested `grant: { dir }`
+    // object its klient consumers read.
+    if let Some(dir) = obj.remove("grant_dir") {
+        obj.insert("grant".to_string(), json!({ "dir": dir }));
     }
-    if let Some(tool_call_id) = &snapshot.tool_call_id {
-        row["toolCallId"] = json!(tool_call_id);
-    }
-    // The engine approval-rule facet the call was gated on (B9): present
-    // only when the tool reported one — the klient field is optional.
-    if let Some(approval_rule) = &snapshot.approval_rule {
-        row["approvalRule"] = json!(approval_rule);
-    }
-    // The grantable directory (plan D3): present only when the ask carries
-    // one — the klient shows a once/session/persist grant choice for it.
-    if let Some(grant_dir) = &snapshot.grant_dir {
-        row["grant"] = json!({ "dir": grant_dir });
-    }
+    obj.insert("id".to_string(), json!(id.to_string()));
     row
 }
 
@@ -376,7 +391,7 @@ impl InteractionOrigin for ApprovalSnapshot {
         self.agent_id
     }
     fn interaction_turn_id(&self) -> Option<u64> {
-        self.turn_id
+        self.payload.turn_id
     }
     fn interaction_created_at(&self) -> u64 {
         self.created_at
@@ -425,23 +440,33 @@ fn klient_question_items(questions: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::approval_payload::NonEmptyString;
     use crate::session::gates::now_ms;
+    use crate::session::gates::test_support;
     use std::sync::Arc;
+
+    /// The display the interaction tests use where the content is not under
+    /// test — a Generic ask.
+    fn bare_display() -> crate::tool::ToolInputDisplay {
+        crate::tool::ToolInputDisplay::Generic {
+            summary: NonEmptyString::new("echo hi").unwrap(),
+        }
+    }
 
     fn kernel_with_pending() -> (InteractionKernel, Uuid, Uuid) {
         let approval_gate = Arc::new(ApprovalGate::new(false));
         let question_gate = Arc::new(QuestionGate::new());
-        let (approval_id, _rx) = approval_gate.register(ApprovalSnapshot {
-            tool_name: "Bash".to_string(),
-            action: "execute Bash".to_string(),
-            display: json!({ "summary": "echo hi" }),
-            agent_id: Uuid::nil(),
-            turn_id: Some(3),
-            tool_call_id: Some("call_a".to_string()),
-            created_at: 1_000,
-            approval_rule: None,
-            grant_dir: None,
-        });
+        let mut snapshot = test_support::approval_snapshot(
+            "Bash",
+            crate::tool::ToolInputDisplay::Generic {
+                summary: NonEmptyString::new("echo hi").unwrap(),
+            },
+            Uuid::nil(),
+            1_000,
+        );
+        snapshot.payload.turn_id = Some(3);
+        snapshot.payload.tool_call_id = Some("call_a".to_string());
+        let (approval_id, _rx) = approval_gate.register(snapshot);
         let (question_id, _rx) = question_gate.register(QuestionSnapshot {
             questions: json!([{
                 "question": "Which?",
@@ -460,23 +485,79 @@ mod tests {
         )
     }
 
+    /// Given a pending approval carrying every payload facet, when the
+    /// klient row is projected, then the row is the payload's serialization
+    /// under the binding key map: camelCase names for the old keys,
+    /// `grant_dir` wrapped back into the nested `grant: {dir}`, `hint`
+    /// passed through as-is, `id` injected, and `reason` kept off the row.
+    #[test]
+    fn should_rename_the_payload_into_the_klient_row_keys_when_a_pending_approval_is_listed() {
+        use crate::session::approval_payload::ApprovalHint;
+
+        let gate = Arc::new(ApprovalGate::new(false));
+        let mut snapshot =
+            test_support::approval_snapshot("Bash", bare_display(), Uuid::nil(), 1_000);
+        snapshot.payload.turn_id = Some(3);
+        snapshot.payload.tool_call_id = Some("call_a".to_string());
+        snapshot.payload.approval_rule = Some("Bash".to_string());
+        snapshot.payload.grant_dir = Some("/outside".to_string());
+        snapshot.payload.hint = Some(ApprovalHint::ResolvedFact {
+            text: NonEmptyString::new("resolves to 127.0.0.1").unwrap(),
+        });
+        snapshot.payload.reason = Some("approval_policy_fallback".to_string());
+        let (id, _rx) = gate.register(snapshot);
+        let kernel = InteractionKernel::new(gate, Arc::new(QuestionGate::new()));
+
+        let rows = kernel.approval_list_pending();
+        let row = &rows[0];
+
+        assert_eq!(row["id"], json!(id.to_string()));
+        assert_eq!(row["toolName"], json!("Bash"));
+        assert_eq!(row["action"], json!("execute Bash"));
+        assert_eq!(
+            row["display"],
+            json!({ "kind": "generic", "summary": "echo hi" })
+        );
+        assert_eq!(row["turnId"], json!(3));
+        assert_eq!(row["toolCallId"], json!("call_a"));
+        assert_eq!(row["approvalRule"], json!("Bash"));
+        assert_eq!(
+            row["grant"],
+            json!({ "dir": "/outside" }),
+            "grant_dir keeps the nested klient shape"
+        );
+        assert_eq!(
+            row["hint"],
+            json!({ "kind": "resolved_fact", "text": "resolves to 127.0.0.1" }),
+            "the hint passes through verbatim"
+        );
+        for stale in [
+            "tool_name",
+            "tool_call_id",
+            "turn_id",
+            "approval_rule",
+            "grant_dir",
+            "reason",
+        ] {
+            assert!(
+                row.get(stale).is_none(),
+                "payload key {stale} must be renamed or dropped: {row}"
+            );
+        }
+    }
+
     /// Given a pending approval registered with an approval rule facet, when
     /// the klient rows are projected, then both the approvalRequest row and
     /// the interaction payload carry the facet under `approvalRule`.
     #[test]
     fn should_expose_approval_rule_on_pending_rows_when_snapshot_carries_one() {
         let gate = Arc::new(ApprovalGate::new(false));
-        let (id, _rx) = gate.register(ApprovalSnapshot {
-            tool_name: "Bash".to_string(),
-            action: "execute Bash".to_string(),
-            display: json!({}),
-            agent_id: Uuid::nil(),
-            turn_id: Some(3),
-            tool_call_id: Some("call_a".to_string()),
-            created_at: 1_000,
-            approval_rule: Some("Bash".to_string()),
-            grant_dir: None,
-        });
+        let mut snapshot =
+            test_support::approval_snapshot("Bash", bare_display(), Uuid::nil(), 1_000);
+        snapshot.payload.turn_id = Some(3);
+        snapshot.payload.tool_call_id = Some("call_a".to_string());
+        snapshot.payload.approval_rule = Some("Bash".to_string());
+        let (id, _rx) = gate.register(snapshot);
         let kernel = InteractionKernel::new(gate, Arc::new(QuestionGate::new()));
 
         let rows = kernel.approval_list_pending();
@@ -487,17 +568,11 @@ mod tests {
         // And a snapshot without the facet omits the field entirely (the
         // klient type is optional; absent ≠ empty).
         let bare_gate = Arc::new(ApprovalGate::new(false));
-        let (bare_id, _rx) = bare_gate.register(ApprovalSnapshot {
-            tool_name: "Bash".to_string(),
-            action: "execute Bash".to_string(),
-            display: json!({}),
-            agent_id: Uuid::nil(),
-            turn_id: Some(3),
-            tool_call_id: Some("call_b".to_string()),
-            created_at: 1_000,
-            approval_rule: None,
-            grant_dir: None,
-        });
+        let mut bare_snapshot =
+            test_support::approval_snapshot("Bash", bare_display(), Uuid::nil(), 1_000);
+        bare_snapshot.payload.turn_id = Some(3);
+        bare_snapshot.payload.tool_call_id = Some("call_b".to_string());
+        let (bare_id, _rx) = bare_gate.register(bare_snapshot);
         let bare_kernel = InteractionKernel::new(bare_gate, Arc::new(QuestionGate::new()));
         let bare_rows = bare_kernel.approval_list_pending();
         assert!(
@@ -622,16 +697,12 @@ mod tests {
         let approval_gate = Arc::new(ApprovalGate::new(false));
         let question_gate = Arc::new(QuestionGate::new());
         let kernel = InteractionKernel::new(Arc::clone(&approval_gate), Arc::clone(&question_gate));
-        let (request_id, receiver) = approval_gate.register(ApprovalSnapshot {
-            tool_name: "Bash".to_string(),
-            action: "execute Bash".to_string(),
-            display: json!({}),
-            agent_id: Uuid::nil(),
-            turn_id: None,
-            tool_call_id: Some("c1".to_string()),
-            created_at: now_ms(),
-            approval_rule: Some("Bash".to_string()),
-            grant_dir: None,
+        let (request_id, receiver) = approval_gate.register({
+            let mut snapshot =
+                test_support::approval_snapshot("Bash", bare_display(), Uuid::nil(), now_ms());
+            snapshot.payload.tool_call_id = Some("c1".to_string());
+            snapshot.payload.approval_rule = Some("Bash".to_string());
+            snapshot
         });
 
         // When the response carries the session scope
@@ -644,25 +715,26 @@ mod tests {
 
         // Then the awaiting side receives the session-scoped approval
         let decision = receiver.await.expect("the receiver resolves");
-        assert!(matches!(decision, ApprovalDecision::ApprovedForSession { label: None }));
+        assert!(matches!(
+            decision,
+            ApprovalDecision::ApprovedForSession { label: None }
+        ));
 
         // And a scope-less approval still resolves to the plain variant
-        let (request_id2, receiver2) = approval_gate.register(ApprovalSnapshot {
-            tool_name: "Bash".to_string(),
-            action: "execute Bash".to_string(),
-            display: json!({}),
-            agent_id: Uuid::nil(),
-            turn_id: None,
-            tool_call_id: Some("c2".to_string()),
-            created_at: now_ms(),
-            approval_rule: None,
-            grant_dir: None,
+        let (request_id2, receiver2) = approval_gate.register({
+            let mut snapshot =
+                test_support::approval_snapshot("Bash", bare_display(), Uuid::nil(), now_ms());
+            snapshot.payload.tool_call_id = Some("c2".to_string());
+            snapshot
         });
         kernel
             .respond(&request_id2.to_string(), json!({ "decision": "approved" }))
             .expect("the approval resolves");
         let decision2 = receiver2.await.expect("the receiver resolves");
-        assert!(matches!(decision2, ApprovalDecision::Approved { label: None }));
+        assert!(matches!(
+            decision2,
+            ApprovalDecision::Approved { label: None }
+        ));
     }
 
     /// A test grant sink that records every `(dir, persist)` application.
@@ -697,16 +769,13 @@ mod tests {
         let kernel = InteractionKernel::new(Arc::clone(&approval_gate), Arc::clone(&question_gate))
             .with_grant_sink(Some(Arc::clone(&sink) as Arc<dyn AdditionalDirGrantSink>));
         let granted_dir = std::path::PathBuf::from("/tmp/outside-granted-dir");
-        let (request_id, receiver) = approval_gate.register(ApprovalSnapshot {
-            tool_name: "Read".to_string(),
-            action: "execute Read".to_string(),
-            display: json!({}),
-            agent_id: Uuid::nil(),
-            turn_id: None,
-            tool_call_id: Some("call_read".to_string()),
-            created_at: now_ms(),
-            approval_rule: Some("Read".to_string()),
-            grant_dir: Some(granted_dir.clone()),
+        let (request_id, receiver) = approval_gate.register({
+            let mut snapshot =
+                test_support::approval_snapshot("Read", bare_display(), Uuid::nil(), now_ms());
+            snapshot.payload.tool_call_id = Some("call_read".to_string());
+            snapshot.payload.approval_rule = Some("Read".to_string());
+            snapshot.payload.grant_dir = Some(granted_dir.display().to_string());
+            snapshot
         });
         (kernel, request_id, receiver, sink, granted_dir)
     }
@@ -762,7 +831,10 @@ mod tests {
             "persist scope must apply the dir grant with persist=true"
         );
         let decision = receiver.await.expect("the receiver resolves");
-        assert!(matches!(decision, ApprovalDecision::Approved { label: None }));
+        assert!(matches!(
+            decision,
+            ApprovalDecision::Approved { label: None }
+        ));
     }
 
     /// Given a grant-carrying pending approval, when `interaction.respond`
@@ -785,7 +857,10 @@ mod tests {
             "a once-scope approval must not apply any grant"
         );
         let decision = receiver.await.expect("the receiver resolves");
-        assert!(matches!(decision, ApprovalDecision::Approved { label: None }));
+        assert!(matches!(
+            decision,
+            ApprovalDecision::Approved { label: None }
+        ));
     }
 
     /// Given a grant-carrying pending approval, when `interaction.respond`

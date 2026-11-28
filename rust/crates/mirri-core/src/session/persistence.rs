@@ -243,6 +243,10 @@ impl From<PersistedSessionMetadata> for SessionMetadata {
                 _ => None,
             }),
             last_used_at: persisted.last_used_at,
+            // The halt flag is not part of the `state.json` schema (it is
+            // the metadata row's column, seeded onto the scope at resume) —
+            // a legacy `state.json` load always starts un-halted.
+            halted: false,
         }
     }
 }
@@ -1643,6 +1647,7 @@ mod tests {
             cache_root_id: None,
             custom: None,
             last_used_at: None,
+            halted: false,
         };
 
         persistence

@@ -125,6 +125,30 @@ pub async fn run_turn(
             });
         }
 
+        // --- (A3) Session-halt hard gate (turn-cancellation-and-halt §5) ---
+        // The inner layer: even a path that slipped past the driver-side
+        // gates (a future integration, a race, a bug) is refused HERE — no
+        // next LLM call for a halted session. Closes like a user abort
+        // (append-only closure, TurnStopReason::Aborted). `None` (every
+        // user dispatch path) is a no-op: the revive-at-entry semantics
+        // already cleared the flag for those turns.
+        if let Some(halted) = config.session_halted.as_deref()
+            && halted()
+        {
+            tracing::debug!(
+                turn_id = %config.turn_id,
+                step = steps,
+                "session halted between steps; aborting before the next LLM request"
+            );
+            close_interrupted_turn(&memory, wire_recorder).await;
+            emit_turn_interrupted(live_callback, "aborted", steps, None, None);
+            return Ok(TurnResult {
+                stop_reason: TurnStopReason::Aborted,
+                steps,
+                usage: total_usage,
+            });
+        }
+
         // --- (B) Max steps check ---
         if let Some(max_steps) = config.max_steps
             && max_steps > 0

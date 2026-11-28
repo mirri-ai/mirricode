@@ -919,6 +919,7 @@ mod tests {
                 pin_color: None,
                 last_used_at: None,
                 pre_compressed_size: None,
+                halted: false,
             })
             .expect("upsert the row");
         drop(index);

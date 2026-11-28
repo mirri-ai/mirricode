@@ -436,6 +436,8 @@ impl EmbeddedServer {
             cache_root_id: None,
             custom: None,
             last_used_at: None,
+            // A freshly created session starts un-halted.
+            halted: false,
         };
         // B1 T4: the session's task-lifecycle knobs (capacity, kill grace,
         // keep-alive, subagent timeout) come from the typed [task] /
@@ -954,10 +956,12 @@ impl EmbeddedServer {
                     cwd: None,
                     last_prompt: None,
                     // The disk-scan fallback has no row to overlay — the
-                    // merged-with-index path owns the pin trio.
+                    // merged-with-index path owns the pin trio and the
+                    // halt flag.
                     pinned: false,
                     pinned_at: None,
                     pin_color: None,
+                    halted: false,
                 });
             }
             entries.sort_by(|a, b| {
@@ -1059,6 +1063,13 @@ impl EmbeddedServer {
                 at.to_rfc3339_opts(chrono::SecondsFormat::Secs, false)
             });
             view.pin_color = entry.pin_color.clone();
+            // The halt flag's overlay — the restart carrier for a
+            // persisted-only row (the live view above already read the
+            // scope's flag, which is authoritative while the session is
+            // resident; the merged entry read the row through the same
+            // index, so the assignment is idempotent for a live row whose
+            // writes landed).
+            view.halted = entry.halted;
             // The interrupted-task recovery badge override (spec §2.1
             // interception point ① / §2.2's OR-merge): an unsettled,
             // unexpired entry in the in-process recovery list rewrites
@@ -1316,6 +1327,12 @@ impl EmbeddedServer {
             "createdAt": created_ms,
             "updatedAt": updated_ms,
             "archived": metadata.archived,
+            // The halt flag (turn-cancellation-and-halt §5): a resumed
+            // session's scope was backfilled from its metadata row before
+            // the replay, so this is the live truth a client landing on a
+            // stopped session needs — the same `halted` the session view
+            // rows carry.
+            "halted": session.is_halted(),
             "sessionMetadata": {
                 "createdAt": metadata.created_at.to_rfc3339(),
                 "updatedAt": metadata.updated_at.to_rfc3339(),
@@ -1769,6 +1786,20 @@ impl EmbeddedServer {
             artifacts.event_bus.publish(SessionEvent::SessionResumed {
                 session_id: uuid_from_id(&params.session_id),
             });
+        }
+        // A restored session's halt flag was backfilled from its metadata
+        // row by the manager before the replay (turn-cancellation-and-halt
+        // §5). Connected UIs only learn a session is halted from this
+        // patch channel, so a halted restore announces it once — the
+        // un-halted case stays quiet (the common path emits no noise).
+        if session.is_halted() {
+            self.publish_session_event(
+                &params.session_id,
+                SessionEvent::SessionMetaUpdated {
+                    title: None,
+                    patch: Some(json!({ "halted": true })),
+                },
+            );
         }
 
         // The v1 resume contract: the full `ResumedSessionSummary` body
@@ -2408,6 +2439,9 @@ impl EmbeddedServer {
                 .and_then(serde_json::Value::as_object)
                 .cloned(),
             last_used_at: None,
+            // A fork starts a new conversation: it never inherits the
+            // source's halt.
+            halted: false,
         };
         // The fork lands in the SOURCE session's workspace (W3): the new
         // session's persistence bucket and sandbox root follow the source.
@@ -3042,6 +3076,9 @@ impl EmbeddedServer {
             cache_root_id: None,
             custom: None,
             last_used_at: None,
+            // A new child starts a new conversation: it never inherits the
+            // source's halt.
+            halted: false,
         };
         // The fork lands in the SOURCE session's workspace (W3): the new
         // session's persistence bucket and sandbox root follow the source.
@@ -5740,8 +5777,14 @@ impl EmbeddedServer {
         // `not_found` (empty + no turn id → idempotent Ok), so the `?`
         // cannot leave a partially-applied goal state here.
         if goal.get().is_some() {
-            self.cancel_in_flight_turns(&params.session_id, None, "the user via goal.pause")
-                .await?;
+            self.cancel_in_flight_turns(
+                &params.session_id,
+                None,
+                "the user via goal.pause",
+                false,
+                true,
+            )
+            .await?;
         }
         if result.is_null() { ack() } else { Ok(result) }
     }
@@ -5755,6 +5798,11 @@ impl EmbeddedServer {
             .await
             .map_err(|_| not_found(format!("session not found: {}", params.session_id)))?;
         let goal = session.goal();
+        // Resume is a revive entry (turn-cancellation-and-halt §5): a user
+        // resuming the goal wants the continuation loop to run again, so
+        // the halt a pause/cancel set is cleared BEFORE the goal status
+        // write — the very state change this call announces.
+        self.resume_session_from_halt(&params.session_id).await;
         if goal.get().is_some() {
             // Write-before-mutate: the goal.update op lands before the
             // in-memory status change.
@@ -5860,8 +5908,14 @@ impl EmbeddedServer {
         // Infallible from this path: `turn_id: None` can never produce
         // `not_found`, so the `?` cannot leave a partially-applied goal
         // state here.
-        self.cancel_in_flight_turns(&params.session_id, None, "the user via goal.cancel")
-            .await?;
+        self.cancel_in_flight_turns(
+            &params.session_id,
+            None,
+            "the user via goal.cancel",
+            false,
+            true,
+        )
+        .await?;
         match goal.get() {
             Some(current) => Ok(goal_snapshot_json(&current, &goal)),
             None => ack(),

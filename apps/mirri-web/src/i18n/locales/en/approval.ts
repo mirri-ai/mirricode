@@ -15,6 +15,7 @@ export default {
   },
   genericTool: 'Tool: {tool}',
   genericRaw: 'Raw request payload',
+  incomplete: 'This request carried no details to show — only the tool name is known.',
   subagentBadge: 'sub agent · {name}',
   required: 'APPROVAL REQUIRED',
   danger: 'Danger: {detail}',

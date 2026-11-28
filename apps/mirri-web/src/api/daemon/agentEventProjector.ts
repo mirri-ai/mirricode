@@ -1331,6 +1331,7 @@ export function createAgentProjector(): AgentProjector {
           pinned?: boolean;
           pinnedAt?: string;
           pinColor?: 'red' | 'orange' | 'yellow' | 'green' | 'blue' | 'purple' | 'gray';
+          halted?: boolean;
         } = {};
         if (typeof title === 'string' && title.length > 0) patch.title = title;
         if (typeof lastPrompt === 'string') patch.lastPrompt = lastPrompt;
@@ -1342,10 +1343,14 @@ export function createAgentProjector(): AgentProjector {
           patch.pinnedAt = p.patch.pinnedAt ?? undefined;
           patch.pinColor = p.patch.pinColor ?? undefined;
         }
+        // The halt flag (turn-cancellation-and-halt): the engine announces a
+        // user stop and the revive on this same channel.
+        if (typeof p?.patch?.halted === 'boolean') patch.halted = p.patch.halted;
         if (
           patch.title !== undefined ||
           patch.lastPrompt !== undefined ||
-          patch.pinned !== undefined
+          patch.pinned !== undefined ||
+          patch.halted !== undefined
         ) {
           out.push({ type: 'sessionMetaUpdated', sessionId, ...patch });
         }

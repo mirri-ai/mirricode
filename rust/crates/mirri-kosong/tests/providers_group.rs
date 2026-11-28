@@ -3085,19 +3085,18 @@ mod tls_smoke {
 //! Run locally with:
 //!
 //! ```sh
-//! cargo test -p mirri-kosong --test tls_smoke -- --ignored
+//! cargo test -p mirri-kosong --test providers_group tls_smoke -- --ignored
 //! ```
 
 #[test]
 fn should_not_have_openssl_in_the_resolved_workspace_lockfile() {
-    let lock_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock");
-    let lock = std::fs::read_to_string(&lock_path)
-        .expect("workspace Cargo.lock should be readable from mirri-kosong");
+    // Resolved relative to this file (`tests/` → workspace root `rust/`).
+    const LOCK: &str = include_str!("../../../Cargo.lock");
 
     assert!(
-        !lock.contains("name = \"openssl-sys\""),
+        !LOCK.contains("name = \"openssl-sys\""),
         "openssl-sys found in workspace Cargo.lock — the HTTP stack must stay on rustls \
-         (check the reqwest features in the workspace Cargo.toml)"
+         (check the reqwest features in rust/Cargo.toml)"
     );
 }
 
