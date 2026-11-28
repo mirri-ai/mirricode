@@ -40,7 +40,7 @@
 //! corresponding receiver.
 
 use std::collections::{HashMap, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -49,6 +49,7 @@ use serde_json::{Value, json};
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
+use super::approval_payload::{ApprovalPayload, NonEmptyString};
 use super::events::{EventBus, SessionEvent};
 
 /// Current wall-clock time in milliseconds since the Unix epoch (the
@@ -168,36 +169,23 @@ impl ApprovalDecision {
 /// The payload snapshot of one pending approval request — everything
 /// `approval.listPending` (and the interaction kernel's approval rows)
 /// needs to present the request, captured at registration time.
+///
+/// The content rides one [`ApprovalPayload`] — the single source of truth
+/// every delivery line carries (ADR-012) — while the attribution the read
+/// faces still read (`agent_id` / `created_at`) stays beside it as
+/// registered-row metadata.
 #[derive(Debug, Clone)]
 pub struct ApprovalSnapshot {
-    /// The tool whose execution needs approval.
-    pub tool_name: String,
-    /// The action being approved (e.g. `"execute Bash"`).
-    pub action: String,
-    /// The tool input's display value (the protocol `ToolInputDisplay`
-    /// union; crosses the wire uninspected).
-    pub display: Value,
+    /// The full decision content (ADR-012) — the same value the broadcast
+    /// event carries.
+    pub payload: ApprovalPayload,
     /// The requesting agent's uuid, or `Uuid::nil()` when unknown (the main
     /// agent's flow carries no identity). A subagent flow's id is the uuid
     /// part of its `agent-<uuid>` string id — round-trippable back to the
     /// full id by consumers that know the session roster (supervision B1).
     pub agent_id: Uuid,
-    /// The engine turn that asked, when known.
-    pub turn_id: Option<u64>,
-    /// The tool call the approval gates, when known.
-    pub tool_call_id: Option<String>,
     /// Milliseconds since the Unix epoch when the request registered.
     pub created_at: u64,
-    /// The engine approval-rule facet the call was gated on (e.g. `"Bash"`),
-    /// when the tool reported one — the pattern a "always allow" upgrade or
-    /// a session-scoped approval memorizes. `None` = the ask carries no
-    /// facet (the klient field is optional and omitted).
-    pub approval_rule: Option<String>,
-    /// The directory this ask offers for once/session/persist granting
-    /// (plan D3): the `WorkspaceBoundaryPolicy` names the path a user may
-    /// grant into the sandbox. `None` = the ask is a plain tool approval
-    /// with no directory grant attached.
-    pub grant_dir: Option<PathBuf>,
 }
 
 /// Applies an approved directory grant into a session's sandbox (plan D3).
@@ -331,16 +319,29 @@ impl ApprovalGate {
         } else {
             args_summary.to_string()
         };
+        // `summary` is non-blank by the branch above (an empty summary
+        // becomes `execute <tool>`), so the fallback only guards the
+        // impossible whitespace-only-but-untrimmed case.
+        let summary_text = NonEmptyString::new(summary).unwrap_or_else(|| {
+            NonEmptyString::new(tool_name.to_string()).expect("tool name is non-empty")
+        });
         let snapshot = ApprovalSnapshot {
-            tool_name: tool_name.to_string(),
-            action: summary.clone(),
-            display: json!({ "kind": "generic", "summary": summary }),
+            payload: ApprovalPayload {
+                tool_name: tool_name.to_string(),
+                action: summary_text.clone(),
+                display: crate::tool::ToolInputDisplay::Generic {
+                    summary: summary_text,
+                },
+                hint: None,
+                reason: None,
+                approval_rule: None,
+                grant_dir: None,
+                agent_id: None,
+                turn_id: None,
+                tool_call_id: None,
+            },
             agent_id,
-            turn_id: None,
-            tool_call_id: None,
             created_at: now_ms(),
-            approval_rule: None,
-            grant_dir: None,
         };
         let (request_id, receiver) = self.register(snapshot);
 
@@ -394,7 +395,7 @@ impl ApprovalGate {
     ) -> (Uuid, oneshot::Receiver<ApprovalDecision>) {
         let request_id = Uuid::new_v4();
         let (sender, receiver) = oneshot::channel();
-        let (tool_name, agent_id) = (snapshot.tool_name.clone(), snapshot.agent_id);
+        let (payload, agent_id) = (snapshot.payload.clone(), snapshot.agent_id);
         {
             let mut pending = self.pending.lock().expect("approval gate mutex poisoned");
             pending.insert(
@@ -410,12 +411,12 @@ impl ApprovalGate {
         if let Some(bus) = &self.event_bus {
             bus.publish(SessionEvent::ToolApprovalRequested {
                 agent_id,
-                tool_name: tool_name.clone(),
                 request_id,
+                payload,
             });
         }
 
-        tracing::debug!(request_id = %request_id, tool_name, "tool approval requested");
+        tracing::debug!(request_id = %request_id, "tool approval requested");
 
         (request_id, receiver)
     }
@@ -441,8 +442,7 @@ impl ApprovalGate {
                 self.resolved.record(request_id);
                 let approved = matches!(
                     decision,
-                    ApprovalDecision::Approved { .. }
-                        | ApprovalDecision::ApprovedForSession { .. }
+                    ApprovalDecision::Approved { .. } | ApprovalDecision::ApprovedForSession { .. }
                 );
                 if sender.send(decision.clone()).is_ok() {
                     if let Some(bus) = &self.event_bus {
@@ -892,8 +892,54 @@ pub fn question_texts(questions: &Value) -> Vec<String> {
 }
 
 #[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    /// A minimal pending-approval snapshot whose content is one
+    /// [`ApprovalPayload`] (the same value the broadcast event carries).
+    /// Shared by the gate and interaction-kernel tests so a snapshot-shape
+    /// change touches one construction.
+    pub(crate) fn approval_snapshot(
+        tool_name: &str,
+        display: crate::tool::ToolInputDisplay,
+        agent_id: Uuid,
+        created_at: u64,
+    ) -> ApprovalSnapshot {
+        ApprovalSnapshot {
+            payload: ApprovalPayload {
+                tool_name: tool_name.to_string(),
+                action: NonEmptyString::new(format!("execute {tool_name}")).unwrap(),
+                display,
+                hint: None,
+                reason: None,
+                approval_rule: None,
+                grant_dir: None,
+                agent_id: None,
+                turn_id: None,
+                tool_call_id: None,
+            },
+            agent_id,
+            created_at,
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A minimal pending-approval snapshot for gate tests: a Bash ask whose
+    /// attribution the caller overrides. The content is one
+    /// [`ApprovalPayload`] (the same value the broadcast event carries).
+    fn test_snapshot(tool_name: &str, agent_id: Uuid) -> ApprovalSnapshot {
+        let summary = NonEmptyString::new(format!("execute {tool_name}")).unwrap();
+        test_support::approval_snapshot(
+            tool_name,
+            crate::tool::ToolInputDisplay::Generic { summary },
+            agent_id,
+            now_ms(),
+        )
+    }
 
     #[tokio::test]
     async fn should_dismiss_pending_question_when_dismissing_known_request_id() {
@@ -1038,10 +1084,11 @@ mod tests {
         let pending = gate.list_pending();
         assert_eq!(pending.len(), 1);
         let (request_id, snapshot) = &pending[0];
-        let display = &snapshot.display;
-        assert_eq!(display["kind"], "generic");
-        assert!(!display["summary"].as_str().unwrap().is_empty());
-        assert_ne!(*display, json!({}));
+        let display = &snapshot.payload.display;
+        let crate::tool::ToolInputDisplay::Generic { summary } = display else {
+            panic!("the fallback display is Generic, got {display:?}");
+        };
+        assert!(!summary.as_str().is_empty());
         gate.resolve(*request_id, ApprovalDecision::Approved { label: None });
         let _ = asker.await;
     }
@@ -1052,28 +1099,8 @@ mod tests {
     fn should_record_resolved_ids_in_the_ring_when_approval_resolved() {
         // Given an approval gate with one pending and one resolved request
         let gate = ApprovalGate::new(false);
-        let (pending_id, _rx) = gate.register(ApprovalSnapshot {
-            tool_name: "Bash".to_string(),
-            action: "execute Bash".to_string(),
-            display: json!({}),
-            agent_id: Uuid::nil(),
-            turn_id: None,
-            tool_call_id: Some("c1".to_string()),
-            created_at: now_ms(),
-            approval_rule: None,
-            grant_dir: None,
-        });
-        let (resolved_id, _rx) = gate.register(ApprovalSnapshot {
-            tool_name: "Bash".to_string(),
-            action: "execute Bash".to_string(),
-            display: json!({}),
-            agent_id: Uuid::nil(),
-            turn_id: None,
-            tool_call_id: Some("c2".to_string()),
-            created_at: now_ms(),
-            approval_rule: None,
-            grant_dir: None,
-        });
+        let (pending_id, _rx) = gate.register(test_snapshot("Bash", Uuid::nil()));
+        let (resolved_id, _rx) = gate.register(test_snapshot("Bash", Uuid::nil()));
         assert!(gate.resolve(resolved_id, ApprovalDecision::Approved { label: None }));
 
         // When the ring is queried
@@ -1090,17 +1117,7 @@ mod tests {
     fn should_answer_false_when_resolving_a_withdrawn_request() {
         // Given a registered approval that the asker cancelled
         let gate = ApprovalGate::new(false);
-        let (request_id, _rx) = gate.register(ApprovalSnapshot {
-            tool_name: "Bash".to_string(),
-            action: "execute Bash".to_string(),
-            display: json!({}),
-            agent_id: Uuid::nil(),
-            turn_id: None,
-            tool_call_id: None,
-            created_at: now_ms(),
-            approval_rule: None,
-            grant_dir: None,
-        });
+        let (request_id, _rx) = gate.register(test_snapshot("Bash", Uuid::nil()));
         assert!(gate.withdraw(request_id));
 
         // When the decision arrives late through the other channel
@@ -1230,24 +1247,76 @@ mod tests {
     async fn should_deliver_session_scoped_variant_when_resolved_with_approved_for_session() {
         // Given an approval gate with one pending request
         let gate = ApprovalGate::new(false);
-        let (request_id, receiver) = gate.register(ApprovalSnapshot {
-            tool_name: "Bash".to_string(),
-            action: "execute Bash".to_string(),
-            display: json!({}),
-            agent_id: Uuid::nil(),
-            turn_id: None,
-            tool_call_id: Some("c1".to_string()),
-            created_at: now_ms(),
-            approval_rule: Some("Bash".to_string()),
-            grant_dir: None,
-        });
+        let mut snapshot = test_snapshot("Bash", Uuid::nil());
+        snapshot.payload.approval_rule = Some("Bash".to_string());
+        snapshot.payload.tool_call_id = Some("c1".to_string());
+        let (request_id, receiver) = gate.register(snapshot);
 
         // When the decision arrives with session scope
-        assert!(gate.resolve(request_id, ApprovalDecision::ApprovedForSession { label: None }));
+        assert!(gate.resolve(
+            request_id,
+            ApprovalDecision::ApprovedForSession { label: None }
+        ));
 
         // Then the awaiting side receives the session-scoped variant
         let decision = receiver.await.expect("the receiver resolves");
-        assert!(matches!(decision, ApprovalDecision::ApprovedForSession { label: None }));
+        assert!(matches!(
+            decision,
+            ApprovalDecision::ApprovedForSession { label: None }
+        ));
         assert!(gate.is_recently_resolved(request_id));
+    }
+
+    /// Given an approval registered on the gate, when the event publishes,
+    /// then the broadcast carries the full payload — renderable from the
+    /// event alone (SDR-009 / ADR-012).
+    #[test]
+    fn should_carry_the_full_payload_on_the_broadcast_event_when_an_approval_is_registered() {
+        use crate::session::approval_payload::NonEmptyString;
+        use crate::tool::ToolInputDisplay;
+
+        // Given a gate wired to a bus and a Bash ask with an approval-rule
+        // facet (the display carries the engine-completed cwd)
+        let bus = Arc::new(EventBus::new(16));
+        let mut bus_rx = bus.subscribe();
+        let gate = ApprovalGate::with_event_bus(false, Arc::clone(&bus));
+        let payload = ApprovalPayload {
+            tool_name: "Bash".to_string(),
+            action: NonEmptyString::new("run `cargo test -p mirri-core`").unwrap(),
+            display: ToolInputDisplay::Command {
+                command: "cargo test -p mirri-core".to_string(),
+                cwd: Some("/repo/rust".to_string()),
+                danger: None,
+            },
+            hint: None,
+            reason: None,
+            approval_rule: Some("Bash".to_string()),
+            grant_dir: None,
+            agent_id: None,
+            turn_id: Some(7),
+            tool_call_id: Some("call_payload".to_string()),
+        };
+        // Clone BEFORE the move — register consumes the payload.
+        let (request_id, _rx) = gate.register(ApprovalSnapshot {
+            payload: payload.clone(),
+            agent_id: Uuid::nil(),
+            created_at: now_ms(),
+        });
+
+        // When the registration publishes its event
+        let event = bus_rx.try_recv().expect("event published");
+
+        // Then the event carries the identical payload — self-sufficient
+        match event {
+            SessionEvent::ToolApprovalRequested {
+                request_id: event_id,
+                payload: event_payload,
+                ..
+            } => {
+                assert_eq!(event_id, request_id);
+                assert_eq!(event_payload, payload);
+            }
+            other => panic!("expected ToolApprovalRequested, got {other:?}"),
+        }
     }
 }

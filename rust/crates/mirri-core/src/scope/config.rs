@@ -645,6 +645,11 @@ pub struct SessionMetadata {
     /// `PersistedSessionMetadata` on-disk schema, which carries the
     /// field with its own `serde(default)`.)
     pub last_used_at: Option<DateTime<Utc>>,
+    /// Whether the session is halted — the user stopped it and has not
+    /// spoken since (turn-cancellation-and-halt §1.1). The persisted
+    /// carrier is the metadata row's `halted` column; a fresh session (and
+    /// a fork, which starts a new conversation) is never halted.
+    pub halted: bool,
 }
 
 impl Default for SessionMetadata {
@@ -663,6 +668,7 @@ impl Default for SessionMetadata {
             cache_root_id: None,
             custom: None,
             last_used_at: None,
+            halted: false,
         }
     }
 }

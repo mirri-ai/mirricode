@@ -117,7 +117,11 @@ impl Tool for UpdateGoalTool {
         let plan = ExecutionPlan {
             accesses: Vec::new(),
             display: ToolInputDisplay::Generic {
-                summary: format!("Update goal status to {status_label}"),
+                // The literal prefix guarantees non-empty content.
+                summary: crate::session::approval_payload::NonEmptyString::new(format!(
+                    "Update goal status to {status_label}"
+                ))
+                .expect("summary carries a literal prefix"),
             },
             approval_rule: "UpdateGoal".to_string(),
             // A lifecycle change (especially to a terminal state like

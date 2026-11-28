@@ -752,6 +752,14 @@ pub struct SessionView {
     /// The pin's color name (one of the seven-color preset), when set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pin_color: Option<String>,
+    /// Whether the user stopped the session and has not spoken since
+    /// (turn-cancellation-and-halt §2 step ③): the live scope's flag for a
+    /// resident session, the metadata row's value for a persisted-only
+    /// row. Always serialized (the `busy` precedent) — an older client
+    /// simply ignores it, and `#[serde(default)]` keeps an older SERVER's
+    /// row readable (absent = not halted).
+    #[serde(default)]
+    pub halted: bool,
 }
 
 impl From<&SessionInfo> for SessionView {
@@ -800,6 +808,11 @@ impl From<&SessionInfo> for SessionView {
             pinned: false,
             pinned_at: None,
             pin_color: None,
+            // `SessionInfo` models the scope layer, which knows no halt flag
+            // either — the listing overlays the metadata row's value (the
+            // pin trio's precedent). A view built straight from a
+            // `SessionInfo` honestly reports un-halted.
+            halted: false,
         }
     }
 }
@@ -921,6 +934,10 @@ impl SessionViewSource {
             pinned: false,
             pinned_at: None,
             pin_color: None,
+            // The live scope IS the halt flag's home (the stop sets it, a
+            // user entry clears it): read it fresh, so the view never lags
+            // the in-memory truth.
+            halted: session.is_halted(),
         };
         // The row overlay: the index row (when this engine has one) is the
         // pin trio's home. `unwrap_or_default` keeps a no-index engine's view
@@ -1053,12 +1070,74 @@ impl ReverseRpcCallback for ReverseRpcCallbackImpl {
 // EmbeddedServer
 // ===========================================================================
 
+/// How far a FIRE turn's spawned task got through its own settle — the
+/// handshake the cancel side's bounded settle gate reads
+/// (`turn-cancellation-and-halt-architecture.md` §2 step ②).
+///
+/// A fire turn is a spawned task wrapping a `spawn_blocking` engine turn:
+/// `abort()` cuts only the async shell (the wire write + the event
+/// publishes), never the blocking turn itself, which settles on its own
+/// once the cancel token reaches it. The gate therefore waits for the shell
+/// to declare how it settled, and only forces the closure when the wait
+/// runs out.
+///
+/// The same channel arbitrates CLOSE OWNERSHIP. Every terminal state is
+/// reachable from `Pending` only (see [`Self::claim`]), and whoever wins
+/// the compare-and-set owns this turn's wire bracket AND its terminal
+/// event. The task always claims BEFORE it writes the bracket, and the gate
+/// claims BEFORE it writes anything — so the two can never both close one
+/// turn, and the wire never carries the closure of a loser.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FireSettleState {
+    /// The task is still running its turn/settle.
+    Pending,
+    /// The TASK owns the close: it is claiming the bracket now (it wins only
+    /// from `Pending`), then writes `turn.ended` and publishes
+    /// `TurnCompleted`.
+    SettledWireClosed,
+    /// The TASK finished WITHOUT a wire closure (the Err arm — it published
+    /// `TurnFailed` only). The cancel side may still claim the bracket to
+    /// wire it; the event is already out, so it publishes nothing.
+    SettledNoWire,
+    /// The CANCEL SIDE owns the close: it claims BEFORE appending anything,
+    /// then appends the confessions and the bracket and publishes the
+    /// forced `TurnFailed`. A task shell that lost the claim publishes
+    /// nothing of its own (no `TurnCompleted`).
+    GateTookOver,
+}
+
+impl FireSettleState {
+    /// The one lawful terminal transition, shared by both owners: a close is
+    /// claimed from [`Self::Pending`], plus the one extra edge
+    /// [`Self::SettledNoWire`] → [`Self::GateTookOver`] (that state still
+    /// owes the wire bracket to the cancel side, and never returns to it).
+    /// The compare-and-set runs inside the `watch`'s own value lock, so
+    /// exactly one of two racing claims sees `true`.
+    fn claim(settle_tx: &tokio::sync::watch::Sender<Self>, claimed: Self) -> bool {
+        settle_tx.send_if_modified(|current| {
+            let claimable = match (*current, claimed) {
+                (Self::Pending, _) => true,
+                // The Err arm published its event but never wrote the
+                // bracket; only the cancel side may take that bracket.
+                (Self::SettledNoWire, Self::GateTookOver) => true,
+                _ => false,
+            };
+            if claimable {
+                *current = claimed;
+            }
+            claimable
+        })
+    }
+}
+
 /// A tracked in-flight turn, keyed by `"{session_id}:{agent_id}:{turn_id}"`
 /// for cancellation via `message.abort`.
 ///
-/// - **Fire mode** carries the spawned task's handle: a hard `abort()`
-///   cuts the task short, and the aborting side publishes the `TurnFailed`
-///   that closes the turn bracket (the dead task cannot).
+/// - **Fire mode** carries the spawned task's handle and its settle
+///   handshake: the cancel side cancels the token, waits (bounded) for the
+///   task to declare its settle through [`FireSettleState`], and only then
+///   hard-aborts the task and forces the turn bracket closed — the dead
+///   task cannot do either itself.
 /// - **Wait mode** runs inline on the `message.send` future and settles
 ///   itself — only its cooperative cancel token is registered. The token
 ///   ends the turn at the next checkpoint (loop top, a permission gate's
@@ -1073,6 +1152,14 @@ pub(super) enum InFlightTurn {
     Fire {
         handle: tokio::task::JoinHandle<()>,
         cancel: CancelToken,
+        /// The task's settle handshake AND the close-ownership channel
+        /// (see [`FireSettleState`]). The task holds a clone of the sender;
+        /// the cancel side keeps the other. Either side's drop is observable
+        /// by the other: the gate reads a dropped task sender as "the task
+        /// died mid-settle" (`changed()` answers `Err`, which the gate
+        /// treats like a deadline — the forced path).
+        settle_tx: tokio::sync::watch::Sender<FireSettleState>,
+        settle_rx: tokio::sync::watch::Receiver<FireSettleState>,
     },
     Wait {
         cancel: CancelToken,
@@ -1641,6 +1728,19 @@ pub struct EmbeddedServer {
     /// (NOT the `turnStallTimeoutMs` config key — the two windows have
     /// different semantics and must not be scaled together).
     turn_backstop_timeout: std::time::Duration,
+    /// The bounded wait a cancelled FIRE turn's spawned task gets to settle
+    /// itself before the cancel side forces the closure
+    /// (`turn-cancellation-and-halt-architecture.md` §2 step ②). Default
+    /// [`SETTLE_DEADLINE_MS`](message_handlers::SETTLE_DEADLINE_MS) (O-1's
+    /// starting value, ROADMAP O-1 owns the tightening toward 500 ms);
+    /// tests shrink it through `with_settle_deadline`.
+    settle_deadline: std::time::Duration,
+    /// The upper bound on how long a forced settle waits for the cancelled
+    /// turn body to bank its current tool batch before cutting the shell
+    /// ([`BODY_APPEND_WAIT_CAP`](message_handlers::BODY_APPEND_WAIT_CAP)).
+    /// A field rather than a bare constant so a test can shrink it and
+    /// observe that the wait really happens.
+    body_append_wait_cap: std::time::Duration,
     /// Guards the one-time retention task spawn (see
     /// [`Self::maybe_spawn_retention_task`]) so exactly one periodic task
     /// runs per server — the
@@ -2025,6 +2125,8 @@ impl EmbeddedServer {
             task_sweep_tick: std::time::Duration::from_secs(TASK_SWEEP_TICK_SECS),
             turn_stall_timeout: message_handlers::ENGINE_TURN_STALL_TIMEOUT,
             turn_backstop_timeout: message_handlers::ENGINE_TURN_BACKSTOP_TIMEOUT,
+            settle_deadline: message_handlers::SETTLE_DEADLINE_MS,
+            body_append_wait_cap: message_handlers::BODY_APPEND_WAIT_CAP,
             print_states: Arc::new(std::sync::Mutex::new(HashMap::new())),
             blob_ledger: Arc::new(tokio::sync::Mutex::new(None)),
             recovery: Arc::new(recovery_handlers::RecoveryState::new()),
@@ -2123,6 +2225,29 @@ impl EmbeddedServer {
     /// consumes and returns the server.
     pub fn with_turn_backstop_timeout(mut self, timeout: std::time::Duration) -> Self {
         self.turn_backstop_timeout = timeout;
+        self
+    }
+
+    /// Shrink the settle gate's wait (tests inject sub-millisecond values to
+    /// exercise the forced-closure path deterministically; production keeps
+    /// [`SETTLE_DEADLINE_MS`](message_handlers::SETTLE_DEADLINE_MS)). The
+    /// gate is the bounded wait a cancelled fire turn's task gets to settle
+    /// itself before the cancel side forces the turn's closure — see
+    /// [`SETTLE_DEADLINE_MS`](message_handlers::SETTLE_DEADLINE_MS) for why
+    /// the production value starts loose. Builder style: consumes and
+    /// returns the server.
+    pub fn with_settle_deadline(mut self, deadline: std::time::Duration) -> Self {
+        self.settle_deadline = deadline;
+        self
+    }
+
+    /// Shrink the latch wait a forced settle gives the cancelled body before
+    /// cutting the shell (see
+    /// [`BODY_APPEND_WAIT_CAP`](message_handlers::BODY_APPEND_WAIT_CAP)).
+    /// Test-only in effect: production never calls it, and the shipped value
+    /// stays the constant.
+    pub fn with_body_append_wait_cap(mut self, cap: std::time::Duration) -> Self {
+        self.body_append_wait_cap = cap;
         self
     }
 
@@ -2492,6 +2617,26 @@ impl EmbeddedServer {
             // whatever registered by then.
             let _ = tokio::time::timeout(MOUNT_AWAIT_TIMEOUT, task).await;
         }
+    }
+
+    /// Whether every built workspace holds a live skill-directory watcher
+    /// handle (the `skill.reload` `watching` answer, without running a
+    /// catalog rescan). The hot-reload e2e helpers poll this after
+    /// `mount_skill_watchers` + `await_skill_watcher_mounts` so a fully
+    /// loaded suite does not hammer manual rescans every 50 ms.
+    #[cfg(test)]
+    pub(crate) fn skill_watchers_live_for_built_workspaces(&self) -> bool {
+        let watchers = self
+            .skill_watchers_shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let built = self.workspace_registry().built_runtimes();
+        !built.is_empty()
+            && built.iter().all(|runtime| {
+                watchers
+                    .get(&runtime.workspace_id)
+                    .is_some_and(|slot| slot.is_some())
+            })
     }
 
     /// Unmount the skill-directory watcher of a removed workspace (the
@@ -6219,10 +6364,35 @@ impl EngineAdapter for EmbeddedServer {
     /// persistence and the terminal-event ordering stay identical to the
     /// user-initiated abort. A failure per session is logged and skipped —
     /// the interruption is best-effort and never blocks the shutdown.
+    ///
+    /// # Why this path drains and `message.abort` does not
+    ///
+    /// `cancel_in_flight_turns` hands the `SettledNoWire` arm's wire bracket
+    /// to a detached task, so the user-facing `message.abort` can answer
+    /// without waiting for it (an ack that waited would let the terminal
+    /// event overtake the response). Here there is no ack to protect and
+    /// there IS a runtime to lose a write to, so this path passes
+    /// `drain_backfill` and awaits every handle it collected; the abort path
+    /// keeps its immediate ack.
+    ///
+    /// Scope, stated honestly: this is a PREVENTIVE structure. The
+    /// `SettledNoWire` arm only spawns a backfill when the shell is still
+    /// running at that point; whenever `handle.is_finished()` it closes
+    /// synchronously and no handle is collected. No test today drives the
+    /// arm into spawning one, so the drain's effect on a real shutdown
+    /// backfill is unmeasured — tracked as its own follow-up rather than
+    /// claimed as proven.
     async fn cancel_running_turns(&self, session_ids: &[String]) {
         for session_id in session_ids {
             if let Err(error) = self
-                .cancel_in_flight_turns(session_id, None, "graceful shutdown")
+                // Drain: the runtime is about to go, and a dropped
+                // `SettledNoWire` backfill would replay the turn as
+                // `interrupted` rather than the `cancelled` this path means.
+                // `halt_after: false` — a planned restart interrupts turns
+                // but halts nothing: the halt belongs to the user's stop (a
+                // shutdown that halted every session would come back up
+                // silent for a stop nobody made).
+                .cancel_in_flight_turns(session_id, None, "graceful shutdown", true, false)
                 .await
             {
                 tracing::warn!(

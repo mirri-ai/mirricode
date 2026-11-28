@@ -51,6 +51,7 @@ import type {
   AppCronTaskInput,
   AppCronSessionGroup,
   AppCronWorkspaceGroup,
+  AppApprovalHint,
   AppApprovalRequest,
   AppPermissionRule,
   AppPermissionRuleDecision,
@@ -142,6 +143,7 @@ import {
   ParkedAskRegistry,
   approvalRequestFromAskParams,
   approvalResponseToEngineWire,
+  isSessionlessFrameRoutable,
   normalizeQuestionItems,
   questionRequestFromAskParams,
   questionResponseToEngineWire,
@@ -1269,18 +1271,27 @@ export class WsRpcApi implements Partial<MirriWebApi> {
     // direct form — the notification method IS the `event.<type>` name —
     // and the projector's vocabulary is unprefixed, so the prefix must be
     // classified away here (see ws-rpc-event-bridge).
-    this.unsubscribeAnyEvent = this.client.onAnyEvent((event: RpcEvent) => {
+    this.unsubscribeAnyEvent = this.client.onAnyEvent((incoming: RpcEvent) => {
       // W2 unseal: session-scoped events keep the last-session tracking;
       // the server-scoped `event.session.created` / `event.workspace.*`
       // lifecycle frames carry the synthesized empty session id (or none at
       // all) and must NOT clobber the last-session pointer the
       // approval/question ask routing reads.
+      //
+      // ADR-012: the replayed (id-less) `approval.ask` notification is also
+      // sessionless — it is routable, and it is attributed to the last
+      // session here, BEFORE the projector, so the bridge never sees a
+      // sessionless frame for it (the live ask is attributed the same way
+      // by the reverse-RPC handler at installAskHandlers). The two gates
+      // share one predicate so their exemption lists cannot drift.
+      let event = incoming;
       if (event.sessionId === undefined) {
         const isServerScoped =
-          event.type.startsWith('event.workspace.') ||
-          event.type === 'event.session.created' ||
-          event.type === 'skill.catalogChanged';
+          isSessionlessFrameRoutable(event.type) || event.type === 'skill.catalogChanged';
         if (!isServerScoped) return;
+        if (event.type === 'approval.ask') {
+          event = { ...event, sessionId: this.lastSessionId ?? '' };
+        }
       } else if (event.sessionId !== '') {
         this.lastSessionId = event.sessionId;
       }
@@ -4080,7 +4091,13 @@ interface RpcApprovalRequest {
   tool_call_id?: string;
   tool_name: string;
   action: string;
+  /** The payload's canonical structured preview; the legacy
+   *  `tool_input_display` alias below stays for existing consumers. */
+  display?: unknown;
   tool_input_display?: unknown;
+  /** The two-variant hint (SDR-009 / ADR-012) — only when the gate
+   *  attached one. */
+  hint?: unknown;
   approvalRule?: string;
   approval_rule?: string;
   /** The requesting member's full agent id (supervision B1) — present only
@@ -4707,6 +4724,21 @@ export function toAppPendingApproval(
   // The requesting member's identity (supervision B1) — present only when
   // the row attributes the ask to a registered member agent.
   const agentId: unknown = approval.agent_id;
+  // ADR-012: the two-variant hint rides the payload, so the snapshot row
+  // carries it too — only a known kind with text survives (a half-formed
+  // hint is dropped, not rendered).
+  const hintRecord =
+    approval.hint !== null && typeof approval.hint === 'object' && !Array.isArray(approval.hint)
+      ? (approval.hint as Record<string, unknown>)
+      : null;
+  const hintKind = hintRecord !== null ? hintRecord['kind'] : undefined;
+  const hintText = hintRecord !== null ? hintRecord['text'] : undefined;
+  const hint: AppApprovalHint | undefined =
+    (hintKind === 'resolved_fact' || hintKind === 'protected_area') &&
+    typeof hintText === 'string' &&
+    hintText.length > 0
+      ? { kind: hintKind, text: hintText }
+      : undefined;
   return {
     approvalId: approval.approval_id,
     sessionId: approval.session_id ?? sessionId,
@@ -4714,9 +4746,12 @@ export function toAppPendingApproval(
     toolCallId: approval.tool_call_id ?? '',
     toolName: approval.tool_name,
     action: approval.action,
-    display: approval.tool_input_display,
+    // The row carries the payload's canonical `display` plus the legacy
+    // `tool_input_display` alias; either spelling wins when present.
+    display: approval.display ?? approval.tool_input_display,
     ...(typeof facet === 'string' ? { approvalRule: facet } : {}),
     ...(typeof agentId === 'string' ? { agentId } : {}),
+    ...(hint !== undefined ? { hint } : {}),
     // Honest expiry (D-13): the rust gate snapshot carries no `expires_at`
     // — the field stays absent instead of a fabricated empty string.
     createdAt: approval.created_at,

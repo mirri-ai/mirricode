@@ -430,7 +430,10 @@ fn fold_plan_review_outcome(
             // Exit" is a distinct exit verdict; every other label ("Revise",
             // absent) means the plan stays rejected-and-pending.
             let label = selected_label.unwrap_or(&feedback);
-            if label.trim().eq_ignore_ascii_case(PLAN_REVIEW_REJECT_AND_EXIT) {
+            if label
+                .trim()
+                .eq_ignore_ascii_case(PLAN_REVIEW_REJECT_AND_EXIT)
+            {
                 return (
                     PermissionResultOutcome::Approved,
                     Some(json!({
@@ -455,8 +458,7 @@ fn fold_plan_review_outcome(
                     text = "";
                 }
             }
-            let meaningful =
-                !text.is_empty() && !text.eq_ignore_ascii_case("denied by user");
+            let meaningful = !text.is_empty() && !text.eq_ignore_ascii_case("denied by user");
             let message = if meaningful {
                 format!("{PLAN_REVIEW_REJECTED_MESSAGE}\n\nUser feedback: {text}")
             } else {
@@ -1272,9 +1274,10 @@ impl LoopHooks for TurnFlowHooks {
         let headless = pm.is_headless();
         let tool_name = ctx.tool_name.to_string();
         let tool_call_id = ctx.tool_call_id.to_string();
+        // A NonEmptyString (ADR-012 decision 2); the json/str consumers
+        // below take `as_str()`.
         let action = ctx.display.describe_action(&tool_name);
         let turn_id = ctx.turn_id.parse::<u64>().unwrap_or(0);
-        let ctx_display = serde_json::to_value(ctx.display).unwrap_or(json!({}));
         let ctx_cancel = ctx.cancel.clone();
         // The tool's input — rides the PermissionRequest observation payload
         // (TS parity: `toolInput` in `permission.approval.requested`) and
@@ -1487,9 +1490,45 @@ impl LoopHooks for TurnFlowHooks {
                 PermissionPolicyResult::Ask {
                     reason,
                     grant_dir,
+                    hint,
                     deny_when_unattended,
                     never_auto_approve,
                 } => {
+                    // The approval content, built ONCE per ask (ADR-012):
+                    // the same value rides every delivery line — the
+                    // broadcast `ToolApprovalRequested` event, the live
+                    // `approval.ask`, the reconnect replay, and the gate's
+                    // pending rows — never re-assembled per line. `reason`
+                    // is policy telemetry: the live ask carries it, the
+                    // event projection strips it. `hint` is its opposite
+                    // (SDR-009 d4): the only policy-side text that reaches
+                    // the user, already restricted to the two legal kinds
+                    // by the ask enum, so a policy identifier cannot ride
+                    // it.
+                    let approval_payload = crate::session::approval_payload::ApprovalPayload {
+                        tool_name: tool_name.clone(),
+                        // `describe_action` returns NonEmptyString (T2) —
+                        // the type carries the guarantee, no runtime expect.
+                        action: action.clone(),
+                        display: display.clone(),
+                        hint,
+                        reason: Some(
+                            reason
+                                .clone()
+                                .unwrap_or_else(|| "approval required".to_string()),
+                        ),
+                        approval_rule: (!approval_rule.is_empty()).then(|| approval_rule.clone()),
+                        grant_dir: grant_dir.as_ref().map(|dir| dir.display().to_string()),
+                        // The full `agent-<uuid>` id only when the flow runs
+                        // as a member (supervision B1); the main agent's
+                        // flow carries none.
+                        agent_id: flow_agent_id
+                            .as_deref()
+                            .filter(|id| member_agent_uuid(Some(id)).is_some())
+                            .map(str::to_string),
+                        turn_id: Some(turn_id),
+                        tool_call_id: Some(tool_call_id.clone()),
+                    };
                     // B1 (stage-2 §9.3 / ADR-013 e): a never-auto-approve
                     // ask is intercepted BEFORE the headless auto-approve
                     // translation AND before the reverse-RPC fires into an
@@ -1538,7 +1577,10 @@ impl LoopHooks for TurnFlowHooks {
                                 crate::tools::create_scheduled_task::CRON_LINEAGE_CREATE_DENY_MESSAGE
                                     .to_string(),
                         }
-                    } else if never_auto_approve && reverse_rpc.is_none() && interaction_kernel.is_none() {
+                    } else if never_auto_approve
+                        && reverse_rpc.is_none()
+                        && interaction_kernel.is_none()
+                    {
                         PermissionResultOutcome::Rejected {
                             feedback:
                                 "该创建审批需要真实用户决策，当前回合无审批通道（无客户端、无审批门）。\
@@ -1618,17 +1660,16 @@ impl LoopHooks for TurnFlowHooks {
                         // task page / approval.listPending face), no chat
                         // card pushed at a session nobody is looking at.
                         let snapshot = crate::session::gates::ApprovalSnapshot {
-                            tool_name: tool_name.to_string(),
-                            action: action.clone(),
-                            display: ctx_display.clone(),
-                            agent_id: member_agent_uuid(flow_agent_id.as_deref())
+                            payload: approval_payload.clone(),
+                            // Derived from the payload's own member id, so
+                            // the parked row and the broadcast event cannot
+                            // disagree on who asked (B1).
+                            agent_id: approval_payload
+                                .agent_id
+                                .as_deref()
+                                .and_then(|id| member_agent_uuid(Some(id)))
                                 .unwrap_or_else(uuid::Uuid::nil),
-                            turn_id: Some(turn_id),
-                            tool_call_id: Some(tool_call_id.clone()),
                             created_at: crate::session::gates::now_ms(),
-                            approval_rule: (!approval_rule.is_empty())
-                                .then(|| approval_rule.to_string()),
-                            grant_dir: grant_dir.clone(),
                         };
                         let (request_id, mut receiver) = kernel
                             .approval_gate()
@@ -1713,8 +1754,11 @@ impl LoopHooks for TurnFlowHooks {
                         // text, which the fold reads as the label — "Reject
                         // and Exit" still resolves). The plan-review verdict
                         // rides into the tool from here.
-                        let (resolved, metadata) =
-                            fold_plan_review_outcome(resolved, gate_label.as_deref(), is_plan_review);
+                        let (resolved, metadata) = fold_plan_review_outcome(
+                            resolved,
+                            gate_label.as_deref(),
+                            is_plan_review,
+                        );
                         plan_review_metadata = metadata;
                         resolved
                     } else if let Some(ref callback) = reverse_rpc {
@@ -1732,43 +1776,16 @@ impl LoopHooks for TurnFlowHooks {
                         // (approved, rejected, errored, cancelled).
                         // Observe-only.
                         activity.on_approval_pending(&tool_call_id);
-                        let mut approval_request = serde_json::json!({
-                            "tool_name": tool_name,
-                            "tool_call_id": tool_call_id.clone(),
-                            "action": action,
-                            "display": ctx_display,
-                            "reason": reason.unwrap_or_else(|| "approval required".to_string()),
-                        });
-                        // B9: the engine approval-rule facet the call was
-                        // gated on — the pattern an "always allow" upgrade
-                        // or a session-scoped approval memorizes. Emitted
-                        // only when the tool reported one (every builtin
-                        // self-reports its name; the klient field is
-                        // additive and optional).
-                        if !approval_rule.is_empty() {
-                            approval_request["approval_rule"] =
-                                serde_json::json!(approval_rule.clone());
-                        }
-                        // Plan D3: a grant-carrying ask names the directory
-                        // the user may grant into the sandbox. The response
-                        // scope (`session`/`persist`) applies it — see
-                        // `interpret_approval_response` below. Additive:
-                        // absent when the policy asked without a grantable
-                        // dir, and existing reverse-RPC consumers ignore it.
-                        if let Some(dir) = &grant_dir {
-                            approval_request["grant"] = serde_json::json!({ "dir": dir });
-                        }
-                        // B1 (supervision US5.3): the requesting member's
-                        // identity — the full agent id (`agent-<uuid>`),
-                        // emitted only when the flow runs as a member (the
-                        // main agent's flow carries no id, so single-agent
-                        // sessions stay unchanged). Additive: existing
-                        // reverse-RPC consumers ignore the field.
-                        if let Some(agent_id) = flow_agent_id.as_deref()
-                            && member_agent_uuid(Some(agent_id)).is_some()
-                        {
-                            approval_request["agent_id"] = serde_json::json!(agent_id);
-                        }
+                        // The live ask is the payload's serialization — one
+                        // construction point (ADR-012 b). The only values
+                        // added here are ask-line facts the payload does not
+                        // model: the gate-minted `request_id` (stamped below)
+                        // and the host-side `tool_input` (hook observation
+                        // only). The old nested `grant: {dir}` key is gone —
+                        // the payload carries the top-level `grant_dir`
+                        // string.
+                        let mut approval_request =
+                            serde_json::to_value(&approval_payload).expect("payload serializes");
                         // TS parity (`permission.approval.requested`): the
                         // PermissionRequest external hook observes the ask —
                         // observation only, never a gate (a blocking hook
@@ -1798,28 +1815,19 @@ impl LoopHooks for TurnFlowHooks {
                         // reverse-RPC ask.
                         let gate = interaction_kernel.as_ref().map(|kernel| {
                             let snapshot = crate::session::gates::ApprovalSnapshot {
-                                tool_name: tool_name.clone(),
-                                action: action.clone(),
-                                display: approval_request["display"].clone(),
+                                payload: approval_payload.clone(),
                                 // B1: the requesting member's uuid when the
                                 // flow runs as a member (the snapshot's
                                 // `agent_id` contract), nil when
                                 // unattributed — the pre-supervision form.
-                                agent_id: member_agent_uuid(flow_agent_id.as_deref())
+                                // Derived from the payload's own id so the
+                                // snapshot and the ask cannot disagree.
+                                agent_id: approval_payload
+                                    .agent_id
+                                    .as_deref()
+                                    .and_then(|id| member_agent_uuid(Some(id)))
                                     .unwrap_or_else(uuid::Uuid::nil),
-                                turn_id: Some(turn_id),
-                                tool_call_id: Some(tool_call_id.clone()),
                                 created_at: crate::session::gates::now_ms(),
-                                // Same discipline as the ask payload: no
-                                // facet reported → no approvalRule on the
-                                // pending rows (never an empty string).
-                                approval_rule: (!approval_rule.is_empty())
-                                    .then(|| approval_rule.clone()),
-                                // Plan D3: the grantable dir rides the
-                                // snapshot (additive; `None` = a plain ask)
-                                // so the decide/respond surfaces can apply a
-                                // session/persist grant.
-                                grant_dir: grant_dir.clone(),
                             };
                             let (request_id, receiver) = kernel
                                 .approval_gate()
@@ -1936,9 +1944,7 @@ impl LoopHooks for TurnFlowHooks {
                                 // ADR-021: the park is a run-visible wait —
                                 // signal the wait BEFORE entering the
                                 // select, and its end on EVERY exit.
-                                if park_on_gate_only
-                                    && let Some(hook) = &approval_wait_hook
-                                {
+                                if park_on_gate_only && let Some(hook) = &approval_wait_hook {
                                     hook(true);
                                 }
                                 #[allow(unused_mut)]
@@ -2238,7 +2244,7 @@ impl LoopHooks for TurnFlowHooks {
                             record.insert("turnId".to_string(), json!(turn_id));
                             record.insert("toolCallId".to_string(), json!(tool_call_id.clone()));
                             record.insert("toolName".to_string(), json!(tool_name.clone()));
-                            record.insert("action".to_string(), json!(action.clone()));
+                            record.insert("action".to_string(), json!(action.as_str()));
                             if session_approved && !grant_ask {
                                 record.insert(
                                     "sessionApprovalRule".to_string(),
@@ -2266,8 +2272,11 @@ impl LoopHooks for TurnFlowHooks {
                         // to the model as the block reason, and "Reject and
                         // Exit" lets the tool run only to leave plan mode
                         // without approving the plan.
-                        let (resolved, metadata) =
-                            fold_plan_review_outcome(resolved, plan_review_label.as_deref(), is_plan_review);
+                        let (resolved, metadata) = fold_plan_review_outcome(
+                            resolved,
+                            plan_review_label.as_deref(),
+                            is_plan_review,
+                        );
                         plan_review_metadata = metadata;
                         resolved
                     } else if headless {
@@ -2315,7 +2324,7 @@ impl LoopHooks for TurnFlowHooks {
                     turn_id,
                     &tool_call_id,
                     &tool_name,
-                    &action,
+                    action.as_str(),
                     &outcome,
                 )
                 .await;
@@ -2886,6 +2895,232 @@ mod tests {
         }
     }
 
+    /// A reverse-RPC callback that records every `approval.ask` payload and
+    /// approves — the seam the approval-payload tests read the live ask on.
+    #[derive(Default)]
+    struct RecordingApprover {
+        asks: std::sync::Mutex<Vec<serde_json::Value>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::reverse_rpc::ReverseRpcCallback for RecordingApprover {
+        async fn call(
+            &self,
+            _method: &str,
+            params: serde_json::Value,
+        ) -> Result<serde_json::Value, String> {
+            self.asks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(params);
+            Ok(serde_json::json!({ "decision": "approved" }))
+        }
+    }
+
+    /// The single recorded `approval.ask` payload (exactly one ask must have
+    /// reached the live client).
+    fn single_ask(approver: &RecordingApprover) -> serde_json::Value {
+        let asks = approver.asks.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(
+            asks.len(),
+            1,
+            "the ask reaches the live client exactly once"
+        );
+        asks[0].clone()
+    }
+
+    /// Given a policy ask on an attended turn, when the live `approval.ask`
+    /// reaches the client, then its payload carries the hint the policy
+    /// produced — the factual variant for a private-network resolution,
+    /// and no hint at all for an ask whose reason is an internal policy
+    /// identifier (SDR-009 decision 4: only facts the parameters cannot
+    /// reveal are shown; identifiers stay in telemetry).
+    #[tokio::test]
+    async fn should_carry_the_policy_hint_on_the_live_ask_when_the_ask_has_a_factual_reason() {
+        use crate::hooks::AuthorizeToolContext;
+        use crate::llm::{Llm, LlmChatParams, LlmEventStream, ModelCapability};
+        use crate::tool::Tool as _;
+        use crate::tools::web_providers::FetchUrlProvider;
+
+        struct StubLlm {
+            capability: ModelCapability,
+        }
+        impl Llm for StubLlm {
+            fn system_prompt(&self) -> &str {
+                ""
+            }
+            fn model_name(&self) -> &str {
+                "stub"
+            }
+            fn capability(&self) -> &ModelCapability {
+                &self.capability
+            }
+            fn chat(&self, _params: LlmChatParams) -> EngineResult<LlmEventStream> {
+                unreachable!("no step runs in this test")
+            }
+        }
+        struct UnusedProvider;
+        impl FetchUrlProvider for UnusedProvider {
+            fn fetch(
+                &self,
+                _url: &str,
+            ) -> Result<crate::tools::web_providers::FetchUrlResult, crate::error::EngineError>
+            {
+                unreachable!("no fetch runs in this test")
+            }
+        }
+
+        // An attended turn with a live client: private-network asks are
+        // never auto-approved, so the policy chain's ask reaches the RPC.
+        let manager = Arc::new(PermissionManager::new(PermissionMode::Auto, Vec::new()));
+        let approver = Arc::new(RecordingApprover::default());
+        let memory = Arc::new(std::sync::Mutex::new(
+            crate::context_memory::ContextMemory::new(),
+        ));
+        let strategy = crate::compaction::CompactionStrategy::default();
+        let compaction = Arc::new(std::sync::Mutex::new(
+            crate::compaction::FullCompaction::new(strategy),
+        ));
+        let hooks = TurnFlowHooks::new(
+            memory,
+            compaction.clone(),
+            Arc::new(std::sync::Mutex::new(crate::turn_flow::SteerBuffer::new())),
+            Arc::new(std::sync::Mutex::new(
+                crate::turn_flow::ToolCallDeduplicator::new(),
+            )),
+            Arc::new(crate::turn_flow::injection::InjectionManager::new()),
+            crate::cancel::CancelToken::new(),
+            TurnFlowHooksConfig {
+                permission_manager: Some(Arc::clone(&manager)),
+                turn_origin: crate::permission::TurnOriginContext::Interactive,
+                ..TurnFlowHooksConfig::default()
+            },
+            Arc::new(StubLlm {
+                capability: ModelCapability::default(),
+            }),
+            Some(Arc::clone(&manager)),
+            None,
+            None,
+            Some(Arc::clone(&approver) as Arc<dyn crate::reverse_rpc::ReverseRpcCallback>),
+            None,
+            None,
+            None,
+            Arc::new(ActivityTracker::new(compaction)),
+            None,
+        );
+
+        // When a FetchURL call targets a private-network address (the IP
+        // literal classifies without DNS)
+        let fetch = crate::tools::fetch_url::FetchUrlTool::new(Arc::new(UnusedProvider));
+        let tool_input = serde_json::json!({ "url": "http://10.0.0.1/admin" });
+        let execution = fetch
+            .resolve_execution(tool_input.clone())
+            .expect("FetchURL resolves");
+        let crate::tool::ToolExecution::Runnable { plan, .. } = execution else {
+            panic!("FetchURL must resolve to a runnable plan");
+        };
+        let ctx = AuthorizeToolContext {
+            turn_id: "turn-1".into(),
+            step: 1,
+            tool_call_id: "call-fetch".into(),
+            tool_name: "FetchURL".into(),
+            tool_readonly: true,
+            args: &tool_input,
+            approval_rule: &plan.approval_rule,
+            display: &plan.display,
+            cancel: crate::cancel::CancelToken::new(),
+        };
+        let _ = hooks
+            .authorize_tool_execution(ctx)
+            .await
+            .expect("authorize");
+
+        // Then the live ask carries the resolution fact as its hint
+        let ask = single_ask(&approver);
+        let hint = &ask["hint"];
+        assert_eq!(
+            hint["kind"],
+            serde_json::json!("resolved_fact"),
+            "the private-network ask must carry a resolved-fact hint: {ask}"
+        );
+        let text = hint["text"].as_str().expect("the hint text is a string");
+        assert!(
+            text.contains("10.0.0.1") && text.to_ascii_lowercase().contains("private"),
+            "the hint names the address it actually reaches: {text}"
+        );
+
+        // And when an ask's reason is an internal identifier (the fallback
+        // policy, a Generic display under Manual), the payload carries no
+        // hint — the identifier never reaches the card.
+        let manual = Arc::new(PermissionManager::new(PermissionMode::Manual, Vec::new()));
+        let identifier_approver = Arc::new(RecordingApprover::default());
+        let memory = Arc::new(std::sync::Mutex::new(
+            crate::context_memory::ContextMemory::new(),
+        ));
+        let compaction = Arc::new(std::sync::Mutex::new(
+            crate::compaction::FullCompaction::new(crate::compaction::CompactionStrategy::default()),
+        ));
+        let hooks = TurnFlowHooks::new(
+            memory,
+            compaction.clone(),
+            Arc::new(std::sync::Mutex::new(crate::turn_flow::SteerBuffer::new())),
+            Arc::new(std::sync::Mutex::new(
+                crate::turn_flow::ToolCallDeduplicator::new(),
+            )),
+            Arc::new(crate::turn_flow::injection::InjectionManager::new()),
+            crate::cancel::CancelToken::new(),
+            TurnFlowHooksConfig {
+                permission_manager: Some(Arc::clone(&manual)),
+                turn_origin: crate::permission::TurnOriginContext::Interactive,
+                ..TurnFlowHooksConfig::default()
+            },
+            Arc::new(StubLlm {
+                capability: ModelCapability::default(),
+            }),
+            Some(Arc::clone(&manual)),
+            None,
+            None,
+            Some(
+                Arc::clone(&identifier_approver) as Arc<dyn crate::reverse_rpc::ReverseRpcCallback>
+            ),
+            None,
+            None,
+            None,
+            Arc::new(ActivityTracker::new(compaction)),
+            None,
+        );
+        let args = serde_json::json!({});
+        let display = ToolInputDisplay::Generic {
+            summary: crate::session::approval_payload::NonEmptyString::new("do the thing")
+                .expect("literal summary is non-empty"),
+        };
+        let ctx = AuthorizeToolContext {
+            turn_id: "turn-2".into(),
+            step: 1,
+            tool_call_id: "call-2".into(),
+            tool_name: "SomeRpcTool".into(),
+            tool_readonly: false,
+            args: &args,
+            approval_rule: "SomeRpcTool",
+            display: &display,
+            cancel: crate::cancel::CancelToken::new(),
+        };
+        let _ = hooks
+            .authorize_tool_execution(ctx)
+            .await
+            .expect("authorize");
+        let ask = single_ask(&identifier_approver);
+        assert_eq!(
+            ask["reason"],
+            serde_json::json!("fallback"),
+            "the live ask keeps the policy identifier for telemetry: {ask}"
+        );
+        assert!(
+            ask.get("hint").is_none(),
+            "an internal-identifier ask must not carry a hint: {ask}"
+        );
+    }
+
     /// Given a session-timer fire (workspace: false) carrying the legacy
     /// ask-deny bit, when the tool asks, then the ask is NOT rejected by the
     /// cron origin rule — the user is in that session and can answer.
@@ -2962,7 +3197,8 @@ mod tests {
         );
         let args = serde_json::json!({ "command": "ls" });
         let display = ToolInputDisplay::Generic {
-            summary: "ls".into(),
+            summary: crate::session::approval_payload::NonEmptyString::new("ls")
+                .expect("literal summary is non-empty"),
         };
         let ctx = AuthorizeToolContext {
             turn_id: "turn-1".into(),
@@ -3063,7 +3299,8 @@ mod tests {
         );
         let args = serde_json::json!({ "command": "ls" });
         let display = ToolInputDisplay::Generic {
-            summary: "ls".into(),
+            summary: crate::session::approval_payload::NonEmptyString::new("ls")
+                .expect("literal summary is non-empty"),
         };
         let ctx = AuthorizeToolContext {
             turn_id: "turn-1".into(),
@@ -3187,7 +3424,8 @@ mod tests {
         );
         let args = serde_json::json!({ "command": "npm publish" });
         let display = ToolInputDisplay::Generic {
-            summary: "npm publish".into(),
+            summary: crate::session::approval_payload::NonEmptyString::new("npm publish")
+                .expect("literal summary is non-empty"),
         };
         let ctx = AuthorizeToolContext {
             turn_id: "turn-1".into(),
@@ -3213,8 +3451,10 @@ mod tests {
                 .await;
                 match found {
                     Ok(id) => {
-                        let _ =
-                            gate.resolve(id, crate::session::gates::ApprovalDecision::Approved { label: None });
+                        let _ = gate.resolve(
+                            id,
+                            crate::session::gates::ApprovalDecision::Approved { label: None },
+                        );
                         1usize
                     }
                     Err(_) => 0,
@@ -3313,7 +3553,8 @@ mod tests {
         );
         let args = serde_json::json!({ "cron": "0 9 * * *", "prompt": "p" });
         let display = ToolInputDisplay::Generic {
-            summary: "create".into(),
+            summary: crate::session::approval_payload::NonEmptyString::new("create")
+                .expect("literal summary is non-empty"),
         };
         let ctx = AuthorizeToolContext {
             turn_id: "turn-1".into(),
@@ -3431,7 +3672,8 @@ mod tests {
         );
         let args = serde_json::json!({ "command": "npm publish" });
         let display = ToolInputDisplay::Generic {
-            summary: "npm publish".into(),
+            summary: crate::session::approval_payload::NonEmptyString::new("npm publish")
+                .expect("literal summary is non-empty"),
         };
         let ctx = AuthorizeToolContext {
             turn_id: "turn-1".into(),
@@ -3465,7 +3707,10 @@ mod tests {
             );
             // The user approves.
             let (id, _) = approval_gate.list_pending().remove(0);
-            assert!(approval_gate.resolve(id, crate::session::gates::ApprovalDecision::Approved { label: None }));
+            assert!(approval_gate.resolve(
+                id,
+                crate::session::gates::ApprovalDecision::Approved { label: None }
+            ));
         };
         let (outcome, ()) = tokio::join!(hooks.authorize_tool_execution(ctx), drive);
         let outcome = outcome.expect("authorize");
@@ -3484,10 +3729,7 @@ mod tests {
             "the decided ask leaves no pending approval in the activity view"
         );
         assert!(
-            matches!(
-                wait_registry.probe(),
-                crate::turn_flow::TurnWaitState::Idle
-            ),
+            matches!(wait_registry.probe(), crate::turn_flow::TurnWaitState::Idle),
             "the wait registry is idle after the decision"
         );
     }
@@ -3643,7 +3885,8 @@ mod tests {
         .await;
         let args = serde_json::json!({ "file_path": "/tmp/x", "content": "x" });
         let display = ToolInputDisplay::Generic {
-            summary: "Write".into(),
+            summary: crate::session::approval_payload::NonEmptyString::new("Write")
+                .expect("literal summary is non-empty"),
         };
         let ctx = AuthorizeToolContext {
             turn_id: "turn-1".into(),
@@ -3689,7 +3932,8 @@ mod tests {
         .await;
         let args = serde_json::json!({ "path": "/tmp/x" });
         let display = ToolInputDisplay::Generic {
-            summary: "Read".into(),
+            summary: crate::session::approval_payload::NonEmptyString::new("Read")
+                .expect("literal summary is non-empty"),
         };
         let ctx = AuthorizeToolContext {
             turn_id: "turn-1".into(),
@@ -3733,7 +3977,8 @@ mod tests {
         .await;
         let args = serde_json::json!({ "command": "ls" });
         let display = ToolInputDisplay::Generic {
-            summary: "Bash".into(),
+            summary: crate::session::approval_payload::NonEmptyString::new("Bash")
+                .expect("literal summary is non-empty"),
         };
         let ctx = AuthorizeToolContext {
             turn_id: "turn-1".into(),
@@ -3849,7 +4094,8 @@ mod tests {
         );
         let args = serde_json::json!({ "command": "ls" });
         let display = ToolInputDisplay::Generic {
-            summary: "ls".into(),
+            summary: crate::session::approval_payload::NonEmptyString::new("ls")
+                .expect("literal summary is non-empty"),
         };
         let ctx = AuthorizeToolContext {
             turn_id: "turn-1".into(),
@@ -4175,11 +4421,8 @@ mod tests {
     /// runs, then the approval proceeds and the metadata names the approach.
     #[test]
     fn should_carry_the_selected_approach_when_a_plan_review_is_approved() {
-        let (outcome, metadata) = fold_plan_review_outcome(
-            PermissionResultOutcome::Approved,
-            Some("Option A"),
-            true,
-        );
+        let (outcome, metadata) =
+            fold_plan_review_outcome(PermissionResultOutcome::Approved, Some("Option A"), true);
 
         assert!(matches!(outcome, PermissionResultOutcome::Approved));
         let verdict = metadata.expect("approved plan reviews carry a verdict");
@@ -4311,9 +4554,6 @@ mod tests {
         );
 
         assert!(metadata.is_none());
-        assert!(matches!(
-            outcome,
-            PermissionResultOutcome::Error { .. }
-        ));
+        assert!(matches!(outcome, PermissionResultOutcome::Error { .. }));
     }
 }

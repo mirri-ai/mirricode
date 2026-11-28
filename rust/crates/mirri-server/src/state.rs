@@ -1061,6 +1061,7 @@ mod tests {
                     cache_root_id: None,
                     custom: None,
                     last_used_at: None,
+                    halted: false,
                 },
                 mirri_core::SessionScopeConfig::default(),
             )
@@ -1421,6 +1422,7 @@ mod tests {
                 pinned: false,
                 pinned_at: None,
                 pin_color: None,
+                halted: false,
             }])
             .unwrap();
         drop(index);

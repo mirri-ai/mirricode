@@ -357,6 +357,26 @@ impl EmbeddedServer {
         // running turn. The schedule itself is untouched (run-now never
         // moves the cursor — D-2 holds).
         let target_key = format!("{}:{}", session_id, target_agent_id);
+        // The outer session-halt gate (turn-cancellation-and-halt §5), the
+        // run-now face. `cron.trigger` is a MANAGEMENT operation driven by a
+        // LIVE user action — deliberately outside scheduled delivery, and a
+        // user who runs a task now wants to see it run. A halted session's
+        // run-now therefore REVIVES the session first, on the same
+        // entry-revival rule `message.send` and `message.steer` follow: a
+        // user gesture un-halts.
+        //
+        // (Holding it instead would strand it — the halt freezes the
+        // scheduler pass that is the hold's only redeliverer, and the run-now
+        // ack would promise a run that never lands. Rejecting it would call
+        // a user's own live action "detained".)
+        if session.is_halted() {
+            tracing::debug!(
+                session_id = %session_id,
+                task_id = %params.task_id,
+                "cron run-now revives the halted session (a live user action)"
+            );
+            self.resume_session_from_halt(&session_id).await;
+        }
         let busy = self
             .turn_flows
             .lock()
@@ -769,6 +789,19 @@ pub(super) async fn schedule_session_cron_pass(
         );
         return;
     }
+    // The outer session-halt gate (turn-cancellation-and-halt §5): a halted
+    // session fires nothing. Returned BEFORE `check_due`, so no `cron.fired`
+    // event is published, no cursor advances and every held fire stays held
+    // — the halt must not even "check due", or a fire would be burned inside
+    // the very tick the user stopped. The first pass after the revive picks
+    // the schedule up (the cron manager's own catch-up).
+    if session.is_halted() {
+        tracing::debug!(
+            session_id = %sid,
+            "cron pass deferred: session halted"
+        );
+        return;
+    }
     let cron = session.cron();
     // check_due publishes the `cron.fired` events on the session bus (the
     // manager's wired-in bus) and returns the fired prompts.
@@ -895,6 +928,18 @@ async fn inject_and_clear_held(
     fire: &mirri_core::cron::CronFire,
     session: &Arc<mirri_core::SessionScope>,
 ) {
+    // The outer session-halt gate (turn-cancellation-and-halt §5): a halted
+    // session's holds stay held — skip the injection AND the settle, so the
+    // fire keeps its durable hold (a "clear" here would lose it; the revive's
+    // next scheduler pass redelivers it).
+    if session.is_halted() {
+        tracing::debug!(
+            session_id = %sid,
+            task_id = %fire.task_id,
+            "cron held redelivery detained: session halted"
+        );
+        return;
+    }
     let flow_config = cron_flow_config(session, target_agent_id, server_config).await;
     inject_cron_prompt(
         registry,
@@ -1024,6 +1069,24 @@ pub(crate) fn spawn_held_redelivery(
         let Ok(session) = resolve_session_via(&registry, &sid).await else {
             return;
         };
+        // The outer session-halt gate (turn-cancellation-and-halt §5): a
+        // halted session's holds stay held — skip the injection AND the
+        // settle, so the fire keeps its durable hold (a "clear" here would
+        // lose it; the revive's next scheduler pass redelivers it).
+        //
+        // This gate must precede the purge AND the drain below: those are
+        // the durable WRITES this body makes (each `clear_held` records a
+        // `cron.held_clear` op), so a halt check after them would let a
+        // watcher that arrived during the halt drop holds it was told to
+        // keep. (The per-fire `inject_and_clear_held` re-checks — a halt
+        // landing mid-drain detains the remaining fires the same way.)
+        if session.is_halted() {
+            tracing::debug!(
+                session_id = %sid,
+                "cron held redelivery detained: session halted (holds kept for the revive)"
+            );
+            return;
+        }
         let cron = session.cron();
         // The same purge the scheduler performs: a task deleted while its
         // fire waited is not redelivered.
@@ -1512,6 +1575,13 @@ pub(crate) async fn inject_cron_prompt_into_session(
         // No mid-turn guard: the cron turn's consistency posture is out of
         // invariant 2's scope (the interactive turn's journal is).
         None,
+        // The inner session-halt gate (turn-cancellation-and-halt §5): a
+        // stop landing after this fire started must still refuse the cron
+        // turn's next LLM call.
+        Some(Arc::new({
+            let session = Arc::clone(&session);
+            move || session.is_halted()
+        })),
         (session_id.to_string(), agent_id.to_string()),
     )
     .await;

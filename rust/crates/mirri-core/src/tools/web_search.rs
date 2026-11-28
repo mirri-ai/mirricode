@@ -88,7 +88,11 @@ impl Tool for WebSearchTool {
         let plan = ExecutionPlan {
             accesses: Vec::new(),
             display: ToolInputDisplay::Generic {
-                summary: format!("WebSearch: {query}"),
+                // The literal prefix guarantees non-empty content.
+                summary: crate::session::approval_payload::NonEmptyString::new(format!(
+                    "WebSearch: {query}"
+                ))
+                .expect("summary carries a literal prefix"),
             },
             approval_rule: "WebSearch".to_string(),
             stop_batch_after_this: false,

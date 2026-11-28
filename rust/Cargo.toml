@@ -74,6 +74,10 @@ rusqlite = { version = "0.42", features = ["bundled", "backup"] }
 # never in mirri-core's (the zero-IO gate's dependency whitelist is per-tree
 # and plugin-host is outside mirri-core's).
 zip = "9.2"
+# ADR-012 decision 6 (Task 9): `VariantNames` lets a test enumerate every
+# `ToolInputDisplay` variant, so a new variant without a wire fixture sample
+# fails CI instead of drifting in silently.
+strum = { version = "0.28", features = ["derive"] }
 
 # 日常本地构建：不加全程序 LTO、codegen-units 走默认 16，尾部串行
 # （大 crate 的单 codegen + ThinLTO 链接）大幅缩短。仅保留 strip 让

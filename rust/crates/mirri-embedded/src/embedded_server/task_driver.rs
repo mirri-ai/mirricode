@@ -295,6 +295,23 @@ pub(super) async fn deliver_due_notifications(
     {
         return;
     }
+    // The outer session-halt gate (turn-cancellation-and-halt §5): a halted
+    // session detains every system trigger. Return BEFORE anything is
+    // delivered, parked or marked — for EVERY addressee kind the loop can
+    // serve: the main agent AND the subagent dispatchers a nested task's
+    // completion addresses (C.4b's work-family scope — a halted session's
+    // subagent notifications are detained exactly like main's). Their
+    // notification debt stays owed as written (no
+    // `mark_notification_delivered`, no steer park), so the first tick
+    // after the revive delivers it normally. This is detention, not
+    // failure: no error, no drop, nothing lost.
+    if session.is_halted() {
+        tracing::debug!(
+            session_id = %session_id,
+            "notification delivery detained: session halted"
+        );
+        return;
+    }
 
     // The notification loop addresses the session's canonical main agent
     // (the same pin both the steer recording and the resume restore use) —
@@ -606,10 +623,12 @@ struct NotificationDelivery {
 /// notification turns and the silence-warning turns (B-ADR-16 ① — the
 /// warning reuses the turn machinery's shape but NOT its candidate
 /// selection or dedup state).
-struct InjectionPrompt {
-    text: String,
-    origin: PromptOrigin,
-    origin_wire: serde_json::Value,
+/// `pub(super)`: the halt dual-gate tests drive ONE real injection turn
+/// through it (the sticky-probe regression, `hc_halt_zero_call_tests`).
+pub(super) struct InjectionPrompt {
+    pub(super) text: String,
+    pub(super) origin: PromptOrigin,
+    pub(super) origin_wire: serde_json::Value,
 }
 
 /// The key of a parked notification origin (None for anything else —
@@ -822,7 +841,7 @@ async fn run_notification_turn(
 /// marker lands after the message (terminal notifications only — the
 /// silence warning carries no durable debt and passes `None`).
 #[expect(clippy::too_many_arguments)]
-async fn run_injection_turn(
+pub(super) async fn run_injection_turn(
     index: Option<Arc<SessionIndex>>,
     registry: &Arc<WorkspaceRegistry>,
     turn_flows: &TurnFlowMap,
@@ -1054,6 +1073,13 @@ async fn run_injection_turn(
         // No mid-turn guard: the notification turn's consistency posture is
         // out of invariant 2's scope (the interactive turn's journal is).
         None,
+        // The inner session-halt gate (turn-cancellation-and-halt §5): a
+        // stop landing after this dispatch started must still refuse the
+        // notification turn's next LLM call.
+        Some(Arc::new({
+            let session = Arc::clone(session);
+            move || session.is_halted()
+        })),
         (session_id.to_string(), addressee_id.to_string()),
     )
     .await;
@@ -1211,6 +1237,19 @@ pub(super) async fn deliver_due_silence_warnings(
     else {
         return;
     };
+    // The outer session-halt gate (turn-cancellation-and-halt §5): a halted
+    // session detains the silence warnings too — nothing is injected, marked
+    // or parked. The debt here is the episode entry: a task whose episode
+    // would have been marked stays owed, and the scan resumes normally after
+    // the revive. Deliberately BEFORE the episode bookkeeping below, so even
+    // the in-memory `warned` set is left untouched.
+    if session.is_halted() {
+        tracing::debug!(
+            session_id = %session_id,
+            "silence warning delivery detained: session halted"
+        );
+        return;
+    }
     let now = std::time::Instant::now();
 
     // Episode bookkeeping: every running task's anchor is snapshotted;

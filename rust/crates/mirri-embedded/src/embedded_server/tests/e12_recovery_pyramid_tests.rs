@@ -75,6 +75,7 @@ async fn should_restore_from_backup_when_primary_corrupt() {
             pinned: false,
             pinned_at: None,
             pin_color: None,
+            halted: false,
         }])
         .unwrap();
     drop(index);

@@ -954,6 +954,7 @@ async fn should_keep_the_negotiated_roots_listing_clean_when_the_shared_home_reg
                 pin_color: None,
                 last_used_at: None,
                 pre_compressed_size: None,
+                halted: false,
             })
             .expect("the foreign index row is seeded");
     }

@@ -1,11 +1,12 @@
 <!-- apps/mirri-web/src/components/chat/ThinkingBlock.vue -->
-<!-- Two-phase presentation. While this block is streaming it shows the full
-     text with no height clamp (the container grows as the stream does). When
-     the stream ends the block folds into a one-line "Thought · duration"
-     header (Claude-style); clicking the header toggles an inline expand of
-     the full text, clamped to a scrollable ~8-line window. -->
+<!-- Collapsed by default, one line tall: while the block streams the header
+     reads "Thinking"; once the stream ends it becomes "Thought 1s". The chevron
+     that says "this opens" stays hidden until hover/focus (always shown on
+     touch), so the resting transcript carries no affordance clutter. Opening
+     reveals the reasoning in a scrollable ~6-line window — while still
+     streaming that window follows the newest line. -->
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { iconSvg } from '../../lib/icons';
 import { createScrollFollow } from '../../lib/scrollFollow';
@@ -15,34 +16,29 @@ const props = withDefaults(
     text: string;
     mobile?: boolean;
     streaming?: boolean;
-    foldable?: boolean;
-    /** Client-side measured thinking duration (ms) — shown in the folded
-     * header after streaming ends. Absent for snapshot-loaded turns. */
+    /** Client-side measured thinking duration (ms) — shown in the header once
+     * the stream ends. Absent for snapshot-loaded turns. */
     durationMs?: number;
   }>(),
-  { mobile: false, streaming: false, foldable: true },
+  { mobile: false, streaming: false },
 );
 
 const { t } = useI18n();
 
-// Live window while streaming, header + inline expand afterwards.
-const paragraphs = computed(() =>
-  props.text
-    .split(/\n{2,}/)
-    .filter((p) => p.trim().length > 0),
-);
+/** Whitespace-only reasoning (e.g. an encrypted signature with no readable
+ * text) never renders a block, let alone an empty toggle. A live step may hold
+ * no text for a moment — the header alone carries that state. */
+const hasContent = computed(() => props.text.trim().length > 0);
+const visible = computed(() => props.streaming || hasContent.value);
 
-/** While streaming, lock to the simple <pre> path — no header, no expand UI.
- * The folded header only appears after the stream ends. */
-const isFoldable = computed(
-  () => props.foldable && !props.streaming && paragraphs.value.length > 1,
-);
-
-const expanded = ref(false);
-
+const open = ref(false);
 const bodyEl = ref<HTMLElement | null>(null);
 
-/** Humanized duration for the folded header ("3s", "1m 5s", …). */
+const headerLabel = computed(() =>
+  props.streaming ? t('thinking.activeLabel') : t('thinking.label'),
+);
+
+/** Humanized duration for the header ("3s", "1m 5s", …). */
 const durationLabel = computed(() => {
   const ms = props.durationMs;
   if (ms === undefined || ms < 0) return null;
@@ -56,9 +52,7 @@ const durationLabel = computed(() => {
     : t('thinking.durationMinutesSeconds', { m: minutes, s: seconds });
 });
 
-const iconSparkles = iconSvg('sparkles', 'sm');
-const iconChevronDown = iconSvg('chevron-down', 'sm');
-const iconChevronUp = iconSvg('chevron-up', 'sm');
+const iconChevronRight = iconSvg('chevron-right', 'sm');
 
 // Direction-based bottom follow (same convention as the main conversation
 // pane): scrolling up stops the follow outright — with a distance-only check
@@ -66,14 +60,16 @@ const iconChevronUp = iconSvg('chevron-up', 'sm');
 // user's upward scroll can accumulate.
 const follow = createScrollFollow(() => bodyEl.value);
 
-// On mount, a streaming block must land on its LATEST line. After a page refresh
-// mid-stream the whole thinking text is present at once with scrollTop 0, so the
-// follow state alone would otherwise leave the live window parked at the top.
-// A static/historical block is left at its start (we don't pin it).
-onMounted(() => {
-  if (!props.streaming) return;
-  follow.scrollToBottom();
-});
+// The body mounts on open, so this is the only place a live window can be
+// pinned to its newest line: a fresh open (and every re-open, however the
+// follow was left) must start at the end, not at whatever scrollTop the last
+// open happened to leave behind.
+async function toggle(): Promise<void> {
+  open.value = !open.value;
+  if (!open.value) return;
+  await nextTick();
+  if (props.streaming) follow.scrollToBottom();
+}
 
 watch(
   () => props.text,
@@ -81,7 +77,6 @@ watch(
     if (!props.streaming) return;
     void follow.onContentGrow();
   },
-  { immediate: true },
 );
 
 // Wheel/touch arrive BEFORE the browser dispatches `scroll` — stop the follow
@@ -98,38 +93,31 @@ function onBodyTouch(): void {
 </script>
 
 <template>
-  <div class="think" :class="{ mob: mobile, 'is-streaming': streaming }">
-    <!-- Streaming: live scrolling window -->
+  <div
+    v-if="visible"
+    class="think"
+    :class="{ mob: mobile, 'is-streaming': streaming, 'is-open': open }"
+  >
+    <button
+      class="think-hd"
+      type="button"
+      :aria-expanded="open"
+      :disabled="!hasContent"
+      @click="toggle"
+    >
+      <span class="think-label">{{ headerLabel }}</span>
+      <span v-if="durationLabel && !streaming" class="think-dur">{{ durationLabel }}</span>
+      <span
+        v-if="hasContent"
+        class="think-chev"
+        :class="{ 'is-open': open }"
+        v-html="iconChevronRight"
+      />
+    </button>
     <pre
-      v-if="streaming"
+      v-if="open"
       ref="bodyEl"
       class="tc"
-      @scroll.passive="follow.onScroll"
-      @wheel.passive="onBodyWheel"
-      @touchstart.passive="onBodyTouch"
-    >{{ text }}</pre>
-    <!-- Ended: header line, click toggles the inline expand -->
-    <div v-else-if="isFoldable" class="fold">
-      <button class="fold-header" type="button" @click="expanded = !expanded">
-        <span class="fold-icon" v-html="iconSparkles" />
-        <span class="fold-label">{{ t('thinking.label') }}</span>
-        <span v-if="durationLabel" class="fold-duration">· {{ durationLabel }}</span>
-        <span class="fold-chevron" v-html="expanded ? iconChevronUp : iconChevronDown" />
-      </button>
-      <pre
-        v-if="expanded"
-        ref="bodyEl"
-        class="tc tc-expanded"
-        @scroll.passive="follow.onScroll"
-        @wheel.passive="onBodyWheel"
-        @touchstart.passive="onBodyTouch"
-      >{{ text }}</pre>
-    </div>
-    <!-- Single-paragraph or explicitly non-foldable: always show full content -->
-    <pre
-      v-else
-      ref="bodyEl"
-      class="tc tc-expanded"
       @scroll.passive="follow.onScroll"
       @wheel.passive="onBodyWheel"
       @touchstart.passive="onBodyTouch"
@@ -140,89 +128,99 @@ function onBodyTouch(): void {
 <style scoped>
 .think {
   margin: 0;
+  /* The two knobs the opened body is measured with: the line-height it resolves
+     against, and how many lines the window shows. Mobile only changes the
+     line-height token, so every clamp below follows along. */
+  --think-leading: var(--leading-relaxed);
+  --think-open-lines: 6;
 }
 
-/* ---- Streaming: full height, no clamp ---- */
-.tc {
-  font: var(--text-base)/var(--leading-relaxed) var(--font-mono);
-  color: var(--color-text-muted);
-  white-space: pre-wrap;
-  word-break: break-word;
-  margin: 0;
-  max-height: calc(var(--leading-relaxed) * 1em * 2);
-  overflow-y: scroll;
-  scrollbar-gutter: stable;
-  overflow-anchor: none;
-}
-
-/* While streaming the live window grows unbounded so the user sees the
-   whole thinking process; the 2-line clamp above only applies to the
-   non-streaming render paths. Streaming text also steps one shade darker
-   (muted) for readability; the settled presentation keeps the faint tone. */
-.think.is-streaming .tc {
-  max-height: none;
-  overflow-y: visible;
-  scrollbar-gutter: auto;
-  color: var(--color-text-muted);
-}
-
-/* ---- Ended: folded header + inline expand ---- */
-.fold {
-  display: flex;
-  flex-direction: column;
-}
-
-.fold-header {
+/* ---- Header: the whole resting state of the block ---- */
+.think-hd {
   display: inline-flex;
   align-items: center;
-  gap: 0.4em;
+  gap: 0.35em;
   width: fit-content;
   padding: 0;
   border: none;
   background: none;
-  font: var(--text-sm)/var(--leading-normal) var(--font-ui);
-  color: var(--color-text-faint);
+  font: var(--text-base)/var(--leading-normal) var(--font-ui);
+  color: var(--color-text-muted);
   cursor: pointer;
   user-select: none;
 }
 
-.fold-header:hover {
-  color: var(--color-text);
+/* A streaming step with no text yet is a status line, not a toggle: no pointer
+   affordance and no chevron until there is something to reveal. */
+.think-hd:disabled {
+  cursor: default;
 }
 
-.fold-icon {
+.think-dur {
+  color: var(--color-text-faint);
+}
+
+/* The "this opens" hint: hidden while resting, revealed on hover/focus so the
+   affordance appears exactly when the user is looking for one. It rotates 90°
+   into the open chevron, so open/close reads as one continuous motion. */
+.think-chev {
   display: inline-flex;
-}
-
-.fold-label {
+  flex: none;
   color: var(--color-text-faint);
+  opacity: 0;
+  transition:
+    opacity var(--duration-fast) var(--ease-out),
+    transform var(--duration-fast) var(--ease-out);
 }
 
-.fold-duration {
-  color: var(--color-text-faint);
+.think-chev.is-open {
+  transform: rotate(90deg);
 }
 
-.fold-chevron {
-  display: inline-flex;
-  color: var(--color-text-faint);
+.think-hd:hover .think-chev,
+.think-hd:focus-visible .think-chev,
+.think.is-open .think-chev {
+  opacity: 1;
 }
 
-/* Expanded body: scrollable, clamped to ~8 lines */
-.tc-expanded {
-  margin-top: 0.25em;
-  max-height: calc(var(--leading-relaxed) * 1em * 8);
+/* Touch has no hover: the chevron is the only signal that the line opens, so
+   it stays visible instead of hiding behind an interaction that cannot happen. */
+@media (hover: none) {
+  .think-chev {
+    opacity: 1;
+  }
+}
+
+/* ---- Opened body: scrollable, clamped to ~6 lines ---- */
+.tc {
+  font: var(--text-base)/var(--think-leading) var(--font-mono);
+  color: var(--color-text-muted);
+  white-space: pre-wrap;
+  word-break: break-word;
+  margin: var(--space-2) 0 0;
+  max-height: calc(var(--think-leading) * 1em * var(--think-open-lines));
+  overflow-y: auto;
+  overflow-anchor: none;
+}
+
+/* While the stream is still running the window follows the newest line, so the
+   reasoning stays readable without the block pushing the answer off screen. The
+   stable scrollbar gutter keeps growth from reflowing the text horizontally
+   each time it crosses the clamp. Text also steps one shade darker (muted) for
+   readability; the settled presentation keeps the transcript's faint tone. */
+.think.is-streaming .tc {
+  scrollbar-gutter: stable;
+  color: var(--color-text-muted);
 }
 
 /* ---- Mobile tweaks ---- */
 .mob {
   margin: 0;
+  /* Mobile uses the tighter line-height; the clamp above resolves through this
+     token, so "6 lines" means the same thing. */
+  --think-leading: var(--leading-normal);
 }
 .mob .tc {
   color: var(--color-text-faint);
-  line-height: var(--leading-normal);
-  max-height: calc(var(--leading-normal) * 1em * 2);
-}
-.mob .tc-expanded {
-  max-height: calc(var(--leading-normal) * 1em * 8);
 }
 </style>

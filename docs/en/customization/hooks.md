@@ -292,20 +292,33 @@ The base fields (`hook_event_name`, `session_id`, `cwd`) are included in every e
   "turn_id": 5,
   "tool_call_id": "call_001",
   "tool_name": "Bash",
-  "action": "allow",
-  "tool_input": { "command": "rm temp.txt" },
-  "display": "rm temp.txt"
+  "action": "run command: rm temp.txt",
+  "display": { "kind": "command", "command": "rm temp.txt", "cwd": "/path/to/project" },
+  "hint": { "kind": "protected_area", "text": "this path needs system authorization" },
+  "reason": "bash destructive command",
+  "grant_dir": "/path/to/project",
+  "tool_input": { "command": "rm temp.txt" }
 }
 ```
+
+The ask fields (`tool_name` through `grant_dir`) are the serialized approval
+payload; `tool_input` is added by the host for observation. `hint`, `reason`,
+and `grant_dir` are omitted when absent. The payload carries no
+`request_id` — the host fires this hook before the gate mints one; a hook
+that wants to correlate with the pending approval uses `tool_call_id`.
 
 | Field | Description |
 |-------|-------------|
 | `turn_id` | The turn number this tool call belongs to |
 | `tool_call_id` | Unique ID for this tool call |
 | `tool_name` | The tool requesting permission |
-| `action` | The permission action being requested |
-| `tool_input` | The arguments passed to the tool |
-| `display` | Human-readable summary of the tool call |
+| `action` | Semantic action text derived from the display (verb + object) |
+| `display` | Structured preview of the tool call (`kind`-tagged object: `command`, `file_io`, `diff`, `search`, `url_fetch`, …) |
+| `hint` | Optional user-facing fact the arguments cannot reveal — `kind` is `resolved_fact` or `protected_area`, plus `text` |
+| `reason` | Optional policy text naming why the ask was raised; for telemetry and hooks, never rendered to the user |
+| `grant_dir` | Optional directory this ask offers for once/session/persist granting |
+| `tool_input` | The raw arguments passed to the tool |
+
 
 ### `PermissionResult`
 

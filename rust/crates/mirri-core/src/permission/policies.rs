@@ -106,10 +106,7 @@ const DEFAULT_APPROVE_TOOLS: &[&str] = &[
 /// then reach YOLO's blanket approval.
 fn is_sensitive_file(path: &str) -> bool {
     let path = path.to_lowercase();
-    let basename = path
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(&path);
+    let basename = path.rsplit(['/', '\\']).next().unwrap_or(&path);
 
     // .env files (except .env.example/.sample/.template)
     if basename.starts_with(".env") {
@@ -522,28 +519,27 @@ impl PermissionPolicy for AgentCronBudgetGatePolicy {
             .unwrap_or_default()
             .to_string();
         match ctx.turn_origin {
-            crate::permission::TurnOriginContext::Cron { workspace: true, .. } => {
-                PermissionPolicyResult::Deny {
-                    reason: Some("agent-cron-budget-gate:workspace-run".to_string()),
-                    message: Some(agent_cron_gate_denial(declared)),
-                }
-            }
+            crate::permission::TurnOriginContext::Cron {
+                workspace: true, ..
+            } => PermissionPolicyResult::Deny {
+                reason: Some("agent-cron-budget-gate:workspace-run".to_string()),
+                message: Some(agent_cron_gate_denial(declared)),
+            },
             _ => match ctx.mode {
-                PermissionMode::Manual | PermissionMode::Yolo => {
-                    PermissionPolicyResult::Ask {
-                        reason: Some(format!(
-                            "SetTimer budget gate: plan '{plan}' declares {} — \
+                PermissionMode::Manual | PermissionMode::Yolo => PermissionPolicyResult::Ask {
+                    reason: Some(format!(
+                        "SetTimer budget gate: plan '{plan}' declares {} — \
                              over the unattended-safe gate of {AGENT_CRON_FIRE_GATE} \
                              fires (or no cap); approve to allow the full budget",
-                            declared
-                                .map(|max| format!("{max} fires"))
-                                .unwrap_or_else(|| "no cap".to_string())
-                        )),
-                        grant_dir: None,
-                        deny_when_unattended: true,
-                        never_auto_approve: false,
-                    }
-                }
+                        declared
+                            .map(|max| format!("{max} fires"))
+                            .unwrap_or_else(|| "no cap".to_string())
+                    )),
+                    grant_dir: None,
+                    hint: None,
+                    deny_when_unattended: true,
+                    never_auto_approve: false,
+                },
                 PermissionMode::Auto => PermissionPolicyResult::Deny {
                     reason: Some("agent-cron-budget-gate:auto-mode".to_string()),
                     message: Some(agent_cron_gate_denial(declared)),
@@ -580,6 +576,16 @@ fn summarize_ips(ips: &[std::net::IpAddr]) -> String {
         format!("{head} (+{})", ips.len() - 3)
     } else {
         head
+    }
+}
+
+/// The hint of a protected-area ask (SDR-009 decision 4): the same
+/// user-facing sentence the ask reason carries, wrapped in the
+/// non-constructible-blank type so the payload's "hint is never blank"
+/// invariant holds by construction.
+fn protected_area_hint(text: &str) -> ApprovalHint {
+    ApprovalHint::ProtectedArea {
+        text: NonEmptyString::new(text).expect("the protected-dir hint is a non-empty constant"),
     }
 }
 
@@ -644,6 +650,17 @@ impl PermissionPolicy for PrivateNetworkFetchAskPolicy {
                 summarize_ips(ips)
             )),
             grant_dir: None,
+            // SDR-009 decision 4: the parameters show a URL, not where it
+            // actually points — the resolution is exactly the "fact the
+            // parameters cannot reveal" the hint vocabulary exists for.
+            hint: Some(ApprovalHint::ResolvedFact {
+                text: NonEmptyString::new(format!(
+                    "this address resolves to a private-network host ({}: {class_name}), \
+                     so the request reaches the local network rather than the public internet",
+                    summarize_ips(ips)
+                ))
+                .expect("the resolution hint sentence carries a literal prefix"),
+            }),
             deny_when_unattended: true,
             never_auto_approve: false,
         }
@@ -735,6 +752,7 @@ impl PermissionPolicy for UserConfiguredAskPolicy {
                         .clone()
                         .or_else(|| Some(format!("Ask rule: {}", rule.pattern))),
                     grant_dir: None,
+                    hint: None,
                     deny_when_unattended: false,
                     never_auto_approve: false,
                 };
@@ -801,6 +819,7 @@ impl PermissionPolicy for ExitPlanModeReviewAskPolicy {
             return PermissionPolicyResult::Ask {
                 reason: Some("plan-review".into()),
                 grant_dir: None,
+                hint: None,
                 deny_when_unattended: false,
                 never_auto_approve: false,
             };
@@ -826,6 +845,7 @@ impl PermissionPolicy for GoalStartReviewAskPolicy {
             return PermissionPolicyResult::Ask {
                 reason: Some("goal-start".into()),
                 grant_dir: None,
+                hint: None,
                 deny_when_unattended: false,
                 never_auto_approve: false,
             };
@@ -871,6 +891,7 @@ impl PermissionPolicy for SensitiveFileAccessAskPolicy {
                 return PermissionPolicyResult::Ask {
                     reason: Some("sensitive-file".into()),
                     grant_dir: None,
+                    hint: None,
                     deny_when_unattended: false,
                     never_auto_approve: false,
                 };
@@ -898,6 +919,7 @@ impl PermissionPolicy for GitControlPathAccessAskPolicy {
                 return PermissionPolicyResult::Ask {
                     reason: Some("git-control-path".into()),
                     grant_dir: None,
+                    hint: None,
                     deny_when_unattended: false,
                     never_auto_approve: false,
                 };
@@ -967,6 +989,7 @@ impl PermissionPolicy for SwarmModeAgentSwarmApprovePolicy {
             return PermissionPolicyResult::Ask {
                 reason: Some("swarm-mode-agent-swarm".into()),
                 grant_dir: None,
+                hint: None,
                 deny_when_unattended: false,
                 never_auto_approve: false,
             };
@@ -996,12 +1019,12 @@ pub const PROTECTED_HOME_CATEGORIES: &[&str] = &["Desktop", "Documents", "Downlo
 /// The user-facing ask reason when a command touches a protected
 /// home directory (English, matching the sentence-form reasons of the
 /// sibling policies in this file).
-pub const PROTECTED_DIR_ASK_REASON: &str =
-    "the command touches a system-protected home directory (this may trigger a system authorization prompt)";
+pub const PROTECTED_DIR_ASK_REASON: &str = "the command touches a system-protected home directory (this may trigger a system authorization prompt)";
 
 /// The user-facing ask reason when a `~`-rooted target cannot be
 /// statically classified as protected or not.
-pub const UNCLASSIFIED_HOME_ASK_REASON: &str = "the home-directory target cannot be statically classified";
+pub const UNCLASSIFIED_HOME_ASK_REASON: &str =
+    "the home-directory target cannot be statically classified";
 
 /// The Bash execution-directory review (US-BH10, layers 2+3): the explicit
 /// `cwd` argument and every statically known `cd`-style target in the command
@@ -1168,6 +1191,7 @@ impl PermissionPolicy for BashExecutionDirectoryAskPolicy {
                             return PermissionPolicyResult::Ask {
                                 reason: Some(PROTECTED_DIR_ASK_REASON.into()),
                                 grant_dir: Some(category),
+                                hint: Some(protected_area_hint(PROTECTED_DIR_ASK_REASON)),
                                 deny_when_unattended: false,
                                 never_auto_approve: false,
                             };
@@ -1175,6 +1199,7 @@ impl PermissionPolicy for BashExecutionDirectoryAskPolicy {
                         return PermissionPolicyResult::Ask {
                             reason: Some(UNCLASSIFIED_HOME_ASK_REASON.into()),
                             grant_dir: Some(expanded),
+                            hint: None,
                             deny_when_unattended: false,
                             never_auto_approve: false,
                         };
@@ -1194,6 +1219,7 @@ impl PermissionPolicy for BashExecutionDirectoryAskPolicy {
                         return PermissionPolicyResult::Ask {
                             reason: Some(PROTECTED_DIR_ASK_REASON.into()),
                             grant_dir: Some(category),
+                            hint: Some(protected_area_hint(PROTECTED_DIR_ASK_REASON)),
                             deny_when_unattended: false,
                             never_auto_approve: false,
                         };
@@ -1203,6 +1229,7 @@ impl PermissionPolicy for BashExecutionDirectoryAskPolicy {
                             "the execution directory is outside the workspace sandbox".into(),
                         ),
                         grant_dir: Some(canonical),
+                        hint: None,
                         deny_when_unattended: false,
                         never_auto_approve: false,
                     };
@@ -1216,6 +1243,7 @@ impl PermissionPolicy for BashExecutionDirectoryAskPolicy {
                             "the execution directory escapes the workspace sandbox".into(),
                         ),
                         grant_dir: None,
+                        hint: None,
                         deny_when_unattended: false,
                         never_auto_approve: false,
                     };
@@ -1239,6 +1267,7 @@ impl PermissionPolicy for BashExecutionDirectoryAskPolicy {
             return PermissionPolicyResult::Ask {
                 reason: Some(PROTECTED_DIR_ASK_REASON.into()),
                 grant_dir: Some(category),
+                hint: Some(protected_area_hint(PROTECTED_DIR_ASK_REASON)),
                 deny_when_unattended: false,
                 never_auto_approve: false,
             };
@@ -1343,12 +1372,14 @@ impl PermissionPolicy for WorkspaceBoundaryPolicy {
             Some(_) => PermissionPolicyResult::Ask {
                 reason: Some("outside-sandbox path rule".into()),
                 grant_dir: Some(grant_dir),
+                hint: None,
                 deny_when_unattended: false,
                 never_auto_approve: false,
             },
             None => PermissionPolicyResult::Ask {
                 reason: Some("the path is outside the workspace sandbox".into()),
                 grant_dir: Some(grant_dir),
+                hint: None,
                 deny_when_unattended: false,
                 never_auto_approve: false,
             },
@@ -1425,6 +1456,7 @@ impl PermissionPolicy for GitCwdWriteApprovePolicy {
                 return PermissionPolicyResult::Ask {
                     reason: Some("git-cwd-write".into()),
                     grant_dir: None,
+                    hint: None,
                     deny_when_unattended: false,
                     never_auto_approve: false,
                 };
@@ -1457,6 +1489,7 @@ impl PermissionPolicy for CreateScheduledTaskNeverAutoApprovePolicy {
             return PermissionPolicyResult::Ask {
                 reason: Some("workspace scheduled task creation requires user approval".into()),
                 grant_dir: None,
+                hint: None,
                 deny_when_unattended: false,
                 never_auto_approve: true,
             };
@@ -1474,6 +1507,7 @@ impl PermissionPolicy for FallbackAskPolicy {
         PermissionPolicyResult::Ask {
             reason: Some("fallback".into()),
             grant_dir: None,
+            hint: None,
             deny_when_unattended: false,
             never_auto_approve: false,
         }
@@ -1486,6 +1520,7 @@ mod tests {
     use std::sync::Arc;
 
     use crate::cancel::CancelToken;
+    use crate::session::approval_payload::{ApprovalHint, NonEmptyString};
     use crate::swarm::SwarmModeTrigger;
     use crate::tool::ToolAccess;
 
@@ -1568,7 +1603,10 @@ mod tests {
     fn gate_bundle() -> GateBundle {
         GateBundle {
             args: serde_json::json!({ "cron": "* * * * *", "recurring": true }),
-            display: ToolInputDisplay::Generic { summary: "cron".into() },
+            display: ToolInputDisplay::Generic {
+                summary: crate::session::approval_payload::NonEmptyString::new("cron")
+                    .expect("literal summary is non-empty"),
+            },
             cancel: CancelToken::new(),
             approvals: HashSet::new(),
         }
@@ -1711,7 +1749,10 @@ mod tests {
     fn should_pass_when_the_tool_is_not_cron_create() {
         // A non-SetTimer tool never hits the gate.
         let args = serde_json::json!({ "command": "ls" });
-        let display = ToolInputDisplay::Generic { summary: "ls".into() };
+        let display = ToolInputDisplay::Generic {
+            summary: crate::session::approval_payload::NonEmptyString::new("ls")
+                .expect("literal summary is non-empty"),
+        };
         let cancel = CancelToken::new();
         let ctx = PermissionPolicyContext {
             tool_name: "Bash",
@@ -1824,7 +1865,8 @@ mod tests {
     ) -> PermissionPolicyResult {
         let cancel = CancelToken::new();
         let display = ToolInputDisplay::Generic {
-            summary: "test".into(),
+            summary: crate::session::approval_payload::NonEmptyString::new("test")
+                .expect("literal summary is non-empty"),
         };
         let ctx = PermissionPolicyContext {
             tool_name,
@@ -1864,7 +1906,8 @@ mod tests {
     ) -> PermissionPolicyResult {
         let cancel = CancelToken::new();
         let display = ToolInputDisplay::Generic {
-            summary: "test".into(),
+            summary: crate::session::approval_payload::NonEmptyString::new("test")
+                .expect("literal summary is non-empty"),
         };
         let args = serde_json::json!({ "url": url });
         let approval_rule = crate::tools::net_class::host_of_url(url)
@@ -2375,7 +2418,8 @@ mod tests {
 
         let cancel = CancelToken::new();
         let display = ToolInputDisplay::Generic {
-            summary: "test".into(),
+            summary: crate::session::approval_payload::NonEmptyString::new("test")
+                .expect("literal summary is non-empty"),
         };
         let args = serde_json::Value::Null;
         let ctx = PermissionPolicyContext {
@@ -2499,7 +2543,8 @@ mod tests {
 
         let cancel = CancelToken::new();
         let display = ToolInputDisplay::Generic {
-            summary: "test".into(),
+            summary: crate::session::approval_payload::NonEmptyString::new("test")
+                .expect("literal summary is non-empty"),
         };
         let args = serde_json::Value::Null;
         let ctx = PermissionPolicyContext {
@@ -2543,7 +2588,8 @@ mod tests {
 
         let cancel = CancelToken::new();
         let display = ToolInputDisplay::Generic {
-            summary: "test".into(),
+            summary: crate::session::approval_payload::NonEmptyString::new("test")
+                .expect("literal summary is non-empty"),
         };
         let args = serde_json::Value::Null;
         let ctx = PermissionPolicyContext {
@@ -2580,7 +2626,8 @@ mod tests {
     ) -> PermissionPolicyResult {
         let cancel = CancelToken::new();
         let display = ToolInputDisplay::Generic {
-            summary: "test".into(),
+            summary: crate::session::approval_payload::NonEmptyString::new("test")
+                .expect("literal summary is non-empty"),
         };
         let ctx = PermissionPolicyContext {
             tool_name,
@@ -2966,6 +3013,8 @@ mod tests {
         let args = serde_json::json!({ "command": command });
         let display = ToolInputDisplay::Command {
             command: command.to_string(),
+            cwd: None,
+            danger: None,
         };
         let cancel = CancelToken::new();
         let approvals: HashSet<String> = approvals.iter().map(|s| s.to_string()).collect();
@@ -2990,28 +3039,48 @@ mod tests {
     #[test]
     fn should_deny_a_command_matching_a_user_deny_rule() {
         let rules = [rule(RuleDecision::Deny, "Bash(rm *)")];
-        let r = eval_bash(&UserConfiguredDenyPolicy::default(), "rm -rf /tmp/x", &rules, &[]);
+        let r = eval_bash(
+            &UserConfiguredDenyPolicy::default(),
+            "rm -rf /tmp/x",
+            &rules,
+            &[],
+        );
         assert!(matches!(r, PermissionPolicyResult::Deny { .. }));
     }
 
     #[test]
     fn should_approve_a_command_matching_a_user_allow_rule() {
         let rules = [rule(RuleDecision::Allow, "Bash(git status)")];
-        let r = eval_bash(&UserConfiguredAllowPolicy::default(), "git status", &rules, &[]);
+        let r = eval_bash(
+            &UserConfiguredAllowPolicy::default(),
+            "git status",
+            &rules,
+            &[],
+        );
         assert!(matches!(r, PermissionPolicyResult::Approve { .. }));
     }
 
     #[test]
     fn should_not_approve_a_different_command_of_the_same_tool() {
         let rules = [rule(RuleDecision::Allow, "Bash(git status)")];
-        let r = eval_bash(&UserConfiguredAllowPolicy::default(), "git push", &rules, &[]);
+        let r = eval_bash(
+            &UserConfiguredAllowPolicy::default(),
+            "git push",
+            &rules,
+            &[],
+        );
         assert!(matches!(r, PermissionPolicyResult::Pass));
     }
 
     #[test]
     fn should_ask_when_a_user_ask_rule_matches_the_command() {
         let rules = [rule(RuleDecision::Ask, "Bash(git push*)")];
-        let r = eval_bash(&UserConfiguredAskPolicy::default(), "git push origin x", &rules, &[]);
+        let r = eval_bash(
+            &UserConfiguredAskPolicy::default(),
+            "git push origin x",
+            &rules,
+            &[],
+        );
         assert!(matches!(r, PermissionPolicyResult::Ask { .. }));
     }
 
@@ -3059,6 +3128,8 @@ mod tests {
     ) -> PermissionPolicyResult {
         let display = ToolInputDisplay::Command {
             command: command.to_string(),
+            cwd: None,
+            danger: None,
         };
         let cancel = CancelToken::new();
         let ctx = PermissionPolicyContext {
@@ -3114,7 +3185,13 @@ mod tests {
         let (root, outside, _f) = outside_file_fixture();
         let args = serde_json::json!({ "command": "ls", "cwd": outside.path() });
         let r = eval_dir(&dir_policy(&root), args, "ls");
-        assert!(matches!(r, PermissionPolicyResult::Ask { .. }));
+        // SDR-009 decision 4: an internal-identifier site — the plain
+        // outside-sandbox ask carries no hint (the display's own `cwd` is
+        // the fact), so the card gains no explanatory noise.
+        match r {
+            PermissionPolicyResult::Ask { hint, .. } => assert!(hint.is_none()),
+            other => panic!("an outside cwd must Ask, got {other:?}"),
+        }
     }
 
     #[test]
@@ -3178,14 +3255,15 @@ mod tests {
         let args = serde_json::json!({ "command": "ls", "cwd": "../../outside" });
         let r = eval_dir(&dir_policy(&root), args, "ls");
         let PermissionPolicyResult::Ask {
-            reason,
-            grant_dir,
-            ..
+            reason, grant_dir, ..
         } = r
         else {
             panic!("a relative parent-segment cwd must ask, got {r:?}");
         };
-        assert!(grant_dir.is_none(), "a relative escape carries no grant dir");
+        assert!(
+            grant_dir.is_none(),
+            "a relative escape carries no grant dir"
+        );
         assert!(
             reason
                 .as_deref()
@@ -3242,7 +3320,10 @@ mod tests {
         );
         // US-BH11 behavior change: the `~` target now asks conservatively
         // (it cannot be statically classified), it is no longer skipped.
-        let PermissionPolicyResult::Ask { reason, grant_dir, .. } = r else {
+        let PermissionPolicyResult::Ask {
+            reason, grant_dir, ..
+        } = r
+        else {
             panic!("an unclassified home-prefixed switch must Ask, got {r:?}");
         };
         assert_eq!(grant_dir, Some(home.path().join("x")));
@@ -3272,6 +3353,7 @@ mod tests {
         let PermissionPolicyResult::Ask {
             reason,
             grant_dir,
+            hint,
             ..
         } = r
         else {
@@ -3279,6 +3361,14 @@ mod tests {
         };
         assert_eq!(grant_dir, Some(os_home.join("Desktop")));
         assert_eq!(reason.as_deref(), Some(PROTECTED_DIR_ASK_REASON));
+        // SDR-009 decision 4: a protected area is one of the two facts the
+        // parameters cannot reveal — the card must say so.
+        assert_eq!(
+            hint,
+            Some(ApprovalHint::ProtectedArea {
+                text: NonEmptyString::new(PROTECTED_DIR_ASK_REASON).unwrap(),
+            })
+        );
         let _ = home; // fixture owns the tempdir lifetime
     }
 
@@ -3294,9 +3384,7 @@ mod tests {
             "cp x ~/Downloads/y",
         );
         let PermissionPolicyResult::Ask {
-            reason,
-            grant_dir,
-            ..
+            reason, grant_dir, ..
         } = r
         else {
             panic!("a protected Downloads argument must Ask, got {r:?}");
@@ -3312,15 +3400,9 @@ mod tests {
     fn should_ask_via_the_expanded_absolute_form() {
         let (_home, policy, os_home) = home_fixture();
         let cmd = format!("cp x {}/Desktop/y", os_home.display());
-        let r = eval_dir(
-            &policy,
-            serde_json::json!({ "command": &cmd }),
-            &cmd,
-        );
+        let r = eval_dir(&policy, serde_json::json!({ "command": &cmd }), &cmd);
         let PermissionPolicyResult::Ask {
-            reason,
-            grant_dir,
-            ..
+            reason, grant_dir, ..
         } = r
         else {
             panic!("an expanded-form protected target must Ask, got {r:?}");
@@ -3380,9 +3462,7 @@ mod tests {
             "cd ~/somewhere && ls",
         );
         let PermissionPolicyResult::Ask {
-            reason,
-            grant_dir,
-            ..
+            reason, grant_dir, ..
         } = r
         else {
             panic!("an unclassified home target must Ask conservatively, got {r:?}");
@@ -3405,16 +3485,8 @@ mod tests {
             Some(Arc::new(WorkspacePaths::new(root.path().into()))),
             None,
         );
-        for cmd in [
-            "ls ~/Desktop",
-            "cp x ~/Downloads/y",
-            "cd ~/somewhere && ls",
-        ] {
-            let r = eval_dir(
-                &policy,
-                serde_json::json!({ "command": cmd }),
-                cmd,
-            );
+        for cmd in ["ls ~/Desktop", "cp x ~/Downloads/y", "cd ~/somewhere && ls"] {
+            let r = eval_dir(&policy, serde_json::json!({ "command": cmd }), cmd);
             assert!(
                 matches!(r, PermissionPolicyResult::Pass),
                 "unwired os_home must keep the legacy skip for '{cmd}', got {r:?}"
@@ -3433,11 +3505,7 @@ mod tests {
             "echo MyDesktop notes",
             "echo desktop-case-style",
         ] {
-            let r = eval_dir(
-                &policy,
-                serde_json::json!({ "command": cmd }),
-                cmd,
-            );
+            let r = eval_dir(&policy, serde_json::json!({ "command": cmd }), cmd);
             assert!(
                 matches!(r, PermissionPolicyResult::Pass),
                 "prose mention must not hit the protected scan: '{cmd}' → {r:?}"
@@ -3463,15 +3531,9 @@ mod tests {
         );
         let os_home = home.path().to_path_buf();
         let cmd = format!("cd {}/Desktop && ls", os_home.display());
-        let r = eval_dir(
-            &policy,
-            serde_json::json!({ "command": &cmd }),
-            &cmd,
-        );
+        let r = eval_dir(&policy, serde_json::json!({ "command": &cmd }), &cmd);
         let PermissionPolicyResult::Ask {
-            reason,
-            grant_dir,
-            ..
+            reason, grant_dir, ..
         } = r
         else {
             panic!("a home-absolute cd target must Ask, got {r:?}");
@@ -3535,11 +3597,7 @@ mod tests {
         // hooks.rs pipeline does.
         paths.add_additional(grant_dir.unwrap());
         for cmd in ["ls ~/desktop", "ls ~/Desktop"] {
-            let r = eval_dir(
-                &policy,
-                serde_json::json!({ "command": cmd }),
-                cmd,
-            );
+            let r = eval_dir(&policy, serde_json::json!({ "command": cmd }), cmd);
             assert!(
                 matches!(r, PermissionPolicyResult::Pass),
                 "a granted category must not re-ask for '{cmd}', got {r:?}"

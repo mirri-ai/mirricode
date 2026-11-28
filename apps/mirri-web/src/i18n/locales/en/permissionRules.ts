@@ -3,7 +3,7 @@ export default {
   desc: 'User-level rules from your config.toml — they apply to every session without a restart. This face manages user rules only.',
   v3Only: 'Rule management needs the rust (v3) backend',
   empty: 'No rules configured',
-  emptyHint: 'Add a rule below, or approve a tool from a session and choose "Always allow".',
+  emptyHint: 'Add a rule below. Rules the engine saved for you arrive here too.',
   selectPrompt: 'Select a rule to inspect it',
   backToList: 'Back to list',
   decisionLabel: 'Decision',

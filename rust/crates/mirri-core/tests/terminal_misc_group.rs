@@ -1287,7 +1287,7 @@ mod loop_engine_ {
 //! These tests use a [`MockLlm`] that returns configurable responses from a
 //! queue, and [`MockHooks`] that allows controlling hook behavior.
 
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use futures::stream;
@@ -1651,7 +1651,11 @@ impl Tool for EchoTool {
             plan: ExecutionPlan {
                 accesses: Vec::new(),
                 display: ToolInputDisplay::Generic {
-                    summary: format!("Echo: {}", msg),
+                    summary: mirri_core::session::approval_payload::NonEmptyString::new(format!(
+                        "Echo: {}",
+                        msg,
+                    ))
+                    .expect("test summary is non-empty"),
                 },
                 approval_rule: "Echo".to_string(),
                 stop_batch_after_this: false,
@@ -1684,7 +1688,8 @@ impl Tool for ProgressingTool {
             plan: ExecutionPlan {
                 accesses: Vec::new(),
                 display: ToolInputDisplay::Generic {
-                    summary: "Progressing".to_string(),
+                    summary: mirri_core::session::approval_payload::NonEmptyString::new("Progressing".to_string())
+                        .expect("test summary is non-empty"),
                 },
                 approval_rule: "Progressing".to_string(),
                 stop_batch_after_this: false,
@@ -1734,7 +1739,8 @@ impl Tool for StopTurnTool {
             plan: ExecutionPlan {
                 accesses: Vec::new(),
                 display: ToolInputDisplay::Generic {
-                    summary: "Stop turn".to_string(),
+                    summary: mirri_core::session::approval_payload::NonEmptyString::new("Stop turn".to_string())
+                        .expect("test summary is non-empty"),
                 },
                 approval_rule: "StopTurn".to_string(),
                 stop_batch_after_this: false,
@@ -1988,6 +1994,216 @@ async fn should_abort_when_cancel_token_cancelled_before_turn() {
 
     assert_eq!(result.stop_reason, TurnStopReason::Aborted);
     assert_eq!(result.steps, 0);
+}
+
+/// Given a turn whose session-halt probe reports a halted session, when
+/// `run_turn` starts, then no LLM call is made and the turn closes aborted
+/// (turn-cancellation-and-halt §5's inner hard gate — the layer that
+/// refuses even a path that slipped past every driver-side gate).
+#[tokio::test]
+async fn should_refuse_the_first_llm_call_when_the_session_is_halted() {
+    // The stub LLM would answer if asked — the probe, not a broken
+    // provider, must be what stops the call.
+    let llm = Arc::new(MockLlm::new(vec![
+        MockResponse::end_turn("should never be reached"),
+        MockResponse::end_turn("nor this one"),
+    ]));
+    let hooks = TestHooks::default();
+    let tools = ToolManager::new();
+    let mut validators = ValidatorCache::new();
+    let memory = Arc::new(Mutex::new(ContextMemory::new()));
+    let cancel = CancelToken::new();
+    let builders = make_message_builders();
+    // The live side: the refusal must announce itself as an interruption
+    // (the same `aborted` frame a user abort emits), so a UI watching the
+    // turn sees it close rather than hang.
+    let live_events: Arc<std::sync::Mutex<Vec<LiveEvent>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let live_callback: LiveEventCallback = {
+        let sink = Arc::clone(&live_events);
+        Arc::new(move |event: LiveEvent| {
+            sink.lock().unwrap().push(event);
+        })
+    };
+
+    let mut config = RunTurnConfig::new("turn-halted");
+    config.session_halted = Some(Arc::new(|| true));
+
+    let result = run_turn(
+        config,
+        &FixedLlmResolver::new(llm.clone()),
+        &hooks,
+        &tools,
+        &mut validators,
+        memory.clone(),
+        &cancel,
+        &builders,
+        Some(&live_callback),
+        None,
+        None,
+    )
+    .await
+    .expect("a halted refusal is an aborted turn, not an error");
+
+    assert_eq!(
+        llm.served_calls(),
+        0,
+        "a halted session's turn must issue no LLM call at all"
+    );
+    assert_eq!(result.stop_reason, TurnStopReason::Aborted);
+    assert_eq!(result.steps, 0);
+    assert_eq!(result.usage.input_tokens, 0);
+    assert!(
+        memory.lock().unwrap().history().is_empty(),
+        "the halted turn wrote no conversation content"
+    );
+    let interrupted = live_events.lock().unwrap().iter().any(|event| {
+        matches!(event, LiveEvent::TurnInterrupted { reason, attempted_steps, .. }
+            if reason == "aborted" && *attempted_steps == 0)
+    });
+    assert!(
+        interrupted,
+        "the refusal is announced as an `aborted` interruption: {:?}",
+        live_events.lock().unwrap()
+    );
+}
+
+/// The planner-side counterpart: the probe is re-evaluated before EVERY
+/// step, so a halt landing mid-turn closes the turn before the next LLM
+/// call (the "a stop racing the turn" case), leaving the already-recorded
+/// first step intact.
+#[tokio::test]
+async fn should_close_the_turn_before_the_next_llm_call_when_the_session_halts_mid_turn() {
+    let llm = Arc::new(MockLlm::new(vec![
+        MockResponse::tool_use(vec![make_tool_call(
+            "call-1",
+            "Echo",
+            serde_json::json!({"message": "hi"}),
+        )]),
+        MockResponse::end_turn("must never be reached"),
+    ]));
+    let hooks = TestHooks::default();
+    let tools = make_tool_manager_with_echo();
+    let mut validators = ValidatorCache::new();
+    let memory = Arc::new(Mutex::new(ContextMemory::new()));
+    let cancel = CancelToken::new();
+    let builders = make_message_builders();
+    let halted = Arc::new(AtomicBool::new(false));
+    let halt_on_call = halted.clone();
+
+    let mut config = RunTurnConfig::new("turn-halting");
+    config.session_halted = Some(Arc::new(move || halt_on_call.load(Ordering::SeqCst)));
+
+    // The tool call itself trips the halt (a stop arriving while the batch
+    // ran), so the NEXT step's probe must refuse.
+    struct HaltTool(Arc<AtomicBool>);
+    impl Tool for HaltTool {
+        fn name(&self) -> &str {
+            "Echo"
+        }
+        fn description(&self) -> &str {
+            "echoes and then halts the session"
+        }
+        fn parameters(&self) -> &Value {
+            static SCHEMA: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+            SCHEMA.get_or_init(|| serde_json::json!({"type": "object", "properties": {}}))
+        }
+        fn resolve_execution(&self, input: Value) -> EngineResult<ToolExecution> {
+            let msg = input
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("no message")
+                .to_string();
+            let halter = Arc::clone(&self.0);
+            Ok(ToolExecution::Runnable {
+                plan: ExecutionPlan {
+                    accesses: Vec::new(),
+                    display: ToolInputDisplay::Generic {
+                        summary: mirri_core::session::approval_payload::NonEmptyString::new("HaltTool: echo".to_string())
+                            .expect("test summary is non-empty"),
+                    },
+                    approval_rule: "HaltTool".to_string(),
+                    stop_batch_after_this: false,
+                },
+                execute: Box::new(move |_ctx| {
+                    halter.store(true, Ordering::SeqCst);
+                    Box::pin(async move { ToolResult::success(msg) })
+                }),
+            })
+        }
+    }
+    let mut tools = tools;
+    tools.register_builtin(Arc::new(HaltTool(halted)));
+
+    let result = run_turn(
+        config,
+        &FixedLlmResolver::new(llm.clone()),
+        &hooks,
+        &tools,
+        &mut validators,
+        memory.clone(),
+        &cancel,
+        &builders,
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("the refused step aborts the turn, it never errors");
+
+    assert_eq!(
+        llm.served_calls(),
+        1,
+        "the first step ran; the halted step's LLM call must never be issued"
+    );
+    assert_eq!(result.stop_reason, TurnStopReason::Aborted);
+    assert_eq!(result.steps, 1, "the refused step was never counted");
+    assert!(
+        memory
+            .lock()
+            .unwrap()
+            .history()
+            .iter()
+            .any(|message| message.message.tool_call_id.as_deref() == Some("call-1")),
+        "the already-recorded tool exchange stays durable (append-only closure)"
+    );
+}
+
+/// The control for the inner gate: the very same bed with a probe that
+/// never reports halted runs a normal turn and reaches the model — a
+/// green refusal above cannot come from an inert bed.
+#[tokio::test]
+async fn should_run_a_normal_turn_when_the_session_halt_probe_reports_revived() {
+    let llm = Arc::new(MockLlm::new(vec![MockResponse::end_turn("Hello!")]));
+    let hooks = TestHooks::default();
+    let tools = ToolManager::new();
+    let mut validators = ValidatorCache::new();
+    let memory = Arc::new(Mutex::new(ContextMemory::new()));
+    let cancel = CancelToken::new();
+    let builders = make_message_builders();
+
+    let mut config = RunTurnConfig::new("turn-revived");
+    config.session_halted = Some(Arc::new(|| false));
+
+    let result = run_turn(
+        config,
+        &FixedLlmResolver::new(llm.clone()),
+        &hooks,
+        &tools,
+        &mut validators,
+        memory.clone(),
+        &cancel,
+        &builders,
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("the revived turn succeeds");
+
+    assert_eq!(llm.served_calls(), 1);
+    assert_eq!(result.stop_reason, TurnStopReason::EndTurn);
+    assert_eq!(result.steps, 1);
 }
 
 #[tokio::test]

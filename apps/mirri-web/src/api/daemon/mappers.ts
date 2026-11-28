@@ -3,6 +3,7 @@
 // All snake_case ↔ camelCase conversion happens ONLY here.
 
 import type {
+  AppApprovalHint,
   AppApprovalRequest,
   AppAddProviderInput,
   AppCatalogModel,
@@ -164,6 +165,8 @@ export function mergeSnapshotSession(
     pinned: existing.pinned,
     pinnedAt: existing.pinnedAt,
     pinColor: existing.pinColor,
+    // The snapshot view carries no halt flag either — same preserve rule.
+    halted: existing.halted,
   };
 }
 
@@ -191,6 +194,8 @@ export interface EngineSessionView {
   pinned?: boolean;
   pinnedAt?: string | null;
   pinColor?: 'red' | 'orange' | 'yellow' | 'green' | 'blue' | 'purple' | 'gray' | null;
+  /** The halt flag (turn-cancellation-and-halt) — optional for older engines. */
+  halted?: boolean;
   compressed?: boolean;
   lastPrompt?: string | null;
   cwd?: string | null;
@@ -241,6 +246,7 @@ export function toAppSessionFromEngineView(view: EngineSessionView): AppSession 
     pinned: view.pinned === true,
     pinnedAt: view.pinnedAt ?? undefined,
     pinColor: view.pinColor ?? undefined,
+    halted: view.halted === true,
     compressed: view.compressed === true,
     lastPrompt: view.lastPrompt ?? undefined,
     cwd: view.cwd ?? '',
@@ -312,6 +318,7 @@ export function toAppSession(wire: WireSession): AppSession {
     pinned: wire.pinned === true,
     pinnedAt: wire.pinned_at,
     pinColor: wire.pin_color,
+    halted: wire.halted === true,
     compressed: wire.compressed === true,
     currentPromptId: wire.current_prompt_id,
     lastPrompt: wire.last_prompt,
@@ -528,6 +535,20 @@ export function toAppApprovalRequest(wire: WireApprovalRequest): AppApprovalRequ
   const w = wire as unknown as Record<string, unknown>;
   const str = (v: unknown): string | undefined => (typeof v === 'string' ? v : undefined);
   const num = (v: unknown): number | undefined => (typeof v === 'number' ? v : undefined);
+  // ADR-012: the two-variant hint rides the payload — only a known kind
+  // with text survives (a half-formed hint is dropped, not rendered).
+  const hintRecord =
+    w['hint'] !== null && typeof w['hint'] === 'object' && !Array.isArray(w['hint'])
+      ? (w['hint'] as Record<string, unknown>)
+      : null;
+  const hintKind = hintRecord !== null ? str(hintRecord['kind']) : undefined;
+  const hintText = hintRecord !== null ? str(hintRecord['text']) : undefined;
+  const hint: AppApprovalHint | undefined =
+    (hintKind === 'resolved_fact' || hintKind === 'protected_area') &&
+    hintText !== undefined &&
+    hintText.length > 0
+      ? { kind: hintKind, text: hintText }
+      : undefined;
   return {
     approvalId: str(w['approval_id']) ?? str(w['requestId']) ?? '',
     sessionId: str(w['session_id']) ?? '',
@@ -549,6 +570,7 @@ export function toAppApprovalRequest(wire: WireApprovalRequest): AppApprovalRequ
     // The engine approval-rule facet (B9) — klient camelCase on the event
     // rows, snake_case tolerated for symmetry with the other dual reads.
     approvalRule: str(w['approvalRule']) ?? str(w['approval_rule']),
+    ...(hint !== undefined ? { hint } : {}),
     createdAt: str(w['created_at']) ?? '',
   };
 }

@@ -515,6 +515,7 @@ impl SessionSubagentHost {
                 // the restart.
                 let mut flow = TurnFlow::new(self.turn_flow_config.clone());
                 flow.set_agent_id(Some(agent_id.as_str().to_string()));
+                self.install_session_halt_probe(&mut flow);
                 // Oversized tool outputs are persisted under the
                 // server-injected home's `tool-results/` (falling back to
                 // the env-based brand home) and replaced with a bounded
@@ -555,6 +556,28 @@ impl SessionSubagentHost {
                     run_in_background,
                 }
             });
+    }
+
+    /// Install the inner session-halt probe on a freshly built child flow
+    /// (turn-cancellation-and-halt §5 / ADR-009, C.4b's detention).
+    ///
+    /// Every subagent turn — the spawn's completion future, the resume /
+    /// message paths, and a background child's own follow-up turns — runs
+    /// through `TurnFlow::run_one_turn`, which takes `session_halted` from
+    /// the flow. Without a probe installed HERE a child's turn would keep
+    /// spending model calls while the session is halted: the stop freezes
+    /// the whole work family (`cancel_in_flight_turns` cancels in-flight
+    /// children, but a child that starts — or outlives the stop in the
+    /// background — after it was the gap). The probe reads the LIVE flag
+    /// (`SessionScope::is_halted`, zero-lock), so a reused flow refuses a
+    /// turn only while the session is actually halted, and `None` for a
+    /// host whose session has been dropped (a flow that can no longer
+    /// prove the session's state must not invent a halt).
+    fn install_session_halt_probe(&self, flow: &mut TurnFlow) {
+        let Some(session) = self.session.upgrade() else {
+            return;
+        };
+        flow.set_session_halted(Some(Arc::new(move || session.is_halted())));
     }
 
     /// Set the calling agent's profile name — the R3-4 subagent-allowlist
@@ -780,6 +803,7 @@ impl SubagentHost for SessionSubagentHost {
         let (turn_flow, activity_tracker, child_registry) = {
             let mut flow = TurnFlow::new(self.turn_flow_config.clone());
             flow.set_agent_id(Some(agent_id.clone()));
+            self.install_session_halt_probe(&mut flow);
             // Oversized tool outputs are persisted under the
             // server-injected home's `tool-results/` (falling back to
             // the env-based brand home) and replaced with a bounded
@@ -3672,6 +3696,102 @@ mod tests {
         assert_eq!(origin, crate::permission::TurnOriginContext::Interactive);
     }
 
+    // ------------------------------------------------------------------
+    // session-halt probe (turn-cancellation-and-halt §5 / ADR-009, C.4b)
+    // ------------------------------------------------------------------
+
+    /// Given a session-scoped host, when a child is spawned, then the
+    /// child's flow carries a session-halt probe that reads the LIVE flag —
+    /// so a subagent turn (spawn, resume, or a background child's own
+    /// follow-up) is refused while the session is halted, exactly like the
+    /// main drivers' turns.
+    #[test]
+    fn should_install_a_live_session_halt_probe_on_the_child_flow_when_spawned() {
+        let session = make_session(SessionScopeConfig::default());
+        let (host, _bus) = make_running_host(&session);
+        let handle = host.spawn(spawn_request("coder")).expect("spawn succeeds");
+
+        let probe_installed =
+            with_child_flow(&host, &handle.agent_id, |flow| flow.has_session_halt_probe());
+        assert!(
+            probe_installed,
+            "a subagent flow without the probe would spend model calls while halted"
+        );
+        let reads_live = with_child_flow(&host, &handle.agent_id, |flow| {
+            flow.session_halt_probe_verdict()
+        });
+        assert_eq!(
+            reads_live,
+            Some(false),
+            "a live session that is not halted admits the child's turn"
+        );
+
+        // The halt happens AFTER the flow was built — the probe must see it
+        // (a snapshot taken at construction would not).
+        session.set_halted(true);
+        let reads_live = with_child_flow(&host, &handle.agent_id, |flow| {
+            flow.session_halt_probe_verdict()
+        });
+        assert_eq!(
+            reads_live,
+            Some(true),
+            "a halted session's subagent turn is detained (C.4b)"
+        );
+
+        // And the revive frees it again — no stickiness.
+        session.set_halted(false);
+        let reads_live = with_child_flow(&host, &handle.agent_id, |flow| {
+            flow.session_halt_probe_verdict()
+        });
+        assert_eq!(reads_live, Some(false));
+    }
+
+    /// The adopted (restart-restored) face of the same contract: a child
+    /// adopted from the session roster is rebuilt with a fresh flow, which
+    /// must carry the live probe too — else the first turn after a resume
+    /// would run inside a halted session.
+    #[tokio::test]
+    async fn should_install_a_live_session_halt_probe_on_the_adopted_child_flow() {
+        let session = make_session(SessionScopeConfig::default());
+        let (host, _bus) = make_running_host(&session);
+        let handle = host.spawn(spawn_request("coder")).expect("spawn succeeds");
+        let child_id = handle.agent_id.clone();
+        // The roster is the fold of the registration op (no separate
+        // registration API): record the same op the spawn face writes.
+        session
+            .record_op(WireOp::SubagentRegistered {
+                agent_id: child_id.clone(),
+                profile_name: "coder".to_string(),
+                model: None,
+                thinking_effort: None,
+                parent_agent_id: Some("main".to_string()),
+                swarm_item: None,
+                parent_tool_call_id: None,
+                swarm_index: None,
+                run_in_background: true,
+            })
+            .await;
+        // A second host over the same session: the resume/restart face.
+        let (adopting_host, _bus) = make_running_host(&session);
+        session.set_halted(true);
+
+        adopting_host.adopt_session_agents().await;
+
+        let children = adopting_host
+            .children
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = children
+            .get(&child_id)
+            .expect("the roster child is adopted");
+        let flow = entry.turn_flow.try_lock().expect("the flow is idle");
+        assert_eq!(
+            flow.session_halt_probe_verdict(),
+            Some(true),
+            "an adopted child flow must read the live halt (probe installed at adoption)"
+        );
+    }
+
     /// Lock the host's children map and run `f` on the child's flow — the
     /// white-box seam the propagation tests read through.
     fn with_child_flow<T>(
@@ -5516,7 +5636,10 @@ mod tests {
                 plan: crate::tool::ExecutionPlan {
                     accesses: Vec::new(),
                     display: crate::tool::ToolInputDisplay::Generic {
-                        summary: "Uppercase the input".to_string(),
+                        summary: crate::session::approval_payload::NonEmptyString::new(
+                            "Uppercase the input",
+                        )
+                        .expect("test summary is non-empty"),
                     },
                     approval_rule: "Upper".to_string(),
                     stop_batch_after_this: false,

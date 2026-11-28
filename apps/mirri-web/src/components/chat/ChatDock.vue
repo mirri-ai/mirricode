@@ -447,6 +447,19 @@ defineExpose({ loadForEdit, loadAttachmentsForEdit, focus, handleStaleFileRefere
 
 .dock-approval {
   margin-top: 8px;
+  /* A tall approval (long diff / plan / instruction) must never push its own
+     action row past the bottom of the window. `.chat-layout` is a column of
+     [scrolling messages][dock], so the dock gets the leftover space; capping
+     itself at 80% of the viewport and giving the card `flex: 0 1 auto` +
+     `min-height: 0` lets the card shrink, its body scroll, and its footer stay
+     on screen. `--app-height` is the visual viewport maintained by App.vue, so
+     this also holds when the iOS keyboard shrinks the screen. The 20% headroom
+     keeps the message list above the dock readable. */
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: calc(var(--app-height, 100dvh) * 0.8);
+  display: flex;
+  flex-direction: column;
 }
 
 @media (max-width: 640px) {

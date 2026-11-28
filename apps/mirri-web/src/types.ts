@@ -1,6 +1,6 @@
 // apps/mirri-web/src/types.ts
 
-import type { AgentStep, AppSuspendedReason, EchoedFileReference, NarrativeSegment, SearchFilesResult } from './api/types';
+import type { AgentStep, AppApprovalHint, AppSuspendedReason, EchoedFileReference, NarrativeSegment, SearchFilesResult } from './api/types';
 import type { SortableSessionRow } from './lib/sessionSorting';
 
 export type { SearchFilesResult };
@@ -243,13 +243,23 @@ export interface DiffViewLine {
  * Fields shared by every approval card variant (B9). `expiresAt` is the
  * honest engine-carried expiry (D-13): absent means no countdown renders.
  * `approvalRule` is the engine approval-rule facet the call was gated on —
- * present only when the tool reported one; it drives the "always allow"
- * upgrade (P-012), which persists the exact pattern as a user-level allow
- * rule.
+ * present only when the tool reported one. The card no longer offers an
+ * always-allow entry (R1); the facet is carried for the settings panel.
+ *
+ * `hint` is the engine's two-variant, content-carrying fact the user needs
+ * to judge the call (SDR-009 / ADR-012) — absent when the gate attached
+ * none. Internal policy identifiers (a rule's raw `reason`) never ride the
+ * block.
+ *
+ * `incomplete` marks the honest degradation (SDR-009 decision 6): the
+ * request arrived with no display payload at all, so the card shows the
+ * tool name and an explicit marker instead of posing as a complete card.
  */
 interface ApprovalBlockCommon {
   expiresAt?: string;
   approvalRule?: string;
+  hint?: AppApprovalHint;
+  incomplete?: true;
 }
 
 /**

@@ -798,6 +798,13 @@ pub struct SessionScope {
     /// it is an atomic rather than a one-shot latch so a test can drive the
     /// not-ready state directly.
     ready: Arc<AtomicBool>,
+    /// Whether the session is HALTED — the user stopped it and has not
+    /// spoken since (turn-cancellation-and-halt §1.1). The scope's in-memory
+    /// truth, read zero-lock by every turn-driving gate; the persisted
+    /// carrier is the metadata row's `halted` column, seeded back into this
+    /// flag at resume by the manager (the flag is not written by
+    /// `SessionScope` itself — see [`SessionScope::set_halted`]).
+    halted: AtomicBool,
 }
 
 /// Apply the session's [`TaskLifecycleSettings`] onto a fresh
@@ -956,6 +963,7 @@ impl SessionScope {
             subagent_hydrator: Mutex::new(None),
             reverse_rpc_slot: Arc::new(std::sync::RwLock::new(None)),
             ready: Arc::new(AtomicBool::new(true)),
+            halted: AtomicBool::new(false),
         }
     }
 
@@ -980,6 +988,21 @@ impl SessionScope {
     /// after the wire log is installed and the agents are rebuilt.
     pub fn mark_ready(&self) {
         self.ready.store(true, Ordering::Release);
+    }
+
+    /// Whether the session is halted (the user stopped it and has not
+    /// spoken since) — turn-cancellation-and-halt §1.1. Zero-lock read
+    /// off the scope's atomic flag; the flag is set/cleared only through
+    /// [`Self::set_halted`] / resume backfill.
+    pub fn is_halted(&self) -> bool {
+        self.halted.load(Ordering::Acquire)
+    }
+
+    /// Set or clear the halt flag in live memory. Does NOT persist — the
+    /// callers own the row write (so a set can choose its persistence
+    /// posture, e.g. pin-style recency-untouched).
+    pub fn set_halted(&self, halted: bool) {
+        self.halted.store(halted, Ordering::Release);
     }
 
     /// This session's unique identifier.
@@ -2201,6 +2224,21 @@ mod tests {
             None,
             None,
         )
+    }
+
+    /// Given a fresh session, When its halt flag is set then cleared, Then
+    /// the scope reports each state and nothing else changes — the flag is
+    /// pure live memory (persistence is the caller's row write).
+    #[test]
+    fn should_report_the_halt_flag_when_it_is_set_then_cleared() {
+        let session = make_session(SessionScopeConfig::default());
+        assert!(!session.is_halted(), "a fresh session is never halted");
+
+        session.set_halted(true);
+        assert!(session.is_halted());
+
+        session.set_halted(false);
+        assert!(!session.is_halted());
     }
 
     #[test]

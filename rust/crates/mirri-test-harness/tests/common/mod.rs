@@ -202,7 +202,10 @@ impl Tool for EchoTool {
             plan: ExecutionPlan {
                 accesses: Vec::new(),
                 display: ToolInputDisplay::Generic {
-                    summary: format!("Echo: {msg}"),
+                    summary: mirri_core::session::approval_payload::NonEmptyString::new(format!(
+                        "Echo: {msg}",
+                    ))
+                    .expect("test summary is non-empty"),
                 },
                 approval_rule: "Echo".to_string(),
                 stop_batch_after_this: false,

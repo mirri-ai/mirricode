@@ -116,6 +116,68 @@ pub fn split_command_segments(command: &str) -> Vec<CommandSegment> {
         .collect()
 }
 
+/// A conservative "definitely dangerous" classifier for the user-facing
+/// danger hint (ADR-012 decision 7): shallow segment checks over the
+/// command text — the same shallow parse the facet splitter uses.
+/// Returns a short user-facing fact when the command is definitely
+/// destructive; `None` means "no certain danger signal" (NOT "safe").
+pub fn danger_reason(command: &str) -> Option<&'static str> {
+    for raw in split_raw(command) {
+        let s = normalize_whitespace(raw);
+        let s = s.as_str();
+        if let Some(rest) = s.strip_prefix("sudo ")
+            && !rest.trim().is_empty()
+        {
+            return Some("this command runs with elevated (sudo) privileges");
+        }
+        if let Some(rest) = s.strip_prefix("rm ")
+            // A comma after an `rm` segment means the command text lists
+            // several shell commands in one line (`rm -rf a, rm -rf b`) —
+            // check each listed command, not just the first.
+            && rest.split(',').any(is_recursive_force_delete_of_an_outside_target)
+        {
+            return Some("this command recursively force-deletes outside the workspace");
+        }
+        if s.starts_with("mkfs")
+            || s.starts_with("dd if=")
+            || s.starts_with("shutdown")
+            || s.starts_with("reboot")
+        {
+            return Some("this command can destroy data or take the machine down");
+        }
+    }
+    None
+}
+
+/// `-r` / `-R` plus `-f` on one `rm` invocation (bundled or separate
+/// flags), targeting a path outside the workspace: absolute, home-rooted,
+/// or anything containing a `..` component.
+fn is_recursive_force_delete_of_an_outside_target(rm_args: &str) -> bool {
+    let tokens: Vec<&str> = rm_args.split_whitespace().collect();
+    let recursive = tokens.iter().any(|flag| {
+        matches!(
+            *flag,
+            "--recursive" | "--recursive-force" | "--force-recursive"
+        ) || flag
+            .strip_prefix('-')
+            .is_some_and(|short| !short.starts_with('-') && short.contains(['r', 'R']))
+    });
+    let force = tokens.iter().any(|flag| {
+        matches!(*flag, "--force")
+            || flag
+                .strip_prefix('-')
+                .is_some_and(|short| !short.starts_with('-') && short.contains('f'))
+    });
+    let outside_target = tokens
+        .iter()
+        .filter(|tok| !tok.starts_with('-'))
+        .any(|target| {
+            let unquoted = target.trim_matches(['"', '\'']);
+            unquoted.starts_with('/') || unquoted.starts_with('~') || unquoted.contains("..")
+        });
+    recursive && force && outside_target
+}
+
 fn glob_matches(pattern: &str, text: &str) -> bool {
     Glob::new(pattern)
         .map(|g| g.compile_matcher().is_match(text))
@@ -316,6 +378,59 @@ mod tests {
     #[test]
     fn should_miss_an_empty_command_even_with_an_empty_pattern() {
         assert!(!command_matches_pattern("  ", ""));
+    }
+
+    /// Given a definitely destructive command, when classified, then a
+    /// user-facing danger fact is reported; workspace-relative deletes
+    /// and ordinary commands report none (conservative — None is not
+    /// "safe").
+    #[test]
+    fn should_report_danger_only_for_definitely_dangerous_commands_when_classified() {
+        assert!(danger_reason("rm -rf /").is_some());
+        assert!(danger_reason("rm -rf ~/src").is_some());
+        assert!(danger_reason("sudo apt install x").is_some());
+        assert!(danger_reason("echo hi && sudo reboot").is_some());
+        assert!(danger_reason("rm -rf build").is_none());
+        assert!(danger_reason("ls -la").is_none());
+        assert!(danger_reason("git status").is_none());
+    }
+
+    /// Given an `rm` whose flags or targets only partly match the danger
+    /// shape, when classified, then no danger is reported — separate
+    /// flags, an outside target without `-f`, a relative delete, the
+    /// mid-token `r`/`f` of long flags, and a `$HOME`-rooted target (a
+    /// variable, not a statically known outside path) are not "definitely
+    /// dangerous".
+    #[test]
+    fn should_ignore_the_partial_rm_shapes_when_the_recursive_force_outside_shape_is_absent() {
+        assert!(danger_reason("rm -r -f /tmp/x").is_some());
+        assert!(danger_reason("rm -fR ../x").is_some());
+        assert!(danger_reason("rm -rf \"$HOME/src\"").is_none());
+        assert!(danger_reason("rm -rf /Users/someone/src").is_some());
+        assert!(danger_reason("rm -rf ../sibling").is_some());
+        assert!(danger_reason("rm -r /tmp/x").is_none());
+        assert!(danger_reason("rm -f /tmp/x").is_none());
+        assert!(danger_reason("rm -rf .").is_none());
+        assert!(danger_reason("rm --recursive --force ./build").is_none());
+        assert!(danger_reason("chmod -rf /tmp/x").is_none());
+    }
+
+    /// Given an unparsed segment (command substitution), when classified,
+    /// then the segment text is still scanned for the definitive danger
+    /// shapes — a substitution elsewhere in the command never hides an
+    /// obvious `sudo` or disk-wiping head.
+    #[test]
+    fn should_still_report_an_obvious_danger_when_the_segment_carries_a_substitution() {
+        assert_eq!(
+            danger_reason("echo $(date) && sudo shutdown now"),
+            Some("this command runs with elevated (sudo) privileges")
+        );
+        assert_eq!(
+            danger_reason("mkfs.ext4 /dev/sdb1"),
+            Some("this command can destroy data or take the machine down")
+        );
+        assert!(danger_reason("dd if=/dev/zero of=/dev/sda").is_some());
+        assert!(danger_reason("sudo").is_none());
     }
 
     #[test]

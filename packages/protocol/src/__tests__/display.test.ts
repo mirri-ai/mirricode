@@ -28,4 +28,19 @@ describe('ToolInputDisplaySchema wire parity', () => {
     const fixtureKinds = [...new Set(samples.map((sample) => sample['kind']))];
     expect([...schemaKinds].sort()).toEqual([...fixtureKinds].sort());
   });
+
+  it('should keep the command danger fact when the engine reports one', () => {
+    const parsed = ToolInputDisplaySchema.parse({
+      kind: 'command',
+      command: 'rm -rf /',
+      cwd: '/repo',
+      danger: 'this command recursively force-deletes outside the workspace',
+    });
+    expect(parsed).toMatchObject({
+      kind: 'command',
+      command: 'rm -rf /',
+      cwd: '/repo',
+      danger: 'this command recursively force-deletes outside the workspace',
+    });
+  });
 });

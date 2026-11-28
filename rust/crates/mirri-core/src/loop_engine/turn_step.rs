@@ -895,6 +895,15 @@ async fn finalize_step(
             }
             (events, injected_reminders)
         };
+        // Arm the latch: this batch is banked. A settle arm that took the
+        // turn's close over waits for it before confessing, so a result that
+        // WAS produced can never be re-worded as "outcome unknown". Set
+        // here (after the append, on a step that had tool calls) — never
+        // earlier and never on a step without a batch.
+        memory
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .mark_tool_batch_banked();
         for event in &tool_result_events {
             record_loop_event_wire(wire_recorder, event).await;
         }

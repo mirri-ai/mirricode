@@ -3,7 +3,7 @@ export default {
   desc: '来自 config.toml 的用户级规则——对所有会话即时生效，无需重启。此处仅管理用户级规则。',
   v3Only: '规则管理需要 rust (v3) 后端',
   empty: '尚未配置规则',
-  emptyHint: '在下方添加规则，或在会话中批准工具时选择「始终允许」。',
+  emptyHint: '在下方添加规则；引擎在会话中为用户保存的规则也会出现在这里。',
   selectPrompt: '选择一条规则查看详情',
   backToList: '返回列表',
   decisionLabel: '决定',

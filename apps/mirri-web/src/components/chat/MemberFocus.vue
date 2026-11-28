@@ -167,8 +167,9 @@ function onBodyTouch(): void {
          in true happening order. Same DOM structure as ChatPane's block loop. -->
     <div v-if="renderBlocks.length > 0" class="mf-narrative">
       <template v-for="(blk, bi) in renderBlocks" :key="renderBlockKey(blk, bi)">
-        <!-- Same two-phase presentation as the main transcript's thinking
-             blocks: unclamped while streaming, folded "Thought" header after. -->
+        <!-- Same presentation as the main transcript's thinking blocks: one
+             collapsed header line ("Thinking" / "Thought 1s") that opens the
+             reasoning in a ~6-line scrollable window. -->
         <ThinkingBlock
           v-if="blk.kind === 'thinking'"
           :text="blk.thinking"

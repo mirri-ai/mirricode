@@ -1089,6 +1089,9 @@ fn migrate_workspace_local_sessions(
                                 pre_compressed_size: info
                                     .pre_compressed_size
                                     .map(|size| size as i64),
+                                // Not a `state.json` field: a legacy row
+                                // migrates un-halted.
+                                halted: false,
                             })
                         })
                 })

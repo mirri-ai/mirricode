@@ -515,17 +515,31 @@ pub fn project(event: &SessionEvent) -> Option<ProjectedEvent> {
         }
         SessionEvent::ToolApprovalRequested {
             agent_id,
-            tool_name,
             request_id,
-        } => (
-            "event.approval.requested",
-            false,
-            json!({
-                "agentId": agent_id,
-                "requestId": request_id,
-                "toolName": tool_name,
-            }),
-        ),
+            payload,
+        } => {
+            // Self-sufficient event (ADR-012): the full payload rides the
+            // event — snake_case fields straight from the payload's serde
+            // attrs — plus the camelCase identity trio existing consumers
+            // read. Two keys are stripped, not consumers:
+            // - `reason`: internal policy identifiers never reach the UI
+            //   wire.
+            // - `agent_id` (snake): the identity trio's `agentId` is the
+            //   bare uuid on this line. The payload's full `agent-<uuid>`
+            //   id belongs to the ask / replay / snapshot-row lines, where
+            //   `approvalRequestFromAskParams` / `toAppApprovalRequest`
+            //   read it; keeping both spellings here would let the UI see
+            //   one request under two different identities.
+            let mut json = serde_json::to_value(payload).expect("payload serializes");
+            let obj = json.as_object_mut().expect("payload is an object");
+            obj.remove("reason");
+            obj.remove("agent_id");
+            let tool_name = obj.get("tool_name").cloned().unwrap_or(Value::Null);
+            obj.insert("agentId".into(), json!(agent_id));
+            obj.insert("requestId".into(), json!(request_id));
+            obj.insert("toolName".into(), tool_name);
+            ("event.approval.requested", false, json)
+        }
         SessionEvent::ToolApprovalResolved {
             request_id,
             approved,

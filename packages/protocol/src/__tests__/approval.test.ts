@@ -2,9 +2,11 @@ import { describe, it, expect } from 'vitest';
 
 import {
   approvalDecisionSchema,
+  approvalHintSchema,
   approvalScopeSchema,
   approvalRequestSchema,
   approvalResponseSchema,
+  approvalEventPayloadSchema,
 } from '../approval';
 import {
   approvalResolveRequestSchema,
@@ -79,6 +81,117 @@ describe('approvalRequestSchema (SCHEMAS §6.1)', () => {
     const { approval_id: _, ...rest } = base;
     void _;
     expect(() => approvalRequestSchema.parse(rest)).toThrow();
+  });
+
+  it('should accept a null expires_at when the read face omits the expiry', () => {
+    const parsed = approvalRequestSchema.parse({ ...base, expires_at: null });
+    expect(parsed.expires_at).toBeNull();
+  });
+
+  it('should accept the read face when expires_at is absent', () => {
+    const { expires_at: _, ...rest } = base;
+    void _;
+    expect(approvalRequestSchema.parse(rest).expires_at).toBeUndefined();
+  });
+
+  it('should keep the display reachable through the legacy tool_input_display key when the snapshot row carries both keys', () => {
+    const row = {
+      ...base,
+      expires_at: null,
+      display: { kind: 'command', command: 'rm -rf foo/' },
+    };
+    const parsed = approvalRequestSchema.parse(row);
+    expect(parsed.tool_input_display).toEqual({ kind: 'command', command: 'rm -rf foo/' });
+  });
+});
+
+describe('approvalHintSchema (SDR-009 decision 4)', () => {
+  it.each(['resolved_fact', 'protected_area'] as const)(
+    'should accept the %s variant when it carries user-facing text',
+    (kind) => {
+      expect(approvalHintSchema.parse({ kind, text: 'touches a protected area' })).toEqual({
+        kind,
+        text: 'touches a protected area',
+      });
+    },
+  );
+
+  it('should reject a policy identifier dressed as a hint when the kind is outside the two-variant vocabulary', () => {
+    expect(() => approvalHintSchema.parse({ kind: 'policy_name', text: 'sensitive-file' })).toThrow();
+  });
+
+  it('should reject an empty hint text when the kind is legal', () => {
+    expect(() => approvalHintSchema.parse({ kind: 'resolved_fact', text: '' })).toThrow();
+  });
+});
+
+describe('approvalEventPayloadSchema (ADR-012)', () => {
+  const engineEvent = {
+    requestId: 'req-evt-1',
+    agentId: 'agent-1',
+    toolName: 'Bash',
+    action: 'run `cargo test -p mirri-core`',
+    display: { kind: 'command', command: 'cargo test -p mirri-core', cwd: '/repo/rust' },
+    tool_call_id: 'c1',
+  };
+
+  it('should parse the engine-shaped broadcast payload when only the self-sufficient content is present', () => {
+    const parsed = approvalEventPayloadSchema.parse(engineEvent);
+    expect(parsed.display).toEqual({
+      kind: 'command',
+      command: 'cargo test -p mirri-core',
+      cwd: '/repo/rust',
+    });
+    expect(parsed.hint).toBeUndefined();
+  });
+
+  it('should accept the payload when it carries a hint and the engine approval-rule facet', () => {
+    const parsed = approvalEventPayloadSchema.parse({
+      ...engineEvent,
+      hint: { kind: 'protected_area', text: 'this may trigger a system authorization prompt' },
+      approval_rule: 'Bash(cargo test -p mirri-core)',
+      turn_id: 3,
+    });
+    expect(parsed.hint?.kind).toBe('protected_area');
+    expect(parsed.approval_rule).toBe('Bash(cargo test -p mirri-core)');
+  });
+
+  it('should accept the command display when the engine reports a danger fact', () => {
+    const parsed = approvalEventPayloadSchema.parse({
+      ...engineEvent,
+      display: {
+        kind: 'command',
+        command: 'rm -rf /',
+        danger: 'this command recursively force-deletes outside the workspace',
+      },
+    });
+    expect(parsed.display).toMatchObject({ kind: 'command', command: 'rm -rf /' });
+  });
+
+  it.each(['requestId', 'toolName', 'action', 'display'] as const)(
+    'should reject the payload when the mandatory %s field is missing',
+    (field) => {
+      const { [field]: _, ...rest } = engineEvent;
+      void _;
+      expect(() => approvalEventPayloadSchema.parse(rest)).toThrow();
+    },
+  );
+
+  it('should reject the payload when the action text is blank', () => {
+    expect(() => approvalEventPayloadSchema.parse({ ...engineEvent, action: '' })).toThrow();
+  });
+
+  it('should reject the payload when the display is not a canonical wire shape', () => {
+    expect(() =>
+      approvalEventPayloadSchema.parse({ ...engineEvent, display: { kind: 'shell', command: 'ls' } }),
+    ).toThrow();
+  });
+});
+
+describe('ToolInputDisplaySchema content guarantee (ADR-012 decision 2)', () => {
+  it('should reject a generic display whose summary is blank', async () => {
+    const { ToolInputDisplaySchema } = await import('../display');
+    expect(() => ToolInputDisplaySchema.parse({ kind: 'generic', summary: '' })).toThrow();
   });
 });
 

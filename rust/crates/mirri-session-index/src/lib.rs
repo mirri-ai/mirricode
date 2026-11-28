@@ -129,7 +129,12 @@ const TIMESTAMP_FORMAT: &str = "%Y-%m-%dT%H:%M:%S%.9fZ";
 //   v3's shape lacked — and the `meta` table (the `schema_format` era stamp
 //   `open_with_check` judges the schema floor against; this build stamps
 //   nothing into it yet).
-const SCHEMA_VERSION: i32 = 4;
+// - `5` — the halt step (turn-cancellation-and-halt §1.1): adds
+//   `sessions.halted INTEGER NOT NULL DEFAULT 0` — the persistent carrier
+//   of the session-halt flag (the scope holds the live truth; the row is
+//   what a resume seeds it from). Expand-only: every existing row reads back
+//   un-halted, and nothing is rewritten.
+const SCHEMA_VERSION: i32 = 5;
 
 /// The sessions + workspaces schema (snake_case — this database is
 /// engine-local, never shared with the TS side). The column order matches
@@ -156,7 +161,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     pinned_at    TEXT,
     pin_color    TEXT,
     last_used_at TEXT,
-    pre_compressed_size INTEGER
+    pre_compressed_size INTEGER,
+    halted       INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_ws_updated
     ON sessions (workspace_id, updated_at DESC);
@@ -184,18 +190,20 @@ CREATE TABLE IF NOT EXISTS meta (
 const SESSION_COLUMNS: &str = "id, workspace_id, cwd, title, created_at, updated_at, \
      archived, tags, custom, state_mtime, last_prompt, \
      archived_at, compressed, compressed_at, \
-     pinned, pinned_at, pin_color, last_used_at, pre_compressed_size";
+     pinned, pinned_at, pin_color, last_used_at, pre_compressed_size, \
+     halted";
 
 /// The one session-row upsert every write funnels through — the SQL spells
-/// all 19 columns once, so [`SessionIndex::upsert_session`] (one row) and
+/// all 20 columns once, so [`SessionIndex::upsert_session`] (one row) and
 /// [`SessionIndex::bulk_upsert_sessions`] (one transaction) can never drift.
 const UPSERT_SESSION_SQL: &str = "INSERT INTO sessions
      (id, workspace_id, cwd, title, created_at, updated_at,
       archived, tags, custom, state_mtime, last_prompt,
       archived_at, compressed, compressed_at,
-      pinned, pinned_at, pin_color, last_used_at, pre_compressed_size)
+      pinned, pinned_at, pin_color, last_used_at, pre_compressed_size,
+      halted)
  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-         ?15, ?16, ?17, ?18, ?19)
+         ?15, ?16, ?17, ?18, ?19, ?20)
  ON CONFLICT(id) DO UPDATE SET
      workspace_id = excluded.workspace_id,
      cwd = excluded.cwd,
@@ -214,7 +222,8 @@ const UPSERT_SESSION_SQL: &str = "INSERT INTO sessions
      pinned_at = excluded.pinned_at,
      pin_color = excluded.pin_color,
      last_used_at = excluded.last_used_at,
-     pre_compressed_size = excluded.pre_compressed_size";
+     pre_compressed_size = excluded.pre_compressed_size,
+     halted = excluded.halted";
 
 /// One indexed session — the summary a listing resolves without touching the
 /// session directory.
@@ -282,6 +291,10 @@ pub struct SessionRow {
     /// The wire log's pre-compression byte size, the savings basis (v4's
     /// metadata-port column). `None` = unknown.
     pub pre_compressed_size: Option<i64>,
+    /// Whether the session is halted — the user stopped it and has not
+    /// spoken since (v5, turn-cancellation-and-halt §1.1). A resume seeds
+    /// the scope's halt flag from this column.
+    pub halted: bool,
 }
 
 /// Listing options for [`SessionIndex::list_sessions`] — the TS `list`
@@ -517,6 +530,17 @@ impl SessionIndex {
             )?;
             conn.pragma_update(None, "user_version", 4)?;
         }
+        if version <= 4 {
+            // v5 (turn-cancellation-and-halt §1.1): the halt column — the
+            // persistent carrier of the session-halt flag. Expand-only:
+            // existing rows read back un-halted (`DEFAULT 0`), never
+            // rewritten.
+            Self::add_sessions_columns(
+                conn,
+                &[("halted", "INTEGER NOT NULL DEFAULT 0")],
+            )?;
+            conn.pragma_update(None, "user_version", 5)?;
+        }
         Ok(())
     }
 
@@ -579,7 +603,7 @@ impl SessionIndex {
     }
 
     /// The one session upsert both write paths run — on whatever connection
-    /// or transaction the caller holds, so the SQL and its 17 bindings exist
+    /// or transaction the caller holds, so the SQL and its 20 bindings exist
     /// exactly once.
     fn upsert_session_on(conn: &Connection, row: &SessionRow) -> Result<()> {
         conn.execute(
@@ -606,6 +630,7 @@ impl SessionIndex {
                 row.pin_color,
                 row.last_used_at.map(|at| encode_timestamp(&at)),
                 row.pre_compressed_size,
+                row.halted as i64,
             ],
         )?;
         Ok(())
@@ -1112,6 +1137,7 @@ fn map_session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<SessionRo
             .get::<_, Option<String>>(17)?
             .and_then(|text| decode_timestamp(&text)),
         pre_compressed_size: row.get(18)?,
+        halted: row.get::<_, Option<i64>>(19)?.unwrap_or(0) != 0,
     }))
 }
 
@@ -1138,6 +1164,8 @@ fn map_workspace_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<Workspa
 
 #[cfg(test)]
 mod tests {
+    use mirri_core::session::metadata_port::MetadataPatch;
+
     use super::*;
 
     /// Open an index inside a fresh tempdir (the database file itself names
@@ -1170,6 +1198,7 @@ mod tests {
             pin_color: None,
             last_used_at: None,
             pre_compressed_size: None,
+            halted: false,
         }
     }
 
@@ -1268,6 +1297,147 @@ mod tests {
             reopened.get_session("sess-port").unwrap().last_used_at,
             Some(now),
             "the migrated table stores the port columns"
+        );
+    }
+
+    /// Given a fresh index, When a session row is patched halted then cleared,
+    /// Then the row reports each write back — the halt flag survives the row
+    /// write/read cycle, and a clear is a plain `Some(false)` write (never a
+    /// NULL dance on a NOT NULL column).
+    #[test]
+    fn should_persist_the_halt_flag_when_patched_then_read_back() {
+        let (index, _dir) = open_index();
+        let workspace_id = "wd_project_abc123def456";
+
+        index
+            .apply_session_patch(
+                "sess-halt",
+                workspace_id,
+                &MetadataPatch {
+                    halted: Some(true),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let row = index.get_session("sess-halt").expect("the row was inserted");
+        assert!(row.halted, "the halt flag survives the row write/read cycle");
+
+        // A patch that does not name `halted` leaves it alone (the disjoint-
+        // writer invariant), and the explicit clear writes `false`.
+        index
+            .apply_session_patch(
+                "sess-halt",
+                workspace_id,
+                &MetadataPatch {
+                    title: Some("Untouched halt".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(index.get_session("sess-halt").unwrap().halted);
+        index
+            .apply_session_patch(
+                "sess-halt",
+                workspace_id,
+                &MetadataPatch {
+                    halted: Some(false),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(!index.get_session("sess-halt").unwrap().halted);
+    }
+
+    /// Given a database stamped at v4 (no `halted` column), When it is opened
+    /// by this build, Then the migration adds the column and existing rows
+    /// read back un-halted (expand-only, no rewrite), and a halted write on
+    /// the migrated row sticks.
+    #[test]
+    fn should_migrate_a_v4_database_when_the_halt_column_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("session-index.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE sessions (
+                    id          TEXT PRIMARY KEY NOT NULL,
+                    workspace_id TEXT NOT NULL,
+                    cwd         TEXT,
+                    title       TEXT,
+                    created_at  TEXT NOT NULL,
+                    updated_at  TEXT NOT NULL,
+                    archived    INTEGER NOT NULL DEFAULT 0,
+                    tags        TEXT,
+                    custom      TEXT,
+                    state_mtime INTEGER,
+                    last_prompt TEXT,
+                    archived_at  TEXT,
+                    compressed   INTEGER,
+                    compressed_at TEXT,
+                    pinned       INTEGER NOT NULL DEFAULT 0,
+                    pinned_at    TEXT,
+                    pin_color    TEXT,
+                    last_used_at TEXT,
+                    pre_compressed_size INTEGER
+                );
+                CREATE TABLE workspaces (
+                    id             TEXT PRIMARY KEY NOT NULL,
+                    root           TEXT,
+                    name            TEXT,
+                    created_at      TEXT NOT NULL,
+                    last_opened_at TEXT NOT NULL,
+                    sort_order      INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE tombstones (
+                    id         TEXT PRIMARY KEY NOT NULL,
+                    deleted_at TEXT NOT NULL
+                );
+                CREATE TABLE meta (
+                    key   TEXT PRIMARY KEY NOT NULL,
+                    value TEXT NOT NULL
+                );",
+            )
+            .unwrap();
+            let updated_at = Utc::now().format(TIMESTAMP_FORMAT).to_string();
+            conn.execute(
+                "INSERT INTO sessions (id, workspace_id, created_at, updated_at)
+                 VALUES ('sess-v4', 'wd_project_abc123def456', ?1, ?1)",
+                [&updated_at],
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", 4).unwrap();
+        }
+
+        let index = SessionIndex::open(&db_path).unwrap();
+
+        let row = index.get_session("sess-v4").expect("the old row survived");
+        assert!(
+            !row.halted,
+            "a pre-v5 row reads back un-halted after the migration"
+        );
+        let version: i64 = {
+            let conn = index.lock();
+            conn.query_row("PRAGMA user_version", [], |row| row.get(0))
+                .unwrap()
+        };
+        assert_eq!(version, i64::from(SCHEMA_VERSION));
+
+        // A re-open never re-runs the step (the second ALTER would fail
+        // outright — this doubling as the idempotence assertion).
+        let reopened = SessionIndex::open(&db_path).unwrap();
+        reopened
+            .apply_session_patch(
+                "sess-v4",
+                "wd_project_abc123def456",
+                &MetadataPatch {
+                    halted: Some(true),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(
+            reopened.get_session("sess-v4").unwrap().halted,
+            "the migrated table stores the halt flag"
         );
     }
 
@@ -1752,8 +1922,8 @@ mod tests {
         assert_eq!(version, i64::from(SCHEMA_VERSION));
         // And the column order the SCHEMA spells matches what a migrated
         // database would have — the v1 `last_prompt`, the v2 retention
-        // columns, and the v3 pin columns, each step's columns appended in
-        // step order.
+        // columns, the v3 pin columns, the v4 port columns, and the v5 halt
+        // column, each step's columns appended in step order.
         let columns: Vec<String> = {
             let conn = index.lock();
             let mut statement = conn
@@ -1765,10 +1935,11 @@ mod tests {
                 .flatten()
                 .collect()
         };
-        let tail: Vec<&str> = columns.iter().rev().take(9).map(String::as_str).collect();
+        let tail: Vec<&str> = columns.iter().rev().take(10).map(String::as_str).collect();
         assert_eq!(
             tail,
             vec![
+                "halted",
                 "pre_compressed_size",
                 "last_used_at",
                 "pin_color",

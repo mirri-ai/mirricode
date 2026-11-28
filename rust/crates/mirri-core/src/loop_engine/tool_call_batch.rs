@@ -280,7 +280,11 @@ mod tests {
                     plan: ExecutionPlan {
                         accesses: Vec::new(),
                         display: ToolInputDisplay::Generic {
-                            summary: format!("Echo: {}", msg),
+                            // The literal prefix guarantees non-empty content.
+                            summary: crate::session::approval_payload::NonEmptyString::new(
+                                format!("Echo: {}", msg),
+                            )
+                            .expect("summary carries a literal prefix"),
                         },
                         approval_rule: "Echo".to_string(),
                         stop_batch_after_this: false,

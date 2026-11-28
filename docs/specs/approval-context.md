@@ -253,3 +253,27 @@
 - 无头路径：无 reverse_rpc 回调且 `pm.is_headless()` 时 `Ask` 自动 `Approved`（`rust/crates/mirri-core/src/turn_flow/hooks.rs:1640` 附近）；同步路径 `before_tool_call` 同语义（`mod.rs:525`）。`Ask` 变体（reason + grant_dir，`mod.rs:257`）无「无头时拒绝」的区分标记。
 - rust 侧无 authorize→execute 的执行元数据通道：`AuthorizeToolResult::Approved` 为单元变体（`rust/crates/mirri-core/src/hooks.rs:45`），`ExecutableToolContext`（`tool.rs:206`）无审批元数据字段（TS 侧 `event.pass(executionMetadata)` 无对应物）。
 - 会话记忆匹配断链：`SessionApprovalHistoryPolicy` 用 `match_permission_rule(pattern, tool_name, None)`（`policies.rs:329`），带参数段（如 `FetchURL(host:...)`）的 pattern 在无 matcher 时恒不匹配（`rule_match.rs:134-140`）——参数化规则整体当前不可用（调用点全部传 `None`）。
+
+## 12. 审批载荷投递现状快照（2026-11-27，Rust v3 + web，Bash 审批卡内容缺失故障复盘）
+
+**现象**：web 端 Bash 审批卡偶发只显示工具名，正文为「工具：Bash」加一行「Bash」，无命令原文；换窗口或重开会话后恢复。
+
+**根因链**（代码事实，行号以快照日为准）：
+
+- **触达事件只带身份**：`SessionEvent::ToolApprovalRequested { agent_id, tool_name, request_id }`（`rust/crates/mirri-core/src/session/events.rs:128`）投影为 `event.approval.requested`，payload 仅 `agentId` / `requestId` / `toolName`（`rust/crates/mirri-core/src/session/event_projection.rs:516-528`）。该「瘦通知」形态是明文裁决（`docs/specs/rust-core-design/01-protocol-unification.md:3454`）。
+- **内容只走点对点反向 RPC**：活体 ask 载荷在 `rust/crates/mirri-core/src/turn_flow/hooks.rs:1735-1741` 以手写 JSON 拼装（`tool_name` / `tool_call_id` / `action` / `display` / `reason`），`approval_rule` 与 `agent_id` 后续按需插入（`:1748`、`:1770`）。
+- **同一事实四处手工拼装**：① 活体 ask（`hooks.rs:1735`）；② 闸门快照（`hooks.rs:1799-1823`，`display` 由 `approval_request["display"].clone()` 回抄，依赖方向为 JSON → 结构体）；③ 重连补发（`rust/crates/mirri-server/src/ws_rpc.rs:1201-1233`，重新逐字段拼装，含 `display` 与可选 `approval_rule` / `agent_id`）；④ 快照读面（`rust/crates/mirri-server/src/rpc.rs:2321-2349`，改名 `tool_input_display`）。全仓无统一的审批载荷结构体（`struct.*Approval.*(Payload|Envelope|Wire|View)` 零命中）。
+- **反向 RPC 最后一订阅者胜**：订阅时覆盖写入会话回调，注释明示单客户端假设（`rust/crates/mirri-server/src/ws_rpc.rs:1097-1108`）。
+- **ask 无会话标识**：客户端按「最近见过的会话」归属（`apps/mirri-web/src/api/daemon/ws-rpc-api.ts:546`），该指针由任意带 sessionId 的事件更新（`:1284`）；最多保留 4 个会话订阅（`apps/mirri-web/src/composables/useMirriWebClient.ts:1845`）。
+- **重连补发的富载荷被客户端丢弃**：补发以**无 id 通知**形式发出（`ws_rpc.rs:1225`，刻意不可应答），而 web 事件总入口对 `sessionId === undefined` 且非服务端作用域直接返回（`apps/mirri-web/src/api/daemon/ws-rpc-api.ts:1278-1283`）；即便越过该关，`approval.ask` 不在 agent-core 已知类型集内，投影器默认分支安全忽略返回空（`apps/mirri-web/src/api/daemon/agentEventProjector.ts:2270`）。实测：以引擎实际构造的补发载荷输入 `routeRpcEventToAppEvents`，输出 `[]`。
+- **投递失败不重投**：反向 RPC 失败时保持待批、打 warn，继续等闸门决策（`rust/crates/mirri-core/src/turn_flow/hooks.rs:1985-2011`）。
+- **工作区归属定时任务不推 ask**：`park_on_gate_only` 仅在 `TurnOriginContext::Cron { reject_asks: false, workspace: true, .. }` 时成立（`hooks.rs:1924-1931`），非全部定时任务。
+- **自愈来源是快照重拉而非事件重放**：订阅成功后主动 `session.snapshot` 并按闸门读面重建待批行（`apps/mirri-web/src/api/daemon/ws-rpc-api.ts:1369-1375`、`:596-619`）；闸门 `list_pending` 保留完整快照（`rust/crates/mirri-core/src/session/gates.rs:495`）。
+- **客户端降级为单一公式**：`buildApprovalBlock` 在无 `display` 时落到 `generic`，`summary = display.summary ?? (action || toolName)`，`raw` 仅在 `display` 对象存在时生成（`apps/mirri-web/src/lib/approvalDisplay.ts:202-216`）。实测：瘦行 → `{kind:'generic', summary:'Bash', toolName:'Bash'}`。
+- **问询理由被读取后丢弃**：`reason` 在 `approvalDisplay.ts:196` 读入，但 `ApprovalBlockCommon`（`apps/mirri-web/src/types.ts:250-253`）无对应字段，任何 block 都不接收。
+- **`reason` 内容以内部标识为主**：策略链生产代码共 19 处 `Ask` 站点（`rust/crates/mirri-core/src/permission/policies.rs`，`#[cfg(test)]` 起于 :1483）。其中约 11 处为内部策略标识或占位文案（`plan-review` :801、`goal-start` :826、`sensitive-file` :871、`git-control-path` :898、`swarm-mode-agent-swarm` :967、`git-cwd-write` :1425、`fallback` :1474、`outside-sandbox path rule` :1343、`approval required` 兜底于 `turn_flow/hooks.rs:1740`）；约 6 处为可读的事实陈述（内网解析 :641、执行目录越界 :1201/:1214/:1349、受保护目录 :1169/:1194/:1239 经 `PROTECTED_DIR_ASK_REASON` :999）；另有用户自配规则的 `reason`（`PermissionRule.reason`，`permission/mod.rs:97`，可经 `config.toml` 的 `[[permission.rules]]` 指定）。**分类缺失**：三类内容共用一个自由文本字段，呈现层无法区分。
+- **受保护目录的范围**：`PROTECTED_HOME_CATEGORIES = ["Desktop", "Documents", "Downloads"]`（`policies.rs:994`），注释标明为 macOS TCC 机制（`policies.rs:987`）；该策略本身无平台门禁（`#[cfg(target_os = "macos")]` 仅出现在测试 :3514），非 macOS 宿主同样会以「系统授权」措辞问询。
+- **「同类操作」的判定粒度不足**：命令刻面按浅层切分（`&&` / `||` / `;` / `|` / 换行）后对整段做 glob 匹配（`rust/crates/mirri-core/src/permission/command_facet.rs:1-16`、:111-113），不解析引号与命令替换；`rm -rf build` 与 `rm -rf /` 在刻面层面同属「rm 开头」一类。按行为推断「同一类」并据此免打扰的方案因此不成立。
+- **卡片词汇表达不了有效参数**：`ToolInputDisplay::Command { command }`（`rust/crates/mirri-core/src/tool.rs:145-147`）不含 `cwd`；`tools/bash.rs:267` 已计算 cwd，但 `:292` 以 `cwd: _` 丢弃。web `shell` 块声明了 `cwd?` 与 `danger?`（`apps/mirri-web/src/types.ts:264`），`danger` 在全 rust 侧无任何产出点。
+- **契约与线上事件脱钩**：`packages/protocol/src/approval.ts:14-26` 的 `approvalRequestSchema` 要求 `tool_input_display` 与 `expires_at` 必填，描述的是点对点 ask 形状；广播事件三个字段无法通过自身 schema，故 ADR-011 的三方对拍对该事件天然失效。
+- **ADR-011 自陈的执法漏洞**：新增 rust 变体靠「流程纪律登记样本集」，漏登不自动红（`docs/specs/approval-architecture.md:311`）。

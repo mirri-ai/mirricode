@@ -239,6 +239,18 @@ pub(super) async fn maybe_launch_goal_chain(
     res: &ChainResources,
 ) {
     let goal_manager = session.goal();
+    // 0. A halted session continues nothing (turn-cancellation-and-halt §5's
+    //    outer gate). Placed BEFORE the active-goal check so the gate writes
+    //    no goal state at all: a halted session's goal stays exactly as the
+    //    user left it (the stop's own parking is the settle paths' business,
+    //    never this gate's). The revive's next settle re-enters here.
+    if session.is_halted() {
+        tracing::debug!(
+            session_id = %session.id().as_str(),
+            "goal continuation detained: session halted"
+        );
+        return;
+    }
     // 1. No goal / not Active: nothing to continue (a settle already parked
     //    it, or the user paused it).
     if !goal_manager.is_goal_active() {
@@ -591,6 +603,21 @@ async fn chain_should_continue(
     session_id: &str,
 ) -> bool {
     let goal_manager = session.goal();
+    // A halted session continues nothing (turn-cancellation-and-halt §5's
+    // outer gate — the same 0-position gate `maybe_launch_goal_chain`
+    // applies). Placed BEFORE the active-goal check so the gate writes no
+    // goal state at all, and BEFORE the injection below: the injection's
+    // turn.prompt / context.append_message brackets are durable wire
+    // writes (N4's audit face), so a halt must be observed HERE rather than
+    // by the inner gate after those frames are already on the wire. The
+    // revive's next settle re-enters the launch gate.
+    if session.is_halted() {
+        tracing::debug!(
+            session_id = %session_id,
+            "goal continuation detained: session halted"
+        );
+        return false;
+    }
     // Goal gone or no longer Active (user paused / settled it): exit.
     if !goal_manager.is_goal_active() {
         return false;
@@ -928,6 +955,13 @@ async fn inject_goal_continuation_turn(
         // is out of invariant 2's scope (the interactive turn's journal
         // is).
         None,
+        // The inner session-halt gate (turn-cancellation-and-halt §5): a
+        // stop landing after this continuation started must still refuse
+        // its next LLM call.
+        Some(Arc::new({
+            let session = Arc::clone(session);
+            move || session.is_halted()
+        })),
         (session_id.to_string(), agent_id.to_string()),
     )
     .await;

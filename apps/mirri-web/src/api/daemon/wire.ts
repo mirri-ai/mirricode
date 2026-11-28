@@ -92,6 +92,10 @@ export interface WireSession {
   pinned?: boolean;
   pinned_at?: string;
   pin_color?: 'red' | 'orange' | 'yellow' | 'green' | 'blue' | 'purple' | 'gray';
+  /** Whether the user stopped the session and has not spoken since (the
+   *  turn-cancellation-and-halt halt flag). Optional: older engines omit it
+   *  and the client maps it to false. */
+  halted?: boolean;
   /** Whether the session's wire log is gzip-compressed on disk (the
    *  session-retention domain's shape verdict — the "已压缩" badge's input).
    *  Optional: older engines omit it and the client maps it to false. */

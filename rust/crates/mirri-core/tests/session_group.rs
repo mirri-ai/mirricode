@@ -6134,6 +6134,7 @@ mod capacity_resume_e2e {
             cache_root_id: None,
             custom: None,
             last_used_at: None,
+            halted: false,
         }
     }
 
@@ -6503,6 +6504,30 @@ use uuid::Uuid;
 // Helpers
 // ===========================================================================
 
+/// A minimal legal [`mirri_core::ApprovalPayload`] for event/ask
+/// construction: a Bash `ls` ask whose display carries the engine-completed
+/// cwd (SDR-009 decision 3) and a policy `reason` the event projection must
+/// strip.
+fn test_approval_payload(tool_name: &str) -> mirri_core::ApprovalPayload {
+    use mirri_core::session::approval_payload::NonEmptyString;
+    mirri_core::ApprovalPayload {
+        tool_name: tool_name.to_string(),
+        action: NonEmptyString::new("run `ls`").unwrap(),
+        display: mirri_core::tool::ToolInputDisplay::Command {
+            command: "ls".to_string(),
+            cwd: Some("/repo".to_string()),
+            danger: None,
+        },
+        hint: None,
+        reason: Some("approval_policy_fallback".to_string()),
+        approval_rule: Some(tool_name.to_string()),
+        grant_dir: None,
+        agent_id: None,
+        turn_id: Some(1),
+        tool_call_id: Some("call_payload".to_string()),
+    }
+}
+
 struct TestEnv {
     manager: SessionManager,
     _tmp: tempfile::TempDir,
@@ -6543,6 +6568,7 @@ fn make_metadata(title: &str) -> SessionMetadata {
         cache_root_id: None,
         custom: None,
         last_used_at: None,
+        halted: false,
     }
 }
 
@@ -6684,16 +6710,17 @@ async fn should_have_type_tag_identifying_variant_when_session_event_serialized(
     let request_id = Uuid::new_v4();
     let event = SessionEvent::ToolApprovalRequested {
         agent_id,
-        tool_name: "bash".to_string(),
+        payload: test_approval_payload("bash"),
         request_id,
     };
 
     // When serializing
     let json = serde_json::to_value(event).unwrap();
 
-    // Then the type tag and fields are present
+    // Then the type tag and fields are present — the tool name rides the
+    // payload (ADR-012: one content source)
     assert_eq!(json["type"], "tool_approval_requested");
-    assert_eq!(json["tool_name"], "bash");
+    assert_eq!(json["payload"]["tool_name"], "bash");
     assert_eq!(json["agent_id"], agent_id.to_string());
     assert_eq!(json["request_id"], request_id.to_string());
 }
@@ -6888,10 +6915,10 @@ async fn should_block_until_resolved_with_approved_when_request_made() {
     let request_id = match event {
         SessionEvent::ToolApprovalRequested {
             request_id,
-            tool_name,
+            payload,
             ..
         } => {
-            assert_eq!(tool_name, "bash");
+            assert_eq!(payload.tool_name, "bash");
             request_id
         }
         other => panic!("expected ToolApprovalRequested, got {other:?}"),
@@ -7019,11 +7046,11 @@ async fn should_publish_events_with_matching_ids_when_request_and_resolve_throug
     {
         SessionEvent::ToolApprovalRequested {
             agent_id: event_agent_id,
-            tool_name,
+            payload,
             request_id,
         } => {
             assert_eq!(event_agent_id, agent_id);
-            assert_eq!(tool_name, "bash");
+            assert_eq!(payload.tool_name, "bash");
             request_id
         }
         other => panic!("expected ToolApprovalRequested, got {other:?}"),
@@ -7652,15 +7679,9 @@ async fn should_bind_fork_main_agent_to_fork_gates_when_fork_inherits_interactio
     use mirri_core::ApprovalSnapshot;
     let fork_gate = forked_artifacts.approval_gate.clone();
     let (_receiver_id, _receiver) = fork_gate.register(ApprovalSnapshot {
-        tool_name: "Bash".to_string(),
-        action: "execute Bash".to_string(),
-        display: serde_json::json!({}),
+        payload: test_approval_payload("Bash"),
         agent_id: uuid::Uuid::nil(),
-        turn_id: None,
-        tool_call_id: None,
         created_at: 0,
-        approval_rule: None,
-        grant_dir: None,
     });
     let pending = kernel.approval_list_pending();
     assert_eq!(
@@ -7871,7 +7892,7 @@ fn all_variants() -> Vec<SessionEvent> {
         },
         SessionEvent::ToolApprovalRequested {
             agent_id: Uuid::nil(),
-            tool_name: "bash".to_string(),
+            payload: test_approval_payload("bash"),
             request_id: Uuid::nil(),
         },
         SessionEvent::ToolApprovalResolved {
@@ -9561,26 +9582,74 @@ fn should_omit_optional_status_fields_entirely_when_absent() {
 #[test]
 fn should_project_tool_approval_requested_to_event_approval_requested_when_event_is_tool_approval_requested()
  {
-    // Given a tool_approval_requested event
+    // Given a tool_approval_requested event carrying its full payload
     let request_id = Uuid::new_v4();
     let event = SessionEvent::ToolApprovalRequested {
         agent_id: Uuid::nil(),
-        tool_name: "bash".to_string(),
+        payload: test_approval_payload("bash"),
         request_id,
     };
 
     // When projecting it
     let projected = projected(&event);
 
-    // Then the wire event is event.approval.requested with the request payload
+    // Then the wire event is event.approval.requested carrying the payload's
+    // content plus the camelCase identity trio
     assert_eq!(projected.method, "event.approval.requested");
     assert!(!projected.volatile);
     assert_eq!(projected.payload["agentId"], serde_json::json!(Uuid::nil()));
     assert_eq!(projected.payload["toolName"], "bash");
+    assert_eq!(projected.payload["tool_name"], "bash");
+    assert_eq!(projected.payload["action"], "run `ls`");
+    assert_eq!(
+        projected.payload["display"],
+        serde_json::json!({ "kind": "command", "command": "ls", "cwd": "/repo" })
+    );
+    assert!(
+        projected.payload.get("reason").is_none(),
+        "the policy reason never reaches the UI wire: {:?}",
+        projected.payload
+    );
     assert_eq!(
         projected.payload["requestId"],
         serde_json::json!(request_id)
     );
+}
+
+/// Given a member-attributed tool_approval_requested event (the payload's
+/// full `agent-<uuid>` id), when projecting it, then the wire event keeps
+/// only the camelCase identity trio — the snake `agent_id` the payload
+/// carries for the ask / replay / snapshot rows never reaches this line,
+/// so one request is never shown under two identities (ADR-012 F1).
+#[test]
+fn should_strip_the_snake_agent_id_while_keeping_the_identity_trio_when_a_member_asked() {
+    // Given a member flow's approval whose payload names the requester
+    let member_uuid = "11111111-1111-4111-8111-111111111111";
+    let request_id = Uuid::new_v4();
+    let mut payload = test_approval_payload("bash");
+    payload.agent_id = Some(format!("agent-{member_uuid}"));
+    let event = SessionEvent::ToolApprovalRequested {
+        agent_id: Uuid::parse_str(member_uuid).expect("member uuid parses"),
+        payload,
+        request_id,
+    };
+
+    // When projecting it
+    let projected = projected(&event);
+
+    // Then the snake agent_id is gone while the identity trio — camelCase
+    // bare uuid, requestId, toolName — stays present
+    assert!(
+        projected.payload.get("agent_id").is_none(),
+        "the event carries no snake_case agent_id twin: {:?}",
+        projected.payload
+    );
+    assert_eq!(projected.payload["agentId"], serde_json::json!(member_uuid));
+    assert_eq!(
+        projected.payload["requestId"],
+        serde_json::json!(request_id)
+    );
+    assert_eq!(projected.payload["toolName"], "bash");
 }
 
 #[test]
@@ -10771,6 +10840,7 @@ fn make_metadata(title: &str, tags: &[&str]) -> SessionMetadata {
         cache_root_id: None,
         custom: None,
         last_used_at: None,
+        halted: false,
     }
 }
 
@@ -12600,6 +12670,7 @@ fn make_metadata(title: &str, tags: &[&str]) -> SessionMetadata {
         cache_root_id: None,
         custom: None,
         last_used_at: None,
+        halted: false,
     }
 }
 
@@ -14230,7 +14301,8 @@ impl Tool for EchoTool {
             plan: ExecutionPlan {
                 accesses: Vec::new(),
                 display: ToolInputDisplay::Generic {
-                    summary: format!("Echo: {}", msg),
+                    summary: mirri_core::session::approval_payload::NonEmptyString::new(format!("Echo: {}", msg))
+                        .expect("test summary is non-empty"),
                 },
                 approval_rule: "Echo".to_string(),
                 stop_batch_after_this: false,
@@ -16158,7 +16230,8 @@ async fn should_block_tool_when_permission_manager_has_deny_rule() {
     let cancel = CancelToken::new();
     let args = serde_json::json!({"command": "rm -rf"});
     let display = ToolInputDisplay::Generic {
-        summary: "test".into(),
+        summary: mirri_core::session::approval_payload::NonEmptyString::new("test")
+            .expect("test summary is non-empty"),
     };
     let ctx = AuthorizeToolContext {
         turn_id: "1".to_string(),
@@ -16195,7 +16268,8 @@ async fn should_approve_tool_when_permission_manager_has_allow_rule() {
     let cancel = CancelToken::new();
     let args = serde_json::json!({"path": "/tmp"});
     let display = ToolInputDisplay::Generic {
-        summary: "test".into(),
+        summary: mirri_core::session::approval_payload::NonEmptyString::new("test")
+            .expect("test summary is non-empty"),
     };
     let ctx = AuthorizeToolContext {
         turn_id: "1".to_string(),
@@ -16223,7 +16297,8 @@ async fn should_approve_tool_when_no_permission_manager_set() {
     let cancel = CancelToken::new();
     let args = serde_json::json!({"command": "ls"});
     let display = ToolInputDisplay::Generic {
-        summary: "test".into(),
+        summary: mirri_core::session::approval_payload::NonEmptyString::new("test")
+            .expect("test summary is non-empty"),
     };
     let ctx = AuthorizeToolContext {
         turn_id: "1".to_string(),
@@ -16256,7 +16331,8 @@ async fn should_block_tool_when_ask_rule_in_non_headless_mode() {
     let cancel = CancelToken::new();
     let args = serde_json::json!({"command": "ls"});
     let display = ToolInputDisplay::Generic {
-        summary: "test".into(),
+        summary: mirri_core::session::approval_payload::NonEmptyString::new("test")
+            .expect("test summary is non-empty"),
     };
     let ctx = AuthorizeToolContext {
         turn_id: "1".to_string(),
@@ -16317,7 +16393,8 @@ async fn should_approve_tool_when_reverse_rpc_callback_returns_approved() {
     let cancel = CancelToken::new();
     let args = serde_json::json!({"command": "ls"});
     let display = ToolInputDisplay::Generic {
-        summary: "test".into(),
+        summary: mirri_core::session::approval_payload::NonEmptyString::new("test")
+            .expect("test summary is non-empty"),
     };
     let ctx = AuthorizeToolContext {
         turn_id: "1".to_string(),
@@ -16391,7 +16468,8 @@ async fn should_carry_exemption_when_private_fetch_approved_via_ask() {
     let cancel = CancelToken::new();
     let args = serde_json::json!({"url": "http://127.0.0.1:9/x"});
     let display = ToolInputDisplay::Generic {
-        summary: "fetch local".into(),
+        summary: mirri_core::session::approval_payload::NonEmptyString::new("fetch local")
+            .expect("test summary is non-empty"),
     };
     let ctx = AuthorizeToolContext {
         turn_id: "1".to_string(),
@@ -16440,7 +16518,8 @@ async fn should_carry_exemption_when_private_fetch_approved_via_session_memory()
     let cancel = CancelToken::new();
     let args = serde_json::json!({"url": "http://127.0.0.1:9/x"});
     let display = ToolInputDisplay::Generic {
-        summary: "fetch local".into(),
+        summary: mirri_core::session::approval_payload::NonEmptyString::new("fetch local")
+            .expect("test summary is non-empty"),
     };
     let ctx = AuthorizeToolContext {
         turn_id: "1".to_string(),
@@ -16476,7 +16555,8 @@ async fn should_block_when_private_fetch_headless() {
     let cancel = CancelToken::new();
     let args = serde_json::json!({"url": "http://127.0.0.1:9/x"});
     let display = ToolInputDisplay::Generic {
-        summary: "fetch local".into(),
+        summary: mirri_core::session::approval_payload::NonEmptyString::new("fetch local")
+            .expect("test summary is non-empty"),
     };
     let ctx = AuthorizeToolContext {
         turn_id: "1".to_string(),
@@ -16511,7 +16591,8 @@ async fn should_carry_no_metadata_when_public_fetch_approved() {
     let cancel = CancelToken::new();
     let args = serde_json::json!({"url": "http://8.8.8.8:80/x"});
     let display = ToolInputDisplay::Generic {
-        summary: "fetch public".into(),
+        summary: mirri_core::session::approval_payload::NonEmptyString::new("fetch public")
+            .expect("test summary is non-empty"),
     };
     let ctx = AuthorizeToolContext {
         turn_id: "1".to_string(),
@@ -16603,7 +16684,8 @@ async fn should_fire_permission_request_as_observation_when_policy_asks() {
 
     let args = serde_json::json!({"command": "ls"});
     let display = ToolInputDisplay::Generic {
-        summary: "test".into(),
+        summary: mirri_core::session::approval_payload::NonEmptyString::new("test")
+            .expect("test summary is non-empty"),
     };
     let ctx = AuthorizeToolContext {
         turn_id: "1".to_string(),
@@ -16736,7 +16818,8 @@ async fn should_block_tool_when_reverse_rpc_callback_returns_rejected() {
     let cancel = CancelToken::new();
     let args = serde_json::json!({"command": "ls"});
     let display = ToolInputDisplay::Generic {
-        summary: "test".into(),
+        summary: mirri_core::session::approval_payload::NonEmptyString::new("test")
+            .expect("test summary is non-empty"),
     };
     let ctx = AuthorizeToolContext {
         turn_id: "1".to_string(),
@@ -16901,16 +16984,23 @@ async fn should_apply_session_dir_grant_and_skip_pattern_record_when_reply_appro
         "expected Approved, got {result:?}"
     );
 
-    // The ask payload carries the grant dir under `grant.dir` (additive).
+    // The live ask is the payload serialization: the grant target rides the
+    // top-level `grant_dir` string (the old nested `grant: {dir}` shape is
+    // gone), and the policy's own reason is carried verbatim.
     let params = mock.last_params.lock().unwrap().clone().unwrap();
-    let canonical_dir = outside.path().canonicalize().unwrap();
+    assert_eq!(params["reason"], "the path is outside the workspace sandbox");
     assert_eq!(
-        params["grant"]["dir"],
-        serde_json::json!(canonical_dir.to_string_lossy()),
+        params["grant_dir"],
+        serde_json::json!(outside.path().canonicalize().unwrap().to_string_lossy()),
         "the approval.ask payload must carry the grant dir"
+    );
+    assert!(
+        params.get("grant").is_none(),
+        "the live ask has no nested grant object: {params}"
     );
 
     // The directory grant reached the sink with persist=false.
+    let canonical_dir = outside.path().canonicalize().unwrap();
     let calls = sink.calls.lock().unwrap().clone();
     assert_eq!(
         calls,
@@ -17250,6 +17340,133 @@ fn bash_authorize_ctx<'a>(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Approval construction convergence (ADR-012 b)
+// ---------------------------------------------------------------------------
+
+/// A reverse-RPC callback that records the `approval.ask` params, so a test
+/// can compare the live ask against its expectation.
+struct RecordingAskCallback {
+    response: serde_json::Value,
+    last_params: Mutex<Option<serde_json::Value>>,
+}
+
+#[async_trait::async_trait]
+impl mirri_core::reverse_rpc::ReverseRpcCallback for RecordingAskCallback {
+    async fn call(
+        &self,
+        _method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        *self.last_params.lock().unwrap() = Some(params);
+        Ok(self.response.clone())
+    }
+}
+
+fn hooks_with_recorded_ask(
+    memory: Arc<Mutex<ContextMemory>>,
+    pm: Arc<PermissionManager>,
+    callback: Arc<RecordingAskCallback>,
+    interaction_kernel: Option<Arc<mirri_core::InteractionKernel>>,
+) -> TurnFlowHooks {
+    let compaction = Arc::new(Mutex::new(FullCompaction::new(
+        CompactionStrategy::default(),
+    )));
+    TurnFlowHooks::new(
+        memory,
+        compaction.clone(),
+        Arc::new(Mutex::new(SteerBuffer::new())),
+        Arc::new(Mutex::new(ToolCallDeduplicator::new())),
+        Arc::new(InjectionManager::new()),
+        CancelToken::new(),
+        TurnFlowHooksConfig {
+            interaction_kernel,
+            ..TurnFlowHooksConfig::default()
+        },
+        Arc::new(DummyLlm),
+        Some(pm),
+        None,
+        None,
+        Some(Arc::clone(&callback) as Arc<dyn mirri_core::reverse_rpc::ReverseRpcCallback>),
+        None,
+        None,
+        None,
+        Arc::new(ActivityTracker::new(compaction)),
+        None,
+    )
+}
+
+/// Given a Bash approval ask, when the live ask payload is built, then it
+/// equals the ApprovalPayload serialization — one construction point, no
+/// field-by-field assembly (ADR-012 b). The only key the live ask adds is
+/// the gate-minted `request_id`; the old nested `grant: {dir}` shape is gone
+/// (the payload carries the top-level `grant_dir`).
+#[tokio::test]
+async fn should_build_the_live_ask_from_the_single_payload_when_an_approval_is_asked() {
+    // Given manual mode (FallbackAskPolicy → Ask) and a live ask client
+    let memory = Arc::new(Mutex::new(ContextMemory::new()));
+    let pm = Arc::new(PermissionManager::new(PermissionMode::Manual, vec![]));
+    let callback = Arc::new(RecordingAskCallback {
+        response: serde_json::json!({ "decision": "approved" }),
+        last_params: Mutex::new(None),
+    });
+    let gate = Arc::new(mirri_core::ApprovalGate::new(false));
+    let kernel = Arc::new(mirri_core::InteractionKernel::new(
+        Arc::clone(&gate),
+        Arc::new(mirri_core::QuestionGate::new()),
+    ));
+    let hooks = hooks_with_recorded_ask(memory, pm, Arc::clone(&callback), Some(kernel));
+    let cancel = CancelToken::new();
+    let args = serde_json::json!({ "command": "ls", "workdir": "/repo" });
+    let display = ToolInputDisplay::Command {
+        command: "ls".to_string(),
+        cwd: Some("/repo".to_string()),
+        danger: None,
+    };
+
+    // When the authorize hook asks through the reverse-RPC face
+    let result = hooks
+        .authorize_tool_execution(bash_authorize_ctx(&args, &display, &cancel))
+        .await
+        .expect("authorize runs");
+    assert!(
+        matches!(result, AuthorizeToolResult::Approved { .. }),
+        "the canned approval is applied, got {result:?}"
+    );
+
+    // Then the ask is exactly the payload's serialization plus the ask-line
+    // request id
+    let params = callback
+        .last_params
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the live ask fired");
+    let request_id = params
+        .get("request_id")
+        .and_then(Value::as_str)
+        .expect("the gate-minted request id rides the ask")
+        .to_string();
+    assert!(
+        uuid::Uuid::parse_str(&request_id).is_ok(),
+        "request_id is the minted uuid: {request_id}"
+    );
+    let expected = serde_json::json!({
+        "tool_name": "Bash",
+        "action": display.describe_action("Bash").as_str(),
+        "display": { "kind": "command", "command": "ls", "cwd": "/repo" },
+        "reason": "fallback",
+        "approval_rule": "Bash",
+        "turn_id": 1,
+        "tool_call_id": "call-bash",
+        "request_id": request_id,
+    });
+    assert_eq!(
+        params, expected,
+        "the live ask is the payload serialization plus request_id — no nested grant key"
+    );
+}
+
 /// Given a HEADLESS turn that has a gate but no reverse-RPC channel, when an
 /// ask is raised, then the headless auto-approve stands — a headless run has
 /// no user surface, so parking the ask on the gate would hang it forever.
@@ -17273,7 +17490,8 @@ async fn should_auto_approve_instead_of_parking_when_the_run_is_headless() {
     let cancel = CancelToken::new();
     let args = serde_json::json!({ "command": "ls" });
     let display = ToolInputDisplay::Generic {
-        summary: "test".to_string(),
+        summary: mirri_core::session::approval_payload::NonEmptyString::new("test".to_string())
+            .expect("test summary is non-empty"),
     };
 
     let result = hooks
@@ -17314,7 +17532,8 @@ async fn should_park_an_ask_on_the_approval_gate_when_an_interactive_turn_has_no
     let cancel = CancelToken::new();
     let args = serde_json::json!({ "command": "ls" });
     let display = ToolInputDisplay::Generic {
-        summary: "test".to_string(),
+        summary: mirri_core::session::approval_payload::NonEmptyString::new("test".to_string())
+            .expect("test summary is non-empty"),
     };
 
     let approver = tokio::spawn(resolve_next_pending_approval(
@@ -17358,7 +17577,8 @@ async fn should_block_with_the_gate_feedback_when_an_interactive_ask_is_denied()
     let cancel = CancelToken::new();
     let args = serde_json::json!({ "command": "ls" });
     let display = ToolInputDisplay::Generic {
-        summary: "test".to_string(),
+        summary: mirri_core::session::approval_payload::NonEmptyString::new("test".to_string())
+            .expect("test summary is non-empty"),
     };
 
     let approver = tokio::spawn(resolve_next_pending_approval(
@@ -17629,7 +17849,7 @@ async fn should_return_synthetic_result_when_prepare_tool_call_with_synthetic_ho
         }
     };
 
-    let result = prepare_tool_call(validated, "1", 1, &cancel, &hooks)
+    let result = prepare_tool_call(validated, "1", 1, &cancel, &hooks, &tools)
         .await
         .expect("prepare_tool_call should succeed");
 
@@ -17717,7 +17937,8 @@ impl Tool for MetadataCapturingEchoTool {
             plan: ExecutionPlan {
                 accesses: Vec::new(),
                 display: ToolInputDisplay::Generic {
-                    summary: format!("Echo: {}", msg),
+                    summary: mirri_core::session::approval_payload::NonEmptyString::new(format!("Echo: {}", msg))
+                        .expect("test summary is non-empty"),
                 },
                 approval_rule: "Echo".to_string(),
                 stop_batch_after_this: false,
@@ -17773,7 +17994,7 @@ async fn should_carry_approval_metadata_into_execution_context_when_gate_approve
         }
     };
 
-    let prepared = prepare_tool_call(validated, "1", 1, &cancel, &hooks)
+    let prepared = prepare_tool_call(validated, "1", 1, &cancel, &hooks, &tools)
         .await
         .expect("prepare_tool_call should succeed");
     let ready = match prepared {
@@ -19164,7 +19385,8 @@ impl Tool for BigOutputTool {
             plan: ExecutionPlan {
                 accesses: Vec::new(),
                 display: ToolInputDisplay::Generic {
-                    summary: "BigOutput".to_string(),
+                    summary: mirri_core::session::approval_payload::NonEmptyString::new("BigOutput".to_string())
+                        .expect("test summary is non-empty"),
                 },
                 approval_rule: "BigOutput".to_string(),
                 stop_batch_after_this: false,
@@ -20767,7 +20989,8 @@ impl Tool for CancellingTool {
             plan: ExecutionPlan {
                 accesses: Vec::new(),
                 display: ToolInputDisplay::Generic {
-                    summary: "CancelTokenTool".to_string(),
+                    summary: mirri_core::session::approval_payload::NonEmptyString::new("CancelTokenTool".to_string())
+                        .expect("test summary is non-empty"),
                 },
                 approval_rule: "CancelTokenTool".to_string(),
                 stop_batch_after_this: false,
@@ -22703,7 +22926,8 @@ impl Tool for StubSkillTool {
             plan: ExecutionPlan {
                 accesses: Vec::new(),
                 display: ToolInputDisplay::Generic {
-                    summary: "stub skill".to_string(),
+                    summary: mirri_core::session::approval_payload::NonEmptyString::new("stub skill".to_string())
+                        .expect("test summary is non-empty"),
                 },
                 approval_rule: "Skill".to_string(),
                 stop_batch_after_this: false,
@@ -23066,6 +23290,7 @@ fn make_metadata(title: &str) -> SessionMetadata {
         cache_root_id: None,
         custom: None,
         last_used_at: None,
+        halted: false,
     }
 }
 
@@ -23421,6 +23646,7 @@ fn make_metadata(title: &str) -> SessionMetadata {
         cache_root_id: None,
         custom: None,
         last_used_at: None,
+        halted: false,
     }
 }
 

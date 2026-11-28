@@ -205,7 +205,11 @@ impl Tool for SetTimerTool {
         };
 
         let message = message.to_string();
-        let summary = format!("timer in {delay}m: {message}");
+        // The literal prefix guarantees non-empty content.
+        let summary = crate::session::approval_payload::NonEmptyString::new(format!(
+            "timer in {delay}m: {message}"
+        ))
+        .expect("summary carries a literal prefix");
         let cron_manager = Arc::clone(&self.cron);
         let session_id = self.session_id.clone();
         let plan = ExecutionPlan {

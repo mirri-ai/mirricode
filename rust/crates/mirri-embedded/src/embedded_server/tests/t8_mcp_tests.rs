@@ -1280,6 +1280,7 @@ async fn should_not_inject_the_project_agents_md_for_an_untrusted_workspace_sess
                 cache_root_id: None,
                 custom: None,
                 last_used_at: None,
+                halted: false,
             },
             mirri_core::SessionScopeConfig::default(),
         )

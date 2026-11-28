@@ -14,6 +14,9 @@ mod e10_interrupted_recovery_tests;
 mod e11_metadata_migration_tests;
 mod e12_recovery_pyramid_tests;
 mod e9_file_reference_tests;
+mod hc_halt_zero_call_tests;
+mod hc_hang_settlement_tests;
+mod hc_o7_latch_wait_tests;
 mod t8_mcp_tests;
 mod t9_session_title_tests;
 mod t_session_consistency_tests;
@@ -220,12 +223,7 @@ async fn drive_cron_pass_capture(server: &EmbeddedServer) -> Vec<CapturedFire> {
         swept_orphan_sweep(),
     )
     .await;
-    std::mem::take(
-        &mut *executor
-            .fires
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()),
-    )
+    std::mem::take(&mut *executor.fires.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 /// Drive ONE SESSION-scoped cron pass (`check_due` → hold → purge → idle
@@ -345,11 +343,7 @@ async fn session_steer_buffer(
 
 /// Wait until `task_id`'s notification is parked in the steer buffer — the
 /// busy-path park is the ordering signal ("the park precedes the flush").
-async fn wait_for_parked_notification(
-    server: &EmbeddedServer,
-    session_id: &str,
-    task_id: &str,
-) {
+async fn wait_for_parked_notification(server: &EmbeddedServer, session_id: &str, task_id: &str) {
     let buffer = session_steer_buffer(server, session_id).await;
     mirri_test_support::wait_for::wait_for_async(
         Duration::from_secs(5),
@@ -360,7 +354,10 @@ async fn wait_for_parked_notification(
                 let buf = buffer.lock().unwrap_or_else(|e| e.into_inner());
                 mirri_core::task_notification::parked_keys(&buf)
             };
-            parked.iter().any(|key| key.task_id == task_id).then_some(())
+            parked
+                .iter()
+                .any(|key| key.task_id == task_id)
+                .then_some(())
         },
     )
     .await
@@ -725,7 +722,11 @@ async fn should_wait_for_census_and_recovery_before_cron_first_tick() {
     mirri_test_support::wait_for::wait_for_async(
         std::time::Duration::from_secs(5),
         std::time::Duration::from_millis(5),
-        || census_asked.load(std::sync::atomic::Ordering::SeqCst).then_some(()),
+        || {
+            census_asked
+                .load(std::sync::atomic::Ordering::SeqCst)
+                .then_some(())
+        },
     )
     .await
     .expect("the scheduler's first tick must reach the census gate");
@@ -754,7 +755,11 @@ async fn should_wait_for_census_and_recovery_before_cron_first_tick() {
     // The real census body ran: its report is archived under the sessions
     // root (the empty home has no candidates, but the census always
     // archives — an empty census is itself an answer).
-    let sweep_dir = _tmp.path().join(".mirri").join("v3_sessions").join("orphan-sweep");
+    let sweep_dir = _tmp
+        .path()
+        .join(".mirri")
+        .join("v3_sessions")
+        .join("orphan-sweep");
     let report_archived = std::fs::read_dir(&sweep_dir)
         .map(|entries| {
             entries
@@ -1334,7 +1339,6 @@ fn test_server_config() -> Arc<RwLock<ServerConfig>> {
     };
     Arc::new(RwLock::new(config))
 }
-
 
 /// A `SessionManager` whose metadata store is a REAL SQLite port rooted at
 /// the given temp dir (ADR-006 test posture): the fixture mirrors the
@@ -5291,6 +5295,9 @@ async fn should_resume_closed_session_when_session_resume_called() {
             "agents".to_string(),
             "archived".to_string(),
             "createdAt".to_string(),
+            // turn-cancellation-and-halt §5: the resume body carries the
+            // session's halt flag (the same field the session view rows do).
+            "halted".to_string(),
             "id".to_string(),
             "sessionDir".to_string(),
             "sessionMetadata".to_string(),
@@ -5298,6 +5305,10 @@ async fn should_resume_closed_session_when_session_resume_called() {
             "updatedAt".to_string(),
             "workDir".to_string(),
         ]
+    );
+    assert_eq!(
+        resumed["halted"], false,
+        "a session that was never stopped resumes un-halted"
     );
     assert_eq!(
         sorted_keys(main),
@@ -5844,9 +5855,11 @@ async fn should_persist_goal_clear_to_wire_log_when_goal_create_replaces_existin
 }
 
 /// Given a goal-mode session with an in-flight fire turn, when
-/// `goal.pause` is called, then the goal flips to paused AND the
-/// in-flight turn is cancelled (settles with the aborted reason) —
-/// pausing must stop the machine, not just flip a state bit.
+/// `goal.pause` is called, then the goal flips to paused before the turn is
+/// cancelled, the turn settles `cancelled` either way (the cooperative
+/// task's own ending, or the gate's forced ending naming the pause), the
+/// wire log carries exactly one `turn.ended{cancelled}`, and the goal stays
+/// paused. Pausing must stop the machine, not just flip a state bit.
 #[tokio::test]
 async fn should_cancel_the_in_flight_turn_when_goal_pause_is_called() {
     let (server, _tmp) = test_server(Some(Arc::new(CancelAwareBlockingLlmFactory)));
@@ -5885,30 +5898,62 @@ async fn should_cancel_the_in_flight_turn_when_goal_pause_is_called() {
         .unwrap();
     assert_eq!(paused["status"], "paused");
 
+    // Then the fire turn settles through the settle gate's cooperative arm
+    // — the turn's own `TurnCompleted` with the coerced `cancelled` reason
+    // (ADR-004 coercion, no abort-side error payload). The gate may lose
+    // the race on a cold blocking thread and force the closure instead,
+    // which reports the same `cancelled` on the wire and names the cause —
+    // either is accepted, the goal parking below is what is pinned here.
     let ended = next_event_where(&mut events, |n| n.method == "event.turn.ended", |_| {}).await;
     assert_eq!(ended.params["turnId"], json!(turn_id));
-    // WAIT-fire contract: the cancelled fire turn settles as cancelled via
-    // the aborting side's TurnFailed (reason "cancelled" per ADR-007,
-    // error.code abort.user_cancelled retained for diagnostics).
     assert_eq!(ended.params["reason"], "cancelled");
-    assert_eq!(ended.params["error"]["code"], "abort.user_cancelled");
-    // The cancel cause names the goal RPC (the kernel's
-    // `format!("turn aborted by {cause}")` with the pause cause) — the
-    // web can tell a goal-driven freeze from a plain message.abort.
-    assert!(
-        ended.params["error"]["message"]
-            .as_str()
-            .expect("error message")
-            .contains("via goal.pause"),
-        "the turn.ended error must name goal.pause: {}",
-        ended.params["error"]["message"]
+    if let Some(error) = ended.params.get("error").filter(|error| !error.is_null()) {
+        assert_eq!(error["code"], "abort.user_cancelled");
+        assert!(
+            error["message"]
+                .as_str()
+                .expect("error message")
+                .contains("via goal.pause"),
+            "a forced turn.ended error must name goal.pause: {error}"
+        );
+    }
+
+    // And the wire log carries the same closure (the replayable bracket).
+    let ops = read_wire_ops_opt(&server, &session_id)
+        .await
+        .expect("the session's wire log exists after the turn ran");
+    let cancelled_closures = ops
+        .iter()
+        .filter(|op| {
+            matches!(
+                op,
+                WireOp::TurnEnded { reason, .. } if reason == "cancelled"
+            )
+        })
+        .count();
+    assert_eq!(
+        cancelled_closures, 1,
+        "exactly one cancelled turn.ended op closes the aborted turn: {ops:?}"
+    );
+
+    // The goal is still parked (the pause froze the machine).
+    assert_eq!(
+        session.goal().get().expect("the goal survives").status,
+        mirri_core::GoalStatus::Paused
     );
 }
 
-/// Given an active goal and an in-flight fire turn, when `message.abort`
-/// cancels it, then the goal parks as paused with the interruption
-/// reason — the user's stop must freeze the loop, not just the turn
-/// (TS `pauseOnInterrupt` parity).
+/// Given an active goal and an in-flight fire turn whose provider honours
+/// cancellation, when `message.abort` cancels it, then the goal parks as
+/// paused with the interruption reason BEFORE the abort is acknowledged and
+/// the turn settles `cancelled` (the task's own ending, or the gate's forced
+/// one naming the cause) — the user's stop must freeze the loop, not just
+/// the turn (TS `pauseOnInterrupt` parity).
+///
+/// The forced arm's wire/bracket assertions live in
+/// `should_force_the_closure_when_the_settle_deadline_expires_with_a_call_in_flight`
+/// (deterministic there); this test pins the goal freeze, which happens in
+/// both arms.
 #[tokio::test]
 async fn should_pause_the_goal_when_message_abort_cancels_the_in_flight_turn() {
     let (server, _tmp) = test_server(Some(Arc::new(CancelAwareBlockingLlmFactory)));
@@ -5952,49 +5997,57 @@ async fn should_pause_the_goal_when_message_abort_cancels_the_in_flight_turn() {
         .unwrap();
     assert_eq!(aborted["ok"], true);
 
-    // Then the fire turn settles via the aborting side's TurnFailed
-    // (reason "cancelled" per ADR-007, abort.user_cancelled, naming
-    // message.abort), capturing any goal.updated that lands ahead of the
-    // ending on the wire (either arrival order is accepted).
-    let mut goal_updated: Option<mirri_transport::frame::JsonRpcNotification> = None;
-    let ended = next_event_where(
-        &mut events,
-        |n| n.method == "event.turn.ended",
-        |n| {
-            if n.method == "event.goal.updated" {
-                goal_updated = Some(n.clone());
-            }
-        },
-    )
-    .await;
-    assert_eq!(ended.params["turnId"], json!(turn_id));
-    assert_eq!(ended.params["reason"], "cancelled");
-    assert_eq!(ended.params["error"]["code"], "abort.user_cancelled");
-    assert!(
-        ended.params["error"]["message"]
-            .as_str()
-            .expect("error message")
-            .contains("via message.abort"),
-        "the turn.ended error must name message.abort: {}",
-        ended.params["error"]["message"]
-    );
-
-    // And the goal parks as paused with the interruption reason.
-    let goal_updated = match goal_updated {
-        Some(event) => event,
-        None => next_event_where(&mut events, |n| n.method == "event.goal.updated", |_| {}).await,
-    };
-    assert_eq!(goal_updated.params["snapshot"]["status"], "paused");
-    assert_eq!(goal_updated.params["change"]["kind"], "lifecycle");
-    assert_eq!(
-        goal_updated.params["change"]["reason"],
-        "Paused after interruption"
-    );
+    // Then the goal is already parked when the abort answers, with the
+    // interruption reason (the freeze is ordered before the turn endings).
     let goal = session.goal().get().expect("the goal survives the pause");
     assert_eq!(goal.status, mirri_core::GoalStatus::Paused);
     assert_eq!(
         goal.terminal_reason,
         Some("Paused after interruption".to_string())
+    );
+
+    // And the turn settles `cancelled` exactly ONCE — either arm (the
+    // task's own `TurnCompleted`, or the gate's forced `TurnFailed` naming
+    // the cause). A second ending for the same turn is a defect, not noise:
+    // a goal-cancelling abort must not double-close the bracket's turn.
+    let (endings, goal_events) = drain_turn_endings_collecting(
+        &mut events,
+        Duration::from_secs(5),
+        Duration::from_millis(300),
+    )
+    .await;
+    assert_eq!(
+        endings.len(),
+        1,
+        "exactly one ending closes the goal-cancelled turn: {endings:?}"
+    );
+    let ended = &endings[0];
+    assert_eq!(ended["turnId"], json!(turn_id));
+    assert_eq!(ended["reason"], "cancelled");
+    if let Some(error) = ended.get("error").filter(|error| !error.is_null()) {
+        assert_eq!(error["code"], "abort.user_cancelled");
+        assert!(
+            error["message"]
+                .as_str()
+                .expect("error message")
+                .contains("via message.abort"),
+            "a forced turn.ended error must name message.abort: {error}"
+        );
+    }
+
+    // The lifecycle announcement carries the same pause (the pause is
+    // recorded before any turn ending, so the event is always published in
+    // this window — it may simply have been consumed above).
+    assert!(
+        !goal_events.is_empty(),
+        "the pause must be announced on the event bus (event.goal.updated)"
+    );
+    let goal_updated = &goal_events[0];
+    assert_eq!(goal_updated.params["snapshot"]["status"], "paused");
+    assert_eq!(goal_updated.params["change"]["kind"], "lifecycle");
+    assert_eq!(
+        goal_updated.params["change"]["reason"],
+        "Paused after interruption"
     );
 }
 
@@ -7341,7 +7394,8 @@ async fn should_restore_the_plan_text_after_exit_plan_mode_and_a_restart() {
 /// gate channel and names the chosen approach in the `ExitPlanMode` tool
 /// result — exactly like the parked reply's `selectedLabel` does.
 #[tokio::test]
-async fn should_carry_the_selected_label_when_the_plan_review_is_decided_through_the_gate_channel() {
+async fn should_carry_the_selected_label_when_the_plan_review_is_decided_through_the_gate_channel()
+{
     // Given a server with a created session in plan mode
     let (server, _tmp) = test_server(None);
     let created = server
@@ -7410,7 +7464,9 @@ async fn should_carry_the_selected_label_when_the_plan_review_is_decided_through
     assert!(!result.is_error, "{result:?}");
     let output_text = match &result.output {
         mirri_core::ToolOutput::Text(text) => text.clone(),
-        mirri_core::ToolOutput::Parts(_) => serde_json::to_string(&result.output).unwrap_or_default(),
+        mirri_core::ToolOutput::Parts(_) => {
+            serde_json::to_string(&result.output).unwrap_or_default()
+        }
     };
     assert!(
         output_text.contains("Selected approach: Approach A"),
@@ -7818,6 +7874,8 @@ async fn should_persist_session_approval_to_wire_log_when_user_approves_for_sess
     let args = json!({ "command": "true" });
     let display = mirri_core::ToolInputDisplay::Command {
         command: "true".to_string(),
+        cwd: None,
+        danger: None,
     };
     let cancel = mirri_core::CancelToken::new();
     let approvals: std::collections::HashSet<String> =
@@ -7884,6 +7942,8 @@ async fn should_apply_config_permission_rules_to_new_sessions_when_config_declar
     let args = json!({ "command": "true" });
     let display = mirri_core::ToolInputDisplay::Command {
         command: "true".to_string(),
+        cwd: None,
+        danger: None,
     };
     let cancel = mirri_core::CancelToken::new();
     let rules = pm.effective_rules();
@@ -9260,8 +9320,12 @@ async fn should_restore_recorded_conversation_when_resuming_session_after_turn()
 
 // ==================================================================// Phase 4.4 — the expanded 94-method surface
 // ==================================================================
-/// An [`Llm`] whose stream never yields — used to keep a fire-mode turn
-/// in flight so `message.abort` has something to cancel.
+/// An [`Llm`] whose stream yields nothing UNTIL the turn's cancel token
+/// fires, then ends — a hung provider call that still honours cooperative
+/// cancellation (an SSE pump that checks the token between events). It keeps
+/// a fire-mode turn in flight so `message.abort` has something to cancel,
+/// while letting the turn settle on the token instead of only through the
+/// settle gate's forced deadline.
 #[derive(Debug)]
 struct BlockingLlm;
 
@@ -9284,11 +9348,19 @@ impl Llm for BlockingLlm {
         &CAPABILITY
     }
 
-    fn chat(&self, _params: LlmChatParams) -> EngineResult<LlmEventStream> {
-        Ok(Box::pin(futures::stream::pending::<LlmEvent>()))
+    fn chat(&self, params: LlmChatParams) -> EngineResult<LlmEventStream> {
+        // Honour the turn's cooperative cancellation exactly as a real
+        // provider does (an SSE pump that ends its stream on the token):
+        // the stream yields nothing until the token fires, then ends. A
+        // `pending()` stream would ignore the token and only ever settle
+        // through the settle gate's forced deadline.
+        let cancel = params.cancel.clone();
+        Ok(Box::pin(
+            futures::stream::once(async move { cancel.cancelled().await })
+                .filter_map(|(): ()| async move { None }),
+        ))
     }
 }
-
 /// An [`LlmFactory`] serving one shared [`BlockingLlm`].
 #[derive(Debug, Clone)]
 struct BlockingLlmFactory {
@@ -9301,11 +9373,12 @@ impl LlmFactory for BlockingLlmFactory {
     }
 }
 
-/// An [`Llm`] whose stream yields nothing until the turn's cancel token
-/// fires, then ends — the shape of a hung real provider call that still
-/// honours cooperative cancellation (the SSE pumps check the token
-/// between events, `providers/convert.rs`). Unlike [`BlockingLlm`] this
-/// lets a WAIT-registered turn settle promptly on abort.
+/// The named factory form of [`BlockingLlm`]'s behaviour: a stream that
+/// yields nothing until the turn's cancel token fires, then ends (the shape
+/// of a hung real provider call that still honours cooperative
+/// cancellation — the SSE pumps check the token between events,
+/// `providers/convert.rs`). Kept as its own type so the existing call sites
+/// read what they test; the two serve the same semantics.
 #[derive(Debug)]
 struct CancelAwareBlockingLlm;
 
@@ -14322,37 +14395,36 @@ async fn should_cancel_in_flight_turn_when_cancel_called() {
         .unwrap();
     assert_eq!(cancelled["ok"], true);
 
-    // Then subscribers observe the cancelled-turn ending (event.turn.ended
-    // with reason "cancelled" — ADR-007: the user-cancellation code
-    // projects into the cancelled vocabulary, not failed)
-    let mut saw_cancelled = false;
-    for _ in 0..100 {
-        let notification = tokio::time::timeout(Duration::from_secs(5), events.recv())
-            .await
-            .expect("the cancelled turn ending must arrive within 5s")
-            .expect("event channel stays open");
-        if notification.method == "event.turn.ended" && notification.params["reason"] == "cancelled"
-        {
-            assert_eq!(notification.params["turnId"], turn_id);
-            assert!(
-                notification.params["error"]["message"]
-                    .as_str()
-                    .expect("error message")
-                    .contains("aborted")
-            );
-            // The structured error object reports the real domain code of
-            // the engine failure — an abort, not a generic internal — with
-            // its retryability verdict (aborts are terminal, never retried)
-            assert_eq!(notification.params["error"]["code"], "abort.user_cancelled");
-            assert_eq!(notification.params["error"]["retryable"], false);
-            saw_cancelled = true;
-            break;
-        }
-    }
-    assert!(
-        saw_cancelled,
-        "a cancelled event.turn.ended must be published for the aborted turn"
+    // Then the turn has exactly ONE ending, and it is `cancelled`
+    // (ADR-007: the user-cancellation vocabulary, never `failed`). Either
+    // settle arm is lawful here — the task's own `TurnCompleted` (no error
+    // payload) or the gate's forced `TurnFailed` — so the arm-specific
+    // fields are checked only when the payload carries an error.
+    let endings = drain_turn_endings(
+        &mut events,
+        Duration::from_secs(5),
+        Duration::from_millis(300),
+    )
+    .await;
+    assert_eq!(
+        endings.len(),
+        1,
+        "exactly one ending closes the turn: {endings:?}"
     );
+    assert_eq!(endings[0]["turnId"], turn_id);
+    assert_eq!(endings[0]["reason"], "cancelled");
+    // The structured error object, when present, reports the engine-abort
+    // domain code with its terminal (never retried) verdict.
+    if let Some(error) = endings[0].get("error").filter(|error| !error.is_null()) {
+        assert!(
+            error["message"]
+                .as_str()
+                .expect("error message")
+                .contains("aborted")
+        );
+        assert_eq!(error["code"], "abort.user_cancelled");
+        assert_eq!(error["retryable"], false);
+    }
 
     // And cancelling the same turn again reports not found (the registry
     // entry was removed)
@@ -14386,6 +14458,934 @@ async fn should_be_idempotent_when_cancel_called_without_in_flight_turns() {
     assert_eq!(result["ok"], true);
 }
 
+/// Given a fire-mode turn whose provider honours cancellation, when
+/// `message.abort` targets that turn, then the settle gate WAITS for the
+/// task's own settle inside its deadline and adds nothing — exactly one
+/// `turn.ended`, the task's `TurnCompleted`, carrying no abort error — and
+/// the wire log carries its `turn.ended{cancelled}` exactly once.
+#[tokio::test]
+async fn should_settle_through_the_task_itself_when_abort_meets_a_cooperative_turn() {
+    // Given a cancel-aware provider (its stream ends on the token) and a
+    // default-length gate — the cooperative settle lands well inside it
+    let (server, _tmp) = test_server(Some(Arc::new(CancelAwareBlockingLlmFactory)));
+    let created = server
+        .call_method("session.create", json!({}))
+        .await
+        .unwrap();
+    let session_id = created["id"].as_str().unwrap().to_string();
+    let mut events = server.subscribe_events().await.unwrap();
+    let fired = server
+        .call_method(
+            "message.send",
+            json!({ "session_id": &session_id, "text": "hi", "mode": "fire" }),
+        )
+        .await
+        .unwrap();
+    let turn_id = fired["turn_id"].as_str().unwrap().to_string();
+    let _ = next_event_where(&mut events, |n| n.method == "event.turn.started", |_| {}).await;
+
+    // When the user stops the turn
+    let aborted = server
+        .call_method(
+            "message.abort",
+            json!({ "session_id": &session_id, "turnId": &turn_id }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(aborted["ok"], true);
+    // The gate does its waiting inside the RPC — a cooperative settle means
+    // the bracket is already closed when the ack returns.
+    let ops = read_wire_ops_opt(&server, &session_id)
+        .await
+        .expect("the session's wire log exists after the turn ran");
+    let cancelled_closures: Vec<&WireOp> = ops
+        .iter()
+        .filter(|op| {
+            matches!(
+                op,
+                WireOp::TurnEnded { reason, .. } if reason == "cancelled"
+            )
+        })
+        .collect();
+    assert_eq!(
+        cancelled_closures.len(),
+        1,
+        "the cooperative settle writes the closure once and the gate adds \
+         none: {cancelled_closures:?}"
+    );
+
+    // Then the only ending is the task's own (first on the wire, so the
+    // drain below starts at it), and a second ending would be a defect
+    let ended = next_event_where(&mut events, |n| n.method == "event.turn.ended", |_| {}).await;
+    assert_eq!(ended.params["turnId"], json!(turn_id));
+    assert_eq!(ended.params["reason"], "cancelled");
+    assert!(
+        ended
+            .params
+            .get("error")
+            .is_none_or(|error| error.is_null()),
+        "the cooperative path publishes no abort error payload: {}",
+        ended.params
+    );
+    assert!(
+        !has_further_turn_ending(&mut events, Duration::from_millis(200)).await,
+        "the gate must not publish a second ending"
+    );
+}
+
+/// Given a fire turn whose tool batch is blocked on a never-returning call
+/// and a LONG gate deadline, when the user stops the turn and the task's own
+/// blocking body settles the batch's turn before the deadline expires, then
+/// the close is claimed exactly once — one `turn.ended` on the stream, one
+/// `turn.ended{cancelled}` on the wire — and the gate adds nothing on top of
+/// the task's own `TurnCompleted`.
+///
+/// This is the C1 arbitration in the winner-takes-the-task direction: the
+/// task claims `SettledWireClosed` while the gate is still waiting, so the
+/// gate never enters its forced path (a second closure or a second ending
+/// would mean the claim failed to arbitrate).
+#[tokio::test]
+async fn should_close_the_turn_exactly_once_when_the_task_wins_the_settle_claim() {
+    use super::tests::hc_hang_settlement_tests::{FastTool, HangingTool, next_event};
+
+    // Given a server that DOES honour cooperative cancellation (the blocking
+    // body's batch race settles on the token) and a gate that never expires
+    // within this test
+    let llm = Arc::new(ScriptedLlm::new());
+    let (server, _tmp) = test_server(Some(Arc::new(ScriptedLlmFactory::new(Arc::clone(&llm)))));
+    let server = Arc::new(server.with_settle_deadline(Duration::from_secs(30)));
+    let created = server
+        .call_method("session.create", json!({}))
+        .await
+        .unwrap();
+    let session_id = created["id"].as_str().unwrap().to_string();
+    server
+        .call_method(
+            "setPermission",
+            json!({ "sessionId": &session_id, "mode": "yolo" }),
+        )
+        .await
+        .unwrap();
+    let fast_tool = "settle-claim__FastFixture";
+    let hung_tool = "settle-claim__HangingFixture";
+    let session = server
+        .session_manager()
+        .get_session(&SessionId::new(&session_id))
+        .await
+        .unwrap();
+    let agent = session
+        .get_agent(&AgentId::new("main"))
+        .await
+        .expect("main agent live");
+    {
+        let manager = agent.tool_manager();
+        let mut write_guard = manager.write();
+        write_guard.register_mcp_tool(
+            "settle-claim".to_string(),
+            Arc::new(FastTool::new(fast_tool, "fast-result")),
+        );
+        write_guard.load_mcp_tool(fast_tool);
+        write_guard.register_mcp_tool(
+            "settle-claim".to_string(),
+            Arc::new(HangingTool::new(hung_tool)),
+        );
+        write_guard.load_mcp_tool(hung_tool);
+    }
+    drop(agent);
+    drop(session);
+    llm.push_tool_use(vec![
+        mirri_core::LlmToolCall {
+            id: "call_claim_fast".to_string(),
+            name: fast_tool.to_string(),
+            args: json!({ "case": "settle-claim-fast" }),
+        },
+        mirri_core::LlmToolCall {
+            id: "call_claim_hang".to_string(),
+            name: hung_tool.to_string(),
+            args: json!({ "case": "settle-claim-hang" }),
+        },
+    ]);
+    llm.push_text("unreachable");
+
+    let mut events = server.subscribe_events().await.expect("subscribe events");
+    let fired = server
+        .call_method(
+            "prompt",
+            json!({
+                "sessionId": &session_id,
+                "input": [{ "type": "text", "text": "call the tool" }],
+                "mode": "fire",
+            }),
+        )
+        .await
+        .expect("the fire-mode prompt is accepted");
+    let turn_id = fired["turn_id"]
+        .as_str()
+        .expect("prompt returns the turn id")
+        .to_string();
+    let _ = next_event(
+        &mut events,
+        "event.tool.call.started",
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("the fast call is dispatched");
+    let started = next_event(
+        &mut events,
+        "event.tool.call.started",
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("the hung call is dispatched");
+    assert_eq!(
+        started["toolCallId"], "call_claim_hang",
+        "both calls dispatched: {started:?}"
+    );
+
+    // When the user stops the turn — the batch's race settles it, and the
+    // task wins the close claim before the 30 s deadline can expire
+    let aborted = server
+        .call_method(
+            "message.abort",
+            json!({ "sessionId": &session_id, "turnId": &turn_id }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(aborted["ok"], true);
+    // The ack returns only after the task's settle handshake, so the bracket
+    // is already on disk the moment the cooperative claim lands.
+    let ops = wait_for_wire_turn_ended(&server, &session_id, "cancelled").await;
+
+    // Then exactly one closure, and exactly one ending on the stream
+    let closures: Vec<&WireOp> = ops
+        .iter()
+        .filter(|op| {
+            matches!(
+                op,
+                WireOp::TurnEnded { reason, .. } if reason == "cancelled"
+            )
+        })
+        .collect();
+    assert_eq!(
+        closures.len(),
+        1,
+        "one closure for the turn the task claimed: {closures:?}"
+    );
+    let endings = drain_turn_endings(
+        &mut events,
+        Duration::from_secs(5),
+        Duration::from_millis(300),
+    )
+    .await;
+    assert_eq!(
+        endings.len(),
+        1,
+        "the task's claim means the gate adds no second ending: {endings:?}"
+    );
+    assert_eq!(endings[0]["turnId"], turn_id);
+    assert_eq!(endings[0]["reason"], "cancelled");
+    assert!(
+        endings[0].get("error").is_none_or(|error| error.is_null()),
+        "the winner's ending is the task's own (no forced error payload): {}",
+        endings[0]
+    );
+}
+
+/// Given a fire turn whose batch holds a fast tool that HAS returned and a
+/// hung one, when the gate is forced (a zero deadline expires before the
+/// body can settle) and the user stops the turn, then the fast call's REAL
+/// result is the one the replay sees — the gate's confession must never
+/// overwrite a result the batch already produced (B.2 row 1).
+///
+/// Regression: under parallel load the gate could take the memory lock and
+/// confess `call_fast` before the body applied its result, after which the
+/// body's real result was dropped (its id had left the pending set) and the
+/// replayed history carried "interrupted" for a call that succeeded.
+#[tokio::test]
+async fn should_keep_the_returned_result_when_the_forced_path_confesses_the_hung_call() {
+    use super::tests::hc_hang_settlement_tests::next_event;
+
+    // Given the zero-deadline fast+hung batch, fired and hung
+    let (server, _tmp, session_id, _llm, _hung_call_id) = zero_deadline_hung_batch_bed().await;
+    let (turn_id, mut events) = fire_hung_batch(&server, &session_id).await;
+
+    // When the user stops the turn (the latch wait's liveness witness: see
+    // the measurement note on the sibling test below)
+    let aborted = server
+        .call_method(
+            "message.abort",
+            json!({ "sessionId": &session_id, "turnId": &turn_id }),
+        )
+        .await
+        .expect("message.abort is accepted");
+    assert_eq!(aborted["ok"], true);
+    let _ended = next_event(&mut events, "event.turn.ended", Duration::from_secs(5))
+        .await
+        .expect("the forced ending arrives");
+
+    // Then the replayed history keeps the fast call's real result
+    let ops = wait_for_wire_turn_ended(&server, &session_id, "cancelled").await;
+    let mut state = mirri_proto::AgentState::default();
+    for op in &ops {
+        let _ = mirri_proto::apply_with_limits(&mut state, op, None);
+    }
+    let replayed = mirri_core::session::reconstruct_context_memory(&state);
+    let mut results: std::collections::BTreeMap<String, String> = Default::default();
+    for message in replayed.history() {
+        if let Some(call_id) = message.message.tool_call_id.clone() {
+            let text: String = message
+                .message
+                .content
+                .iter()
+                .filter_map(|part| match part {
+                    mirri_core::message::ContentPart::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            results.insert(call_id, text);
+        }
+    }
+    assert_eq!(
+        results.get("call_settle_gate_fast").map(String::as_str),
+        Some("fast-result"),
+        "the returned result must survive the forced confession: {results:#?}"
+    );
+    // And the hung call still gets its confession (every call keeps a
+    // result entry — the bracket invariant)
+    assert!(
+        results.contains_key("call_settle_gate_hang"),
+        "the hung call is confessed: {results:#?}"
+    );
+}
+
+/// Given a fire turn whose batch holds a fast tool that HAS returned and a
+/// hung one, with the body still inside the tool batch (its chat call
+/// consumed, its results not yet banked), when the user stops the turn under
+/// a zero settle deadline so the gate's settlement and the body's batch
+/// write overlap, then the fast call's real result is still the one the
+/// replay sees, the hung call carries a confession, and the wire holds
+/// exactly one closed bracket.
+///
+/// Scope, stated honestly: this bed makes the two settle paths CONCURRENT,
+/// it does not pin which of them reaches the memory lock first, so it
+/// witnesses the overlap outcome (the real result survives). What it DOES
+/// pin deterministically is the gate's latch wait: deleting that wait
+/// reddens this test 5/5 (batch 4 measured). The wire ORDER the arbitration
+/// must produce is pinned by
+/// `should_land_the_batch_results_before_the_settlement_confession`.
+#[tokio::test]
+async fn should_keep_the_bodies_real_results_when_the_gate_and_the_body_race_the_settlement() {
+    use super::tests::hc_hang_settlement_tests::next_event;
+
+    // Given the zero-deadline fast+hung batch, fired, with the body parked
+    // inside the tool batch (its chat call is done; the hung leg keeps it
+    // there, so nothing has been banked yet)
+    let (server, _tmp, session_id, llm, _hung_call_id) = zero_deadline_hung_batch_bed().await;
+    let (turn_id, mut events) = fire_hung_batch(&server, &session_id).await;
+    wait_for_chat_calls(&llm, 1).await;
+
+    // When the user stops the turn — the zero deadline lets the gate take
+    // the claim before the body can settle. (The stop must not be labelled
+    // an "order witness" only: deleting the gate's latch wait reddens THIS
+    // test 5/5 — it is the latch wait's liveness witness, batch 4 measured.)
+    let aborted = server
+        .call_method(
+            "message.abort",
+            json!({ "sessionId": &session_id, "turnId": &turn_id }),
+        )
+        .await
+        .expect("message.abort is accepted");
+    assert_eq!(aborted["ok"], true);
+    let ended = next_event(&mut events, "event.turn.ended", Duration::from_secs(5))
+        .await
+        .expect("the forced ending arrives");
+    assert_eq!(ended["reason"], "cancelled", "{ended:?}");
+
+    // Then the wire is closed exactly once, and the replay carries the
+    // body's real result plus a confession for the hung leg
+    let ops = wait_for_wire_turn_ended(&server, &session_id, "cancelled").await;
+    let closures = ops
+        .iter()
+        .filter(|op| {
+            matches!(
+                op,
+                WireOp::TurnEnded { reason, .. } if reason == "cancelled"
+            )
+        })
+        .count();
+    assert_eq!(
+        closures, 1,
+        "exactly one closed bracket for the turn the gate took over: {ops:?}"
+    );
+    let mut state = mirri_proto::AgentState::default();
+    for op in &ops {
+        let _ = mirri_proto::apply_with_limits(&mut state, op, None);
+    }
+    let replayed = mirri_core::session::reconstruct_context_memory(&state);
+    let mut results: std::collections::BTreeMap<String, String> = Default::default();
+    for message in replayed.history() {
+        if let Some(call_id) = message.message.tool_call_id.clone() {
+            let text: String = message
+                .message
+                .content
+                .iter()
+                .filter_map(|part| match part {
+                    mirri_core::message::ContentPart::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            results.insert(call_id, text);
+        }
+    }
+    assert_eq!(
+        results.get("call_settle_gate_fast").map(String::as_str),
+        Some("fast-result"),
+        "the body's real result outranks the gate's confession: {results:#?}"
+    );
+    assert!(
+        results.contains_key("call_settle_gate_hang"),
+        "the hung call is confessed: {results:#?}"
+    );
+}
+
+/// Given a fire turn whose batch holds a fast tool that HAS returned and a
+/// hung one, when the user stops the turn, then the batch's results reach
+/// the wire BEFORE the settlement's confession does — the gate cannot have
+/// confessed over a batch that was about to be banked.
+///
+/// Coverage boundary, stated honestly (verified by mutation): this bed
+/// cannot observe the latch WAIT itself — the hung leg resolves as soon as
+/// the cancel lands, so the batch banks before the gate reaches its wait and
+/// removing that wait leaves THIS test green (measured: 3/3). What this test
+/// pins is the wire ORDER the arbitration must produce. The wait's own
+/// liveness, on the other hand, IS covered — deterministically, by two
+/// siblings on the same bed: `should_keep_the_returned_result_when_the_
+/// forced_path_confesses_the_hung_call` and `should_keep_the_bodies_real_
+/// results_when_the_gate_and_the_body_race_the_settlement` both redden 5/5
+/// when the wait is deleted (batch 4 re-measured; batch 3's "the whole suite
+/// stays green" no longer holds).
+#[tokio::test]
+async fn should_land_the_batch_results_before_the_settlement_confession() {
+    use super::tests::hc_hang_settlement_tests::next_event;
+
+    // Given the zero-deadline fast+hung batch, fired and hung
+    let (server, _tmp, session_id, _llm, _hung_call_id) = zero_deadline_hung_batch_bed().await;
+    let (turn_id, mut events) = fire_hung_batch(&server, &session_id).await;
+
+    // When the user stops the turn
+    let aborted = server
+        .call_method(
+            "message.abort",
+            json!({ "sessionId": &session_id, "turnId": &turn_id }),
+        )
+        .await
+        .expect("message.abort is accepted");
+    assert_eq!(aborted["ok"], true);
+    let _ = next_event(&mut events, "event.turn.ended", Duration::from_secs(5))
+        .await
+        .expect("the forced ending arrives");
+
+    // Then the wire's own order proves the gate waited: the fast batch
+    // result precedes any confession for the batch's calls.
+    let ops = wait_for_wire_turn_ended(&server, &session_id, "cancelled").await;
+    let mut fast_result_at: Option<usize> = None;
+    let mut first_confession_at: Option<usize> = None;
+    for (index, op) in ops.iter().enumerate() {
+        let WireOp::ContextAppendLoopEvent { event } = op else {
+            continue;
+        };
+        let Some(call_id) = event.get("callId").and_then(|id| id.as_str()) else {
+            continue;
+        };
+        if call_id != "call_settle_gate_fast" && call_id != "call_settle_gate_hang" {
+            continue;
+        }
+        let is_confession = event
+            .get("note")
+            .and_then(|note| note.as_str())
+            .is_some_and(|note| note.contains("interrupted"));
+        if !is_confession && call_id == "call_settle_gate_fast" && fast_result_at.is_none() {
+            fast_result_at = Some(index);
+        }
+        if is_confession && first_confession_at.is_none() {
+            first_confession_at = Some(index);
+        }
+    }
+    let fast_at = fast_result_at.expect("the fast batch result is on the wire");
+    let confession_at = first_confession_at.expect("a confession is on the wire");
+    assert!(
+        fast_at < confession_at,
+        "the batch's real result must land before the settlement confesses \
+         (fast at {fast_at}, first confession at {confession_at})"
+    );
+}
+
+/// Given a fire turn hung on a never-returning tool, when the graceful
+/// shutdown path cancels it, then the turn is CLOSED on the wire with
+/// `turn.ended{cancelled}` by the time `cancel_running_turns` returns.
+///
+/// N1's contract: a shutdown awaits every settlement it starts, so nothing
+/// the runtime teardown could drop is still in flight. This test drives the
+/// FORCED arm (a hung batch under a zero deadline always lands there), which
+/// the shutdown already awaited — it pins end-to-end closure, not the
+/// `SettledNoWire` backfill's drain. That backfill is covered structurally:
+/// `cancel_in_flight_turns(drain_backfill)` collects the spawned handle and
+/// awaits it, and the shutdown is the only caller passing `true`.
+#[tokio::test]
+async fn should_close_the_cancelled_turn_on_the_wire_when_a_graceful_shutdown_cancels_it() {
+    use super::tests::hc_hang_settlement_tests::next_event;
+
+    // Given a fire turn blocked on a never-returning call
+    let (server, _tmp, session_id, _llm, _hung_call_id) = zero_deadline_hung_batch_bed().await;
+    let (turn_id, mut events) = fire_hung_batch(&server, &session_id).await;
+
+    // When the shutdown path cancels the session's running turns
+    mirri_transport::EngineAdapter::cancel_running_turns(
+        &*server,
+        std::slice::from_ref(&session_id),
+    )
+    .await;
+
+    // Then it returns only after the turn is settled: the ending is on the
+    // stream, and the wire carries the cancelled closure.
+    let ended = next_event(&mut events, "event.turn.ended", Duration::from_secs(5))
+        .await
+        .expect("the cancelled ending arrives");
+    assert_eq!(ended["reason"], "cancelled", "{ended:?}");
+    assert_eq!(ended["turnId"], turn_id, "{ended:?}");
+    let ops = read_wire_ops_opt(&server, &session_id)
+        .await
+        .expect("the session's wire log exists");
+    let closures = ops
+        .iter()
+        .filter(|op| {
+            matches!(
+                op,
+                WireOp::TurnEnded { reason, .. } if reason == "cancelled"
+            )
+        })
+        .count();
+    assert_eq!(
+        closures, 1,
+        "the shutdown left the turn closed exactly once on the wire: {ops:?}"
+    );
+
+    // And the shutdown halted nothing: it is a planned exit, not the
+    // user's stop — a restart must not come back to a silent session
+    let session = server
+        .session_manager()
+        .get_session(&SessionId::new(&session_id))
+        .await
+        .expect("session stays live");
+    assert!(
+        !session.is_halted(),
+        "a graceful shutdown interrupts the turn without halting the session"
+    );
+    drop(session);
+    let row = server
+        .session_manager()
+        .metadata_store()
+        .get(&SessionId::new(&session_id))
+        .await
+        .expect("the session's row exists");
+    assert!(
+        !row.halted,
+        "the shutdown leaves the persisted halt untouched"
+    );
+}
+
+/// [`drain_turn_endings`], also collecting every `event.goal.updated` frame
+/// seen in the window (the pause can land on either side of the turn ending,
+/// so a collector that only watches for endings would drop it).
+async fn drain_turn_endings_collecting(
+    events: &mut tokio::sync::mpsc::Receiver<mirri_transport::frame::JsonRpcNotification>,
+    timeout: Duration,
+    quiet: Duration,
+) -> (
+    Vec<serde_json::Value>,
+    Vec<mirri_transport::frame::JsonRpcNotification>,
+) {
+    let mut endings = Vec::new();
+    let mut goal_events = Vec::new();
+    let mut deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return (endings, goal_events);
+        }
+        match tokio::time::timeout(remaining, events.recv()).await {
+            Ok(Some(notification)) if notification.method == "event.turn.ended" => {
+                endings.push(notification.params);
+                deadline = tokio::time::Instant::now() + quiet;
+            }
+            Ok(Some(notification)) => {
+                if notification.method == "event.goal.updated" {
+                    goal_events.push(notification);
+                }
+            }
+            Ok(None) | Err(_) => return (endings, goal_events),
+        }
+    }
+}
+
+/// Drain every `event.turn.ended` frame: the first must arrive inside
+/// `timeout`, then each further one extends a `quiet` window. The "exactly
+/// one ending" witness — a bounded drain, never a bare sleep.
+async fn drain_turn_endings(
+    events: &mut tokio::sync::mpsc::Receiver<mirri_transport::frame::JsonRpcNotification>,
+    timeout: Duration,
+    quiet: Duration,
+) -> Vec<serde_json::Value> {
+    let mut endings = Vec::new();
+    let mut deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return endings;
+        }
+        match tokio::time::timeout(remaining, events.recv()).await {
+            Ok(Some(notification)) if notification.method == "event.turn.ended" => {
+                endings.push(notification.params);
+                deadline = tokio::time::Instant::now() + quiet;
+            }
+            Ok(Some(_)) => continue,
+            // Channel closed or the window elapsed: nothing more is coming.
+            Ok(None) | Err(_) => return endings,
+        }
+    }
+}
+
+/// Whether another `event.turn.ended` frame arrives inside `window` (a
+/// bounded drain — the negative witness for "exactly one ending").
+async fn has_further_turn_ending(
+    events: &mut tokio::sync::mpsc::Receiver<mirri_transport::frame::JsonRpcNotification>,
+    window: Duration,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + window;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        match tokio::time::timeout(remaining, events.recv()).await {
+            Ok(Some(notification)) if notification.method == "event.turn.ended" => return true,
+            Ok(Some(_)) => continue,
+            Ok(None) | Err(_) => return false,
+        }
+    }
+}
+
+/// A server whose fire turns put one fast and one never-returning tool in
+/// the same batch, with a ZERO settle deadline — the gate expires before the
+/// blocking body's racing settle can land, so the FORCED path is the only
+/// settle the caller can observe.
+async fn zero_deadline_hung_batch_bed() -> (
+    Arc<EmbeddedServer>,
+    tempfile::TempDir,
+    String,
+    Arc<ScriptedLlm>,
+    &'static str,
+) {
+    zero_deadline_hung_batch_bed_with_cap(None).await
+}
+
+/// [`zero_deadline_hung_batch_bed`] with an explicit latch-wait cap: `None`
+/// keeps the shipped value, `Some(cap)` shrinks it so a test can observe
+/// that the forced settle really waits for the batch latch.
+async fn zero_deadline_hung_batch_bed_with_cap(
+    body_append_wait_cap: Option<Duration>,
+) -> (
+    Arc<EmbeddedServer>,
+    tempfile::TempDir,
+    String,
+    Arc<ScriptedLlm>,
+    &'static str,
+) {
+    use super::tests::hc_hang_settlement_tests::{FastTool, HangingTool};
+
+    let llm = Arc::new(ScriptedLlm::new());
+    let (mut server, tmp) = test_server(Some(Arc::new(ScriptedLlmFactory::new(Arc::clone(&llm)))));
+    server = server.with_settle_deadline(Duration::ZERO);
+    if let Some(cap) = body_append_wait_cap {
+        server = server.with_body_append_wait_cap(cap);
+    }
+    let server = Arc::new(server);
+    let created = server
+        .call_method("session.create", json!({}))
+        .await
+        .unwrap();
+    let session_id = created["id"].as_str().unwrap().to_string();
+    server
+        .call_method(
+            "setPermission",
+            json!({ "sessionId": &session_id, "mode": "yolo" }),
+        )
+        .await
+        .unwrap();
+    let fast_tool = "settle-gate__FastFixture";
+    let hung_tool = "settle-gate__HangingFixture";
+    let session = server
+        .session_manager()
+        .get_session(&SessionId::new(&session_id))
+        .await
+        .unwrap();
+    let agent = session
+        .get_agent(&AgentId::new("main"))
+        .await
+        .expect("main agent live");
+    {
+        let manager = agent.tool_manager();
+        let mut write_guard = manager.write();
+        write_guard.register_mcp_tool(
+            "settle-gate".to_string(),
+            Arc::new(FastTool::new(fast_tool, "fast-result")),
+        );
+        write_guard.load_mcp_tool(fast_tool);
+        write_guard.register_mcp_tool(
+            "settle-gate".to_string(),
+            Arc::new(HangingTool::new(hung_tool)),
+        );
+        write_guard.load_mcp_tool(hung_tool);
+    }
+    drop(agent);
+    drop(session);
+    llm.push_tool_use(vec![
+        mirri_core::LlmToolCall {
+            id: "call_settle_gate_fast".to_string(),
+            name: fast_tool.to_string(),
+            args: json!({ "case": "settle-gate-fast" }),
+        },
+        mirri_core::LlmToolCall {
+            id: "call_settle_gate_hang".to_string(),
+            name: hung_tool.to_string(),
+            args: json!({ "case": "settle-gate-hang" }),
+        },
+    ]);
+    llm.push_text("unreachable");
+    (server, tmp, session_id, llm, "call_settle_gate_hang")
+}
+
+/// Fire a turn on the bed and wait until both calls of the batch are
+/// dispatched (the hung leg is last, so "both seen" means the hang is live).
+/// Returns the turn's client id and the live subscription.
+async fn fire_hung_batch(
+    server: &EmbeddedServer,
+    session_id: &str,
+) -> (
+    String,
+    tokio::sync::mpsc::Receiver<mirri_transport::frame::JsonRpcNotification>,
+) {
+    use super::tests::hc_hang_settlement_tests::next_event;
+
+    let mut events = server.subscribe_events().await.expect("subscribe events");
+    let fired = server
+        .call_method(
+            "prompt",
+            json!({
+                "sessionId": session_id,
+                "input": [{ "type": "text", "text": "call the tool" }],
+                "mode": "fire",
+            }),
+        )
+        .await
+        .expect("the fire-mode prompt is accepted");
+    let turn_id = fired["turn_id"]
+        .as_str()
+        .expect("prompt returns the turn id")
+        .to_string();
+    let fast_started = next_event(
+        &mut events,
+        "event.tool.call.started",
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("the fast call is dispatched");
+    assert_eq!(
+        fast_started["toolCallId"], "call_settle_gate_fast",
+        "{fast_started:?}"
+    );
+    let started = next_event(
+        &mut events,
+        "event.tool.call.started",
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("the hung call is dispatched");
+    assert_eq!(
+        started["toolCallId"], "call_settle_gate_hang",
+        "the hung call: {started:?}"
+    );
+    (turn_id, events)
+}
+
+/// Given a fire-mode turn whose tool batch is blocked on a never-returning
+/// call, when the user stops THAT turn while the gate's deadline is zero,
+/// then the gate's FORCED path settles it: the `TurnFailed` names the cancel
+/// (`abort.user_cancelled`, "via message.abort"), the interrupted call is
+/// confessed into the history with the user-stop marker, and the wire log's
+/// `turn.ended{cancelled}` carries the cause.
+#[tokio::test]
+async fn should_force_the_closure_when_the_settle_deadline_expires_with_a_call_in_flight() {
+    use super::tests::hc_hang_settlement_tests::next_event;
+
+    // Given the zero-deadline hung batch and its live hang
+    let (server, _tmp, session_id, _llm, hung_call_id) = zero_deadline_hung_batch_bed().await;
+    let (turn_id, mut events) = fire_hung_batch(&server, &session_id).await;
+
+    // When the user stops that turn
+    server
+        .call_method(
+            "message.abort",
+            json!({ "sessionId": &session_id, "turnId": &turn_id }),
+        )
+        .await
+        .expect("message.abort is accepted");
+    let ended = next_event(&mut events, "event.turn.ended", Duration::from_secs(5))
+        .await
+        .expect("the forced ending arrives");
+
+    // Then the ending is the forced shape, naming the cancel
+    assert_eq!(ended["reason"], "cancelled", "params: {ended:?}");
+    assert_eq!(ended["turnId"], turn_id, "params: {ended:?}");
+    assert_eq!(ended["error"]["code"], "abort.user_cancelled");
+    assert!(
+        ended["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("via message.abort")),
+        "the forced ending names the cause: {ended:?}"
+    );
+
+    // And the wire bracket is closed with the cause, exactly once
+    let ops = wait_for_wire_turn_ended(&server, &session_id, "cancelled").await;
+    let committed: Vec<&WireOp> = ops
+        .iter()
+        .filter(|op| {
+            matches!(
+                op,
+                WireOp::TurnEnded { reason, .. } if reason == "cancelled"
+            )
+        })
+        .collect();
+    assert_eq!(
+        committed.len(),
+        1,
+        "the forced path closes the bracket exactly once: {committed:?}"
+    );
+    match committed[0] {
+        WireOp::TurnEnded { error, .. } => assert!(
+            error
+                .as_ref()
+                .and_then(|error| error["cause"].as_str())
+                .is_some_and(|cause| cause.contains("via message.abort")),
+            "the closure names the cancel cause: {error:?}"
+        ),
+        other => unreachable!("filtered to TurnEnded: {other:?}"),
+    }
+
+    // And the interrupted call carries a confession with the user-stop
+    // marker (the forced path's synthesis, replayed the way a resume reads)
+    let mut state = mirri_proto::AgentState::default();
+    for op in &ops {
+        let _ = mirri_proto::apply_with_limits(&mut state, op, None);
+    }
+    let replayed = mirri_core::session::reconstruct_context_memory(&state);
+    let confessions: Vec<&mirri_core::ContextMessage> = replayed
+        .history()
+        .iter()
+        .filter(|message| message.message.tool_call_id.as_deref() == Some(hung_call_id))
+        .collect();
+    assert!(
+        !confessions.is_empty(),
+        "the interrupted call must be confessed into the history (B.1)"
+    );
+    assert!(
+        confessions.iter().any(|message| {
+            message.note.as_deref() == Some(mirri_core::tool_registry::CANCELLED_BY_USER_STOP_NOTE)
+        }),
+        "the confession carries the user-stop marker: {confessions:?}"
+    );
+}
+
+/// Given a fire-mode turn whose tool batch is blocked on a never-returning
+/// call, when the user stops the SESSION (no turn id — the web
+/// `abortSession` shape) while the gate's deadline is zero, then the same
+/// forced path settles the turn — naming the reason `cancelled` and the
+/// cancel cause — and the wire bracket is closed exactly once.
+///
+/// The per-turn arm is
+/// `should_force_the_closure_when_the_settle_deadline_expires_with_a_call_in_flight`;
+/// this one pins the session-level promise ("a session stop still forces").
+#[tokio::test]
+async fn should_force_the_closure_when_a_session_level_abort_meets_a_zero_deadline() {
+    use super::tests::hc_hang_settlement_tests::next_event;
+
+    // Given the zero-deadline hung batch and its live hang
+    let (server, _tmp, session_id, _llm, _hung_call_id) = zero_deadline_hung_batch_bed().await;
+    let (turn_id, mut events) = fire_hung_batch(&server, &session_id).await;
+
+    // When the user stops the whole session
+    let aborted = server
+        .call_method("message.abort", json!({ "sessionId": &session_id }))
+        .await
+        .expect("message.abort is accepted");
+    assert_eq!(aborted["ok"], true);
+    let ended = next_event(&mut events, "event.turn.ended", Duration::from_secs(5))
+        .await
+        .expect("the forced ending arrives");
+
+    // Then the turn is forced-settled with the same shape
+    assert_eq!(ended["reason"], "cancelled", "params: {ended:?}");
+    assert_eq!(ended["turnId"], turn_id, "params: {ended:?}");
+    assert_eq!(ended["error"]["code"], "abort.user_cancelled");
+    assert!(
+        ended["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("via message.abort")),
+        "the forced ending names the cause: {ended:?}"
+    );
+
+    // And the wire bracket is closed exactly once
+    let ops = wait_for_wire_turn_ended(&server, &session_id, "cancelled").await;
+    let closures = ops
+        .iter()
+        .filter(|op| {
+            matches!(
+                op,
+                WireOp::TurnEnded { reason, .. } if reason == "cancelled"
+            )
+        })
+        .count();
+    assert_eq!(
+        closures, 1,
+        "the session-level abort closes the bracket exactly once: {ops:?}"
+    );
+}
+
+/// Read the session's wire ops once the given cancellation closure is
+/// present — a bounded poll (the forced path's writes land just before its
+/// event, so a single read can race the append's fsync).
+async fn wait_for_wire_turn_ended(
+    server: &EmbeddedServer,
+    session_id: &str,
+    reason: &str,
+) -> Vec<WireOp> {
+    // Deadline-bounded poll with no sleep: each read is a real (blocking
+    // pool) file read, so the loop paces itself and still yields to the
+    // runtime. The wait is a positive witness (the closure lands), never a
+    // negative window.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < deadline {
+        if let Some(ops) = read_wire_ops_opt(server, session_id).await
+            && ops.iter().any(
+                |op| matches!(op, WireOp::TurnEnded { reason: recorded, .. } if recorded == reason),
+            )
+        {
+            return ops;
+        }
+    }
+    panic!("the wire log carries no turn.ended{{reason: \"{reason}\"}}");
+}
+
 /// Given a session with a fire-mode turn still in flight (a blocked LLM
 /// stream), when `message.abort` is called with the session id but NO
 /// turnId — the session-level cancel shape the web `abortSession` sends —
@@ -14395,11 +15395,16 @@ async fn should_be_idempotent_when_cancel_called_without_in_flight_turns() {
 /// whatever is running, a safe no-op when idle).
 #[tokio::test]
 async fn should_cancel_in_flight_turn_when_abort_targets_the_whole_session() {
-    // Given a server whose LLM never responds, and a fire-mode turn that
-    // is therefore still in flight
+    // Given a server whose LLM never responds on its own, and a fire-mode
+    // turn that is therefore still in flight
     let (server, _tmp) = test_server(Some(Arc::new(BlockingLlmFactory {
         llm: Arc::new(BlockingLlm),
     })));
+    // A short settle gate: without a wall-clock wait, a force is still
+    // possible (a cold blocking thread can take longer than the cooperative
+    // settle) but not the deterministic path — this test only pins the
+    // event shape and the idempotent second call.
+    let server = server.with_settle_deadline(Duration::from_millis(300));
     let created = server
         .call_method("session.create", json!({}))
         .await
@@ -14422,30 +15427,38 @@ async fn should_cancel_in_flight_turn_when_abort_targets_the_whole_session() {
         .unwrap();
     assert_eq!(aborted["ok"], true);
 
-    // Then subscribers observe the cancelled-turn ending for the cancelled turn
-    let mut saw_cancelled = false;
-    for _ in 0..100 {
-        let notification = tokio::time::timeout(Duration::from_secs(5), events.recv())
-            .await
-            .expect("the cancelled turn ending must arrive within 5s")
-            .expect("event channel stays open");
-        if notification.method == "event.turn.ended" && notification.params["reason"] == "cancelled"
-        {
-            assert_eq!(notification.params["turnId"], turn_id);
-            // The payload's agentId must be the agent's wire identity —
-            // clients route turn.ended frames by it, and an id other than
-            // "main" makes the web projector treat the frame as a
-            // subagent's (leaving the main turn's "thinking" UI stuck).
-            assert_eq!(notification.params["agentId"], "main");
-            assert_eq!(notification.params["error"]["code"], "abort.user_cancelled");
-            saw_cancelled = true;
-            break;
-        }
-    }
-    assert!(
-        saw_cancelled,
-        "a cancelled event.turn.ended must be published for the session-wide aborted turn"
+    // Then the turn has exactly ONE ending, and it is `cancelled`. Either
+    // settle arm is lawful (the task's own `TurnCompleted` carries no error
+    // payload; the gate's forced `TurnFailed` does) — the arm-specific
+    // fields are checked only when an error rides the payload.
+    let endings = drain_turn_endings(
+        &mut events,
+        Duration::from_secs(5),
+        Duration::from_millis(300),
+    )
+    .await;
+    assert_eq!(
+        endings.len(),
+        1,
+        "exactly one ending closes the session-wide abort: {endings:?}"
     );
+    assert_eq!(endings[0]["turnId"], turn_id);
+    assert_eq!(endings[0]["reason"], "cancelled");
+    // The payload's agentId must be the agent's wire identity — clients route
+    // turn.ended frames by it, and an id other than "main" makes the web
+    // projector treat the frame as a subagent's (leaving the main turn's
+    // "thinking" UI stuck).
+    assert_eq!(endings[0]["agentId"], "main");
+    if let Some(error) = endings[0].get("error").filter(|error| !error.is_null()) {
+        assert_eq!(error["code"], "abort.user_cancelled");
+        assert!(
+            error["message"]
+                .as_str()
+                .expect("error message")
+                .contains("via message.abort"),
+            "a forced ending names message.abort: {error}"
+        );
+    }
 
     // And the same call again is an idempotent success (nothing left in
     // flight, no specific turn requested)
@@ -24724,8 +25737,7 @@ async fn should_skip_a_locked_candidate_and_succeed_on_the_next_pass() {
 async fn should_discover_a_row_archived_session_without_state_json_in_the_no_index_degrade() {
     // Given the fixture's session with its state.json DELETED and the
     // archived flag carried by the manager's metadata row alone
-    let fixture =
-        RetentionPassFixture::new("enabled = true\narchive_grace_days = 1").await;
+    let fixture = RetentionPassFixture::new("enabled = true\narchive_grace_days = 1").await;
     let manager = fixture
         .registry
         .default_runtime()
@@ -24755,13 +25767,10 @@ async fn should_discover_a_row_archived_session_without_state_json_in_the_no_ind
     );
 
     // When the candidate scan runs (no index — the degrade)
-    let candidates = super::retention_task::scan_candidates(
-        &fixture.sessions_root,
-        None,
-        &fixture.registry,
-    )
-    .await
-    .expect("the scan must succeed");
+    let candidates =
+        super::retention_task::scan_candidates(&fixture.sessions_root, None, &fixture.registry)
+            .await
+            .expect("the scan must succeed");
 
     // Then the row-archived session was discovered through the row: it is
     // a candidate whose archive stamp is the ROW's (30 days ago — past
@@ -24839,8 +25848,8 @@ async fn should_list_a_row_archived_session_without_state_json_when_no_index_exi
         .find(|item| item["session_id"].as_str() == Some(session_id.as_str()))
         .expect("the row-archived session must be listed");
     let archived_at = entry["archived_at"].as_str().expect("the row's stamp");
-    let row_instant = chrono::DateTime::parse_from_rfc3339(archived_at)
-        .expect("the row's archive stamp parses");
+    let row_instant =
+        chrono::DateTime::parse_from_rfc3339(archived_at).expect("the row's archive stamp parses");
     assert_eq!(
         row_instant.timestamp(),
         aged.timestamp(),
@@ -25015,7 +26024,10 @@ impl RetentionDeleteFixture {
         // row through `creation_metadata_patch`, which carries the scope's own
         // stamp (see `creation_metadata_patch`'s doc). The fixture mirrors it.
         let metadata = empty_session_metadata("Delete test");
-        persistence.save_state(&session_id, &metadata).await.unwrap();
+        persistence
+            .save_state(&session_id, &metadata)
+            .await
+            .unwrap();
         {
             use mirri_core::session::metadata_port::MetadataStorePort as _;
             fixture_store
@@ -25243,6 +26255,7 @@ async fn should_delete_the_directory_before_the_index_row_when_the_unified_delet
         pin_color: None,
         last_used_at: None,
         pre_compressed_size: None,
+        halted: false,
     };
     index.upsert_session(&row).unwrap();
     assert!(index.get_session(fixture.id()).is_some());
@@ -25313,6 +26326,7 @@ fn publish_session_row(
             pin_color: None,
             last_used_at: None,
             pre_compressed_size: None,
+            halted: false,
         })
         .unwrap();
     assert!(index.get_session(fixture.id()).is_some());
@@ -38564,7 +39578,10 @@ impl mirri_core::tool::Tool for LateMcpTool {
             plan: mirri_core::tool::ExecutionPlan {
                 accesses: vec![],
                 display: mirri_core::tool::ToolInputDisplay::Generic {
-                    summary: "probe".to_string(),
+                    summary: mirri_core::session::approval_payload::NonEmptyString::new(
+                        "probe".to_string(),
+                    )
+                    .expect("test summary is non-empty"),
                 },
                 approval_rule: "late-server__Probe".to_string(),
                 stop_batch_after_this: false,
@@ -39277,7 +40294,10 @@ async fn should_block_a_read_outside_the_workspace_when_permission_mode_is_manua
     // the outside file's parent dir as the grant_dir.
     let args = json!({ "path": outside_file.to_string_lossy() });
     let display = mirri_core::ToolInputDisplay::Generic {
-        summary: "read outside the workspace".to_string(),
+        summary: mirri_core::session::approval_payload::NonEmptyString::new(
+            "read outside the workspace".to_string(),
+        )
+        .expect("test summary is non-empty"),
     };
     let cancel = mirri_core::CancelToken::new();
     let ctx = mirri_core::PermissionPolicyContext {
@@ -39587,7 +40607,10 @@ async fn should_apply_a_session_dir_grant_when_decide_approves_an_outside_read_w
     // blanket pattern.
     let args = json!({ "path": other_outside.path().join("elsewhere.txt").to_string_lossy() });
     let display = mirri_core::ToolInputDisplay::Generic {
-        summary: "read another outside dir".to_string(),
+        summary: mirri_core::session::approval_payload::NonEmptyString::new(
+            "read another outside dir".to_string(),
+        )
+        .expect("test summary is non-empty"),
     };
     let cancel = mirri_core::CancelToken::new();
     let ctx = mirri_core::PermissionPolicyContext {
@@ -43801,11 +44824,20 @@ async fn listing_reminder_texts(server: &EmbeddedServer, session_id: &str) -> Ve
         .collect()
 }
 
+/// How long the hot-reload e2e chains wait for the catalog to serve a
+/// newly written skill — wider than the debounce alone: a full-suite run
+/// can starve the blocking pool long enough to push the rescan past 15 s.
+const SKILL_CATALOG_SWAP_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Wait until `predicate` holds or the deadline passes (the e2e chain is
 /// asynchronous: the debounce + OS event latency land the swap
 /// milliseconds after the write). The predicate is async (the catalog
 /// read face is an RPC).
-async fn e2e_wait_until<F, Fut>(deadline: std::time::Duration, predicate: F) -> bool
+async fn e2e_wait_until<F, Fut>(
+    deadline: std::time::Duration,
+    poll: std::time::Duration,
+    predicate: F,
+) -> bool
 where
     F: Fn() -> Fut,
     Fut: std::future::Future<Output = bool>,
@@ -43815,29 +44847,29 @@ where
         if predicate().await {
             return true;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        // wait_for: bounded poll step until the predicate holds or the deadline expires
+        tokio::time::sleep(poll).await;
     }
     predicate().await
 }
 
-/// Wait until every built workspace reports its skill watcher as live.
+/// Wait until every built workspace's skill-directory watcher is live.
 ///
-/// `skill.reload` refreshes the mounts and then awaits them, but that await
-/// is bounded (`MOUNT_AWAIT_TIMEOUT`): a mount over an unreachable home must
-/// not hang the RPC, so on a fully loaded runner the blocking-pool mount can
-/// outlive the bound and the reload answers with it still in flight. Tests
-/// that then write a skill file need the watcher live first — otherwise the
-/// write races the FSEvents registration and is never seen.
+/// Uses the host mount path directly (`mount_skill_watchers` +
+/// `await_skill_watcher_mounts`) instead of polling `skill.reload`: each
+/// manual reload runs a full catalog rescan, and polling it every 50 ms
+/// while waiting for a mount on a loaded runner hammers the blocking pool
+/// and can push the file-triggered reload past the swap deadline.
 async fn wait_for_skill_watcher(server: &EmbeddedServer) {
-    let settled = e2e_wait_until(std::time::Duration::from_secs(60), || async {
-        let reload = server
-            .call_method("skill.reload", json!({}))
-            .await
-            .expect("skill.reload resolves");
-        reload["workspaces"]
-            .as_array()
-            .is_some_and(|rows| !rows.is_empty() && rows.iter().all(|row| row["watching"] == true))
-    })
+    let settled = e2e_wait_until(
+        std::time::Duration::from_secs(60),
+        std::time::Duration::from_millis(250),
+        || async {
+            server.mount_skill_watchers();
+            server.await_skill_watcher_mounts().await;
+            server.skill_watchers_live_for_built_workspaces()
+        },
+    )
     .await;
     assert!(settled, "the skill watcher never mounted");
 }
@@ -43929,9 +44961,11 @@ async fn should_inject_the_refreshed_listing_on_the_next_turn_when_a_skill_file_
     mock.push_text("second reply");
     write_skill_md(workspace.path(), "hot-new-skill");
     assert!(
-        e2e_wait_until(std::time::Duration::from_secs(15), || {
-            catalog_serves(&server, "hot-new-skill")
-        })
+        e2e_wait_until(
+            SKILL_CATALOG_SWAP_DEADLINE,
+            std::time::Duration::from_millis(100),
+            || catalog_serves(&server, "hot-new-skill"),
+        )
         .await,
         "the watcher's reload must swap the new skill into the live catalog"
     );
@@ -44038,9 +45072,11 @@ async fn should_not_inject_the_listing_when_the_tool_face_lacks_the_skill_tool()
     mock.push_text("another reply");
     write_skill_md(workspace.path(), "unlisted-skill");
     assert!(
-        e2e_wait_until(std::time::Duration::from_secs(15), || {
-            catalog_serves(&server, "unlisted-skill")
-        })
+        e2e_wait_until(
+            SKILL_CATALOG_SWAP_DEADLINE,
+            std::time::Duration::from_millis(100),
+            || catalog_serves(&server, "unlisted-skill"),
+        )
         .await,
         "the watcher's reload must still swap the catalog (the gate is on the flush side)"
     );
@@ -44113,9 +45149,11 @@ async fn should_replay_the_listing_reminder_on_resume_without_producing_activati
     mock.push_text("second reply");
     write_skill_md(workspace.path(), "replayed-skill");
     assert!(
-        e2e_wait_until(std::time::Duration::from_secs(15), || {
-            catalog_serves(&server, "replayed-skill")
-        })
+        e2e_wait_until(
+            SKILL_CATALOG_SWAP_DEADLINE,
+            std::time::Duration::from_millis(100),
+            || catalog_serves(&server, "replayed-skill"),
+        )
         .await,
         "the watcher's reload must swap the new skill in"
     );
@@ -46760,7 +47798,7 @@ async fn should_snapshot_a_session_whose_main_turn_is_in_flight() {
             tokio::time::Instant::now() < deadline,
             "the in-flight turn's session must appear in the shutdown snapshot"
         );
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::time::sleep(Duration::from_millis(10)).await; // hygiene-allow: poll-step: deadline-bounded polling step
     };
     // The workspace key is the routing registry's id, derived from the
     // workspace root (the `wd_<slug>_<hash>` form) — assert the shape
@@ -46820,7 +47858,7 @@ async fn should_not_snapshot_a_session_whose_turn_settled() {
             tokio::time::Instant::now() < deadline,
             "the turn must settle before the snapshot assertion"
         );
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::time::sleep(Duration::from_millis(10)).await; // hygiene-allow: poll-step: deadline-bounded polling step
     }
     let snapshot = server.snapshot_running_sessions_now().await;
     assert!(
@@ -46893,9 +47931,7 @@ async fn should_not_clobber_concurrent_field_writes_when_turn_settles() {
             tokio::time::Instant::now() < deadline,
             "the second turn must settle before the clobber assertion"
         );
-        // hygiene-allow: poll-step — deadline-bounded wait for the clobber
-        // assertion's settle window.
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::time::sleep(Duration::from_millis(10)).await; // hygiene-allow: poll-step: deadline-bounded polling step
     }
 
     // Then the foreign archived flag survived the settle's write
@@ -46904,7 +47940,10 @@ async fn should_not_clobber_concurrent_field_writes_when_turn_settles() {
         .get(&SessionId::new(&session_id))
         .await
         .expect("the row exists after the settle");
-    assert!(record.archived, "the settle's write must not clear archived");
+    assert!(
+        record.archived,
+        "the settle's write must not clear archived"
+    );
     assert!(
         record.archived_at.is_some(),
         "the settle's write must not clear archived_at"
@@ -47123,11 +48162,11 @@ async fn should_keep_pin_visible_for_live_sessions_when_listing() {
         .await
         .expect("session.list");
     let items = listed["items"].as_array().expect("items");
-    let ids: Vec<&str> = items
+    let ids: Vec<&str> = items.iter().filter_map(|row| row["id"].as_str()).collect();
+    let pinned_pos = ids
         .iter()
-        .filter_map(|row| row["id"].as_str())
-        .collect();
-    let pinned_pos = ids.iter().position(|id| *id == pinned_id).expect("the pinned row lists");
+        .position(|id| *id == pinned_id)
+        .expect("the pinned row lists");
     let unpinned_pos = ids
         .iter()
         .position(|id| *id == unpinned_id)
@@ -47154,7 +48193,10 @@ async fn should_pin_persisted_only_session_when_not_running() {
         .expect("session.close");
 
     server
-        .call_method("session.pin", json!({ "sessionId": &session_id, "color": "purple" }))
+        .call_method(
+            "session.pin",
+            json!({ "sessionId": &session_id, "color": "purple" }),
+        )
         .await
         .expect("session.pin on a cold session");
 
@@ -47205,9 +48247,7 @@ async fn should_publish_meta_event_with_pin_patch_when_pinned() {
 
     let mut saw_patch = false;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    while let Ok(Some(event)) =
-        tokio::time::timeout_at(deadline.into(), events.recv()).await
-    {
+    while let Ok(Some(event)) = tokio::time::timeout_at(deadline.into(), events.recv()).await {
         let text = serde_json::to_string(&event).unwrap_or_default();
         if text.contains("meta.updated") && text.contains(&session_id) {
             let payload = serde_json::from_str::<serde_json::Value>(&text).unwrap_or_default();

@@ -33,6 +33,8 @@
 //! - [`events`] — [`EventBus`] broadcast event bus and [`SessionEvent`]s.
 //! - [`gates`] — [`ApprovalGate`] / [`QuestionGate`] for human-in-the-loop
 //!   tool-approval and question decisions.
+//! - [`approval_payload`] — [`ApprovalPayload`], the single content source
+//!   every approval delivery line carries (ADR-012).
 //! - [`interaction`] — [`InteractionKernel`], the composition view over the
 //!   two gates the `interaction.*` RPC methods speak (B4-a).
 //! - [`shutdown`] — [`SessionShutdown`] graceful gate draining on close.
@@ -41,6 +43,7 @@
 pub mod activity_shadow;
 pub mod agent_lifecycle;
 pub mod agent_status;
+pub mod approval_payload;
 pub mod artifacts;
 pub mod consistency;
 pub mod error;
@@ -67,6 +70,7 @@ pub mod turn_usage;
 pub mod workdir_key;
 
 pub use agent_lifecycle::{AgentInfo, AgentLifecycle};
+pub use approval_payload::{ApprovalHint, ApprovalPayload, NonEmptyString};
 pub use artifacts::SessionArtifacts;
 pub use error::{SessionError, SessionResult};
 pub use events::{EventBus, SessionEvent, uuid_from_id};

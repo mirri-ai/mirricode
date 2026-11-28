@@ -426,6 +426,123 @@ async fn should_restore_plan_mode_when_resuming_session() {
     assert_eq!(plan.get_plan().as_deref(), Some("plan-123"));
 }
 
+/// Given a metadata row marked halted (and one that is not), When the
+/// session is resumed, Then the scope's halt flag is seeded from the row —
+/// the persisted halt survives a restart, and an un-halted row resumes
+/// un-halted (no accidental carry-over between sessions).
+#[tokio::test]
+async fn should_seed_the_halt_flag_from_the_row_when_resuming_a_session() {
+    let (manager, _tmp) = make_manager();
+    let store = Arc::new(crate::session::metadata_port::InMemoryMetadataStore::new());
+    let manager = manager.with_metadata_store(Arc::clone(&store) as Arc<_>);
+    let session_id = SessionId::new("test-resume-halt");
+
+    // Given a session with a replayable wire log ...
+    let session_dir = manager.persistence().session_dir(&session_id);
+    tokio::fs::create_dir_all(&session_dir).await.unwrap();
+    let wire_path = session_dir.join("wire.jsonl");
+    let mut log = JsonlAppendLog::create(&wire_path).await.unwrap();
+    log.append(&WireOp::Metadata {
+        protocol_version: None,
+        created_at: None,
+    })
+    .await
+    .unwrap();
+    log.append(&model_record_op()).await.unwrap();
+    drop(log);
+    // ... and a metadata row carrying the halt flag (the row is the resume's
+    // metadata source, so no `state.json` fallback is needed).
+    store
+        .apply(
+            &session_id,
+            "test-ws",
+            crate::session::metadata_port::MetadataPatch {
+                halted: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    // When the session is resumed
+    let session = manager.resume_session(&session_id).await.unwrap();
+
+    // Then the scope reads halted.
+    assert!(
+        session.is_halted(),
+        "the resume seeds the scope's halt flag from the row"
+    );
+
+    // ... and an eager session created and closed in the same run (so a
+    // `state.json` snapshot EXISTS) still takes its halt value from the ROW,
+    // never from that snapshot: the row wins, as ADR-006 says.
+    let snapshot_source = manager
+        .create_session(SessionMetadata::default(), SessionScopeConfig::default())
+        .await
+        .unwrap();
+    // The model record a real embedded create writes (spec 11 R4): the
+    // resume fallback chain needs it.
+    snapshot_source
+        .record_op(WireOp::ConfigUpdate {
+            model_alias: Some("test-resume-model".to_string()),
+            profile_name: None,
+            thinking_effort: None,
+            system_prompt: None,
+            disallowed_tools: None,
+        })
+        .await;
+    let snapshot_source_id = snapshot_source.id().clone();
+    manager
+        .close_session(&snapshot_source_id, CloseReason::UserInitiated)
+        .await
+        .unwrap();
+    store
+        .apply(
+            &snapshot_source_id,
+            "test-ws",
+            crate::session::metadata_port::MetadataPatch {
+                halted: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let reopened = manager.resume_session(&snapshot_source_id).await.unwrap();
+    assert!(
+        reopened.is_halted(),
+        "the halt flag comes from the metadata row, even when a state.json snapshot exists"
+    );
+
+    // And an un-halted row resumes un-halted: the flag never leaks between
+    // sessions.
+    let other_id = SessionId::new("test-resume-unhalted");
+    let other_dir = manager.persistence().session_dir(&other_id);
+    tokio::fs::create_dir_all(&other_dir).await.unwrap();
+    let other_wire_path = other_dir.join("wire.jsonl");
+    let mut log = JsonlAppendLog::create(&other_wire_path).await.unwrap();
+    log.append(&WireOp::Metadata {
+        protocol_version: None,
+        created_at: None,
+    })
+    .await
+    .unwrap();
+    log.append(&model_record_op()).await.unwrap();
+    drop(log);
+    store
+        .apply(
+            &other_id,
+            "test-ws",
+            crate::session::metadata_port::MetadataPatch {
+                halted: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let other = manager.resume_session(&other_id).await.unwrap();
+    assert!(!other.is_halted());
+}
+
 #[tokio::test]
 async fn should_restore_session_approvals_when_resuming_session() {
     // Given a session with a wire log that records a session-scoped
@@ -483,6 +600,8 @@ async fn should_restore_session_approvals_when_resuming_session() {
     let args = json!({"command": "ls"});
     let display = crate::tool::ToolInputDisplay::Command {
         command: "ls".to_string(),
+        cwd: None,
+        danger: None,
     };
     let cancel = crate::cancel::CancelToken::new();
     let approvals: std::collections::HashSet<String> =
@@ -1139,6 +1258,7 @@ async fn should_list_persisted_sessions_when_no_active_sessions_exist() {
             cache_root_id: None,
             custom: None,
             last_used_at: None,
+            halted: false,
         };
         manager
             .persistence
@@ -1187,6 +1307,7 @@ async fn should_mark_active_sessions_as_running_when_listed() {
                 cache_root_id: None,
                 custom: None,
                 last_used_at: None,
+                halted: false,
             },
             SessionScopeConfig::default(),
         )
@@ -1209,6 +1330,7 @@ async fn should_mark_active_sessions_as_running_when_listed() {
             cache_root_id: None,
             custom: None,
             last_used_at: None,
+            halted: false,
         };
         manager
             .persistence
@@ -1917,6 +2039,50 @@ async fn should_carry_user_permission_rules_when_forking_a_session() {
             .iter()
             .any(|rule| rule.pattern == "Bash"),
         "agents created in the fork must run under the inherited rules"
+    );
+}
+
+/// Given a HALTED source session, When it is forked, Then the fork starts
+/// un-halted — a fork begins a new conversation, and the creation patch
+/// carries `halted: false` (there is no inheritance code; the default is the
+/// guarantee the future call sites must not break).
+#[tokio::test]
+async fn should_not_inherit_the_halt_flag_when_forking_a_session() {
+    let (manager, _tmp) = make_manager();
+    let store = Arc::new(crate::session::metadata_port::InMemoryMetadataStore::new());
+    let manager = manager.with_metadata_store(Arc::clone(&store) as Arc<_>);
+    let source = manager
+        .create_session(SessionMetadata::default(), SessionScopeConfig::default())
+        .await
+        .unwrap();
+    source
+        .create_agent(
+            crate::AgentId::new(MAIN_AGENT_ID),
+            crate::AgentScopeConfig::default(),
+        )
+        .await
+        .unwrap();
+    source.set_halted(true);
+
+    // When the halted source is forked ...
+    let fork = manager
+        .fork_session(
+            &source,
+            &AgentId::new(MAIN_AGENT_ID),
+            SessionMetadata::default(),
+        )
+        .await
+        .unwrap();
+
+    // Then the fork reads un-halted, both live and in its row.
+    assert!(!fork.is_halted(), "a fork never inherits the halt");
+    assert!(
+        !store
+            .get(fork.id())
+            .await
+            .expect("the fork's row exists")
+            .halted,
+        "the fork's row is created un-halted"
     );
 }
 

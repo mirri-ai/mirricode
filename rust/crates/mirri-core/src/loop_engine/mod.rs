@@ -156,6 +156,15 @@ pub struct RunTurnConfig {
     /// before each step and before each tool batch. `None` (the default —
     /// every existing caller) keeps the loop guard-free.
     pub turn_abort_guard: Option<TurnAbortGuard>,
+    /// The inner session-halt hard gate (turn-cancellation-and-halt §5):
+    /// when `Some`, probed at the top of EVERY loop step — a halted
+    /// session's turn closes as aborted before the next LLM call (the same
+    /// append-only closure a user abort takes). `None` (the user dispatch
+    /// paths) means the session-halt contract does not apply to this turn:
+    /// the revive-at-entry semantics already cleared the flag before the
+    /// turn started, so probing there would only catch a turn the user
+    /// deliberately revived.
+    pub session_halted: Option<TurnAbortGuard>,
     /// The fork chain's cache root id (the provider prompt-cache routing
     /// key). Threaded from the turn flow into every step's
     /// [`LlmChatParams`](crate::llm::LlmChatParams) so the provider request
@@ -178,6 +187,7 @@ impl RunTurnConfig {
             max_retry_attempts: 10,
             step_retry: None,
             turn_abort_guard: None,
+            session_halted: None,
             cache_root_id: None,
             wait_registry: None,
         }

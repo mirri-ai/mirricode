@@ -37,7 +37,7 @@ Mirri Code 内置三种子 Agent，开箱即用，分别面向不同任务形态
 
 ## 权限继承
 
-子 Agent 的权限规则继承自主 Agent：主 Agent 通过 `/permission` 或在审批中接受的"始终允许"规则，会自动覆盖到它派发出的所有子 Agent，子 Agent 不需要重新审批同类工具调用。`Agent` 工具本身默认放行，因此主 Agent 可以在不打断用户的前提下完成多次委派。
+子 Agent 的权限规则继承自主 Agent：主 Agent 通过 `/permission` 接受的"始终允许"规则，会自动覆盖到它派发出的所有子 Agent，子 Agent 不需要重新审批同类工具调用。`Agent` 工具本身默认放行，因此主 Agent 可以在不打断用户的前提下完成多次委派。
 
 如果需要某类工具在子 Agent 中始终不可用，应收紧主 Agent 的权限规则。
 

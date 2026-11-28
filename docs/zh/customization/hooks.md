@@ -292,20 +292,31 @@ Hook 通过 stdout JSON 返回结构化结果。只有 **blocking hooks** 会消
   "turn_id": 5,
   "tool_call_id": "call_001",
   "tool_name": "Bash",
-  "action": "allow",
-  "tool_input": { "command": "rm temp.txt" },
-  "display": "rm temp.txt"
+  "action": "run command: rm temp.txt",
+  "display": { "kind": "command", "command": "rm temp.txt", "cwd": "/path/to/project" },
+  "hint": { "kind": "protected_area", "text": "this path needs system authorization" },
+  "reason": "bash destructive command",
+  "grant_dir": "/path/to/project",
+  "tool_input": { "command": "rm temp.txt" }
 }
 ```
+
+`tool_name` 至 `grant_dir` 为序列化后的审批载荷，`tool_input` 由宿主补充用于
+观测。`hint`、`reason`、`grant_dir` 缺失时不出现。载荷不含 `request_id` ——
+宿主在闸门铸造该 ID 之前触发本钩子；需要与待审批请求关联的钩子用
+`tool_call_id`。
 
 | 字段 | 说明 |
 |------|------|
 | `turn_id` | 本次工具调用所属的轮次编号 |
 | `tool_call_id` | 本次工具调用的唯一 ID |
 | `tool_name` | 请求权限的工具名称 |
-| `action` | 请求的权限操作 |
-| `tool_input` | 传给工具的参数 |
-| `display` | 工具调用的可读摘要 |
+| `action` | 由 display 派生的语义动作文本（动词 + 对象） |
+| `display` | 工具调用的结构化预览（按 `kind` 标记的对象：`command`、`file_io`、`diff`、`search`、`url_fetch` 等） |
+| `hint` | 可选：参数本身无法体现的用户须知事实，`kind` 为 `resolved_fact` 或 `protected_area`，另带 `text` |
+| `reason` | 可选：策略侧说明为何发起审批的文本；供遥测与钩子使用，不向用户展示 |
+| `grant_dir` | 可选：本次审批提供一次性／会话／持久授权的目录 |
+| `tool_input` | 传给工具的原始参数 |
 
 ### `PermissionResult`
 

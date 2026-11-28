@@ -5,6 +5,12 @@ export const ToolInputDisplaySchema = z.discriminatedUnion('kind', [
     kind: z.literal('command'),
     command: z.string(),
     cwd: z.string().optional(),
+    /**
+     * The engine's conservative "definitely dangerous" fact for this command
+     * (ADR-012 decision 7) — a user-facing sentence, absent when the engine
+     * sees no certain danger signal (absent is NOT a claim of safety).
+     */
+    danger: z.string().optional(),
     description: z.string().optional(),
     language: z.literal('bash').optional(),
   }),
@@ -106,7 +112,10 @@ export const ToolInputDisplaySchema = z.discriminatedUnion('kind', [
   }),
   z.object({
     kind: z.literal('generic'),
-    summary: z.string(),
+    // ADR-012 decision 2: the summary is the approval's own `action` text —
+    // a blank one would be an approval with no content, so the schema
+    // refuses it here exactly as the engine's NonEmptyString does.
+    summary: z.string().min(1),
     detail: z.unknown().optional(),
   }),
 ]);

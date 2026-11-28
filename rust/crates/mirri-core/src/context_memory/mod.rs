@@ -235,6 +235,26 @@ pub struct ContextMemory {
     open_steps: HashMap<String, usize>,
     /// Tool call IDs awaiting results.
     pending_tool_result_ids: HashSet<String>,
+    /// This turn's CURRENT tool batch has been banked into `history`.
+    ///
+    /// A settle arm that is about to confess "outcome unknown" waits for
+    /// this latch first: until the batch is banked, an id still in
+    /// `pending_tool_result_ids` may simply not have been written YET, and
+    /// confessing would report a call that succeeded as unknown (its later
+    /// real result then dropped, the id having left the pending set).
+    /// Written and read under the memory lock, so the arbitration is a
+    /// decision, never a race against a timer.
+    ///
+    /// Latch semantics (set it where, and only where, results are banked):
+    ///
+    /// - set it on every step that banks tool results — each batch that the
+    ///   wait guards must arm the latch itself, it is not a one-shot for the
+    ///   whole turn;
+    /// - do NOT set it before the batch's results are appended, and do NOT
+    ///   set it on a step with no tool calls: either would arm the latch
+    ///   while a hung batch is still outstanding, letting a settle arm
+    ///   confess over results the body is about to write.
+    tool_batch_banked: bool,
     /// Messages buffered during an open exchange.
     deferred_messages: Vec<ContextMessage>,
     /// Ceiling on `history.len()`: appends beyond it are rejected (logged,
@@ -293,6 +313,7 @@ impl ContextMemory {
             history: Vec::new(),
             open_steps: HashMap::new(),
             pending_tool_result_ids: HashSet::new(),
+            tool_batch_banked: false,
             deferred_messages: Vec::new(),
             max_history_messages,
             max_deferred_messages,
@@ -411,6 +432,17 @@ impl ContextMemory {
     /// exists).
     pub fn has_open_tool_exchange(&self) -> bool {
         !self.pending_tool_result_ids.is_empty()
+    }
+
+    /// Arm the latch: this turn's current tool batch is banked (see
+    /// [`Self::tool_batch_banked`] for when this must and must not be set).
+    pub fn mark_tool_batch_banked(&mut self) {
+        self.tool_batch_banked = true;
+    }
+
+    /// Whether this turn's current tool batch has been banked.
+    pub fn tool_batch_is_banked(&self) -> bool {
+        self.tool_batch_banked
     }
 
     // -----------------------------------------------------------------------
@@ -795,6 +827,103 @@ impl ContextMemory {
         events
     }
 
+    /// Close out a turn the user CANCELLED — the forced settlement path's
+    /// confession synthesis (`turn-cancellation-and-halt-architecture.md` §2
+    /// step ②, §4 chokepoint ②).
+    ///
+    /// Mirrors [`close_interrupted`](Self::close_interrupted) in structure —
+    /// every pending call gets a synthetic tool result, every open step gets
+    /// its `StepEnd`, all append-only — and differs in exactly one thing: the
+    /// wording comes from the cancellation confession factory
+    /// ([`midflight_confession`](crate::tool_registry::midflight_confession))
+    /// instead of the resume-time interrupted string. The two domains keep
+    /// distinct narratives: this method owns "cancelled", `close_interrupted`
+    /// owns "interrupted on resume", and neither borrows the other's text.
+    ///
+    /// **Scope of the pending set.** Every id this method confesses came from
+    /// a `ToolCall` event already appended to the history — i.e. the call was
+    /// DISPATCHED. A call the scheduler never started is never in this set:
+    /// it is settled where it is discovered, by
+    /// [`not_started_confession`](crate::tool_registry::not_started_confession)
+    /// inside the scheduler, and never reaches here. So this method words
+    /// exactly the mid-flight lifetime; the not-started lifetime is already
+    /// closed by the time the settle gate runs.
+    ///
+    /// `class_of` resolves a tool NAME to the kill mode the engine recorded
+    /// for it — the settle gate passes
+    /// [`cancellation_class_for`](crate::tool_registry::cancellation_class_for)
+    /// bound to the agent's tool registry, so the resolver never lives here
+    /// (context memory does not own a registry).
+    ///
+    /// Returns the applied events in application order, like
+    /// [`close_interrupted`](Self::close_interrupted), so the caller can
+    /// persist them to the wire log in the same settlement transaction.
+    pub fn close_cancelled(
+        &mut self,
+        class_of: &dyn Fn(&str) -> crate::tool_registry::CancellationClass,
+    ) -> Vec<LoopEvent> {
+        let mut events = Vec::new();
+
+        // 1. Confess every pending call in its recorded kill class. The tool
+        // name is read back from the history's tool-call records (the same
+        // place `pending_tool_result_ids` entries came from), so the
+        // confession describes the call the model actually sees.
+        //
+        // Deterministic order: a HashSet iteration order would make the wire
+        // log differ between identical settlements.
+        let mut pending_ids: Vec<String> = self.pending_tool_result_ids.iter().cloned().collect();
+        pending_ids.sort();
+        let tool_names = self.tool_names_by_call_id();
+        for tool_call_id in pending_ids {
+            let class = match tool_names.get(&tool_call_id) {
+                Some(name) => class_of(name),
+                // A pending id always came from a recorded ToolCall event, so
+                // this is unreachable; the generic tier is the honest answer
+                // if a future refactor ever breaks that invariant.
+                None => crate::tool_registry::CancellationClass::Generic,
+            };
+            let confession = crate::tool_registry::midflight_confession(class);
+            let event = LoopEvent::ToolResult {
+                tool_call_id,
+                output: confession.output,
+                is_error: true,
+                note: confession.note,
+                entry_seq: None,
+            };
+            self.append_loop_event(event.clone());
+            events.push(event);
+        }
+
+        // 2. Settle every still-open step — same rule as `close_interrupted`
+        // (zero usage seals a step that carried output, drops a vacuous one).
+        let open_step_ids: Vec<String> = self.open_steps.keys().cloned().collect();
+        for step_id in open_step_ids {
+            let event = LoopEvent::StepEnd {
+                step_id,
+                input_tokens: 0,
+                output_tokens: 0,
+                cache_read_tokens: 0,
+                cache_creation_tokens: 0,
+            };
+            self.append_loop_event(event.clone());
+            events.push(event);
+        }
+
+        events
+    }
+
+    /// Every recorded tool call's `tool_call_id → tool_name`, read from the
+    /// history (the source `pending_tool_result_ids` is derived from).
+    fn tool_names_by_call_id(&self) -> HashMap<String, String> {
+        let mut names = HashMap::new();
+        for message in &self.history {
+            for call in &message.message.tool_calls {
+                names.insert(call.id.clone(), call.function.name.clone());
+            }
+        }
+        names
+    }
+
     /// Push deferred messages into history if the exchange is closed.
     ///
     /// The batch is truncated at the remaining history capacity: when the
@@ -1158,6 +1287,199 @@ fn is_vacuous_content_part(part: &ContentPart) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tool_registry::{CANCELLED_BY_USER_STOP_NOTE, CancellationClass};
+
+    /// The test resolver: MCP-qualified names are network-class, `Bash` is
+    /// local-process, everything else generic — the registry classification
+    /// in miniature (the real resolver is the registry's
+    /// `cancellation_class_for`).
+    fn class_by_name(name: &str) -> CancellationClass {
+        if name.starts_with("mcp__") {
+            CancellationClass::Network
+        } else if name.eq_ignore_ascii_case("bash") {
+            CancellationClass::LocalProcess
+        } else {
+            CancellationClass::Generic
+        }
+    }
+
+    #[test]
+    fn should_close_every_pending_call_with_a_classed_confession_when_settling_a_cancelled_turn() {
+        // Given a cancelled turn whose step left two calls pending — an MCP
+        // (network-class) call and a Bash (local-process-class) call
+        let mut mem = ContextMemory::new();
+        mem.append_loop_event(LoopEvent::StepBegin {
+            step_id: "step-1".to_string(),
+            entry_seq: None,
+        });
+        mem.append_loop_event(LoopEvent::ToolCall {
+            step_id: "step-1".to_string(),
+            tool_call_id: "call-mcp".to_string(),
+            tool_name: "mcp__srv__Search".to_string(),
+            args: serde_json::json!({}),
+        });
+        mem.append_loop_event(LoopEvent::ToolCall {
+            step_id: "step-1".to_string(),
+            tool_call_id: "call-bash".to_string(),
+            tool_name: "Bash".to_string(),
+            args: serde_json::json!({}),
+        });
+        assert!(mem.has_open_tool_exchange());
+
+        // When the forced settlement path closes the turn as cancelled, keyed
+        // by the name→class resolver the settle gate supplies
+        let events = mem.close_cancelled(&class_by_name);
+
+        // Then each pending call is confessed in its OWN class, with the
+        // interruption note, and the open step is settled after them
+        assert_eq!(events.len(), 3, "two tool results + one step end");
+        let mut seen: Vec<(String, String, Option<String>)> = Vec::new();
+        for event in &events {
+            if let LoopEvent::ToolResult {
+                tool_call_id,
+                output,
+                is_error,
+                note,
+                ..
+            } = event
+            {
+                assert!(*is_error, "a confession is an error result");
+                let ToolOutput::Text(text) = output else {
+                    panic!("the factory words confessions as text");
+                };
+                seen.push((tool_call_id.clone(), text.clone(), note.clone()));
+            }
+        }
+        let by_id = |id: &str| {
+            seen.iter()
+                .find(|(call_id, _, _)| call_id == id)
+                .unwrap_or_else(|| panic!("no confession for {id}: {seen:?}"))
+        };
+        let mcp = by_id("call-mcp");
+        let mcp_lower = mcp.1.to_lowercase();
+        assert!(mcp_lower.contains("unknown"), "network tier: {}", mcp.1);
+        assert!(mcp_lower.contains("verify"), "network tier: {}", mcp.1);
+        let bash = by_id("call-bash");
+        assert!(
+            bash.1.to_lowercase().contains("terminated"),
+            "local tier: {}",
+            bash.1
+        );
+        for (id, text, note) in &seen {
+            assert_eq!(
+                note.as_deref(),
+                Some(CANCELLED_BY_USER_STOP_NOTE),
+                "{id} must carry the interruption note"
+            );
+            assert!(!text.contains("failed"), "{id} must not say failed: {text}");
+        }
+        assert!(matches!(events[2], LoopEvent::StepEnd { .. }));
+
+        // And the memory is closed — the confessing results landed in history,
+        // not merely in the returned events
+        assert!(!mem.has_open_tool_exchange());
+        let tool_notes: Vec<Option<String>> = mem
+            .history()
+            .iter()
+            .filter(|m| m.message.role == Role::Tool)
+            .map(|m| m.note.clone())
+            .collect();
+        assert_eq!(tool_notes.len(), 2);
+        assert!(
+            tool_notes
+                .iter()
+                .all(|n| n.as_deref() == Some(CANCELLED_BY_USER_STOP_NOTE))
+        );
+    }
+
+    #[test]
+    fn should_word_by_the_resolvers_class_when_it_is_the_generic_tier() {
+        // Given one pending call and a resolver that puts every call in the
+        // generic tier (the settle gate's fallback for an unresolvable tool)
+        let mut mem = ContextMemory::new();
+        mem.append_loop_event(LoopEvent::StepBegin {
+            step_id: "s".to_string(),
+            entry_seq: None,
+        });
+        mem.append_loop_event(LoopEvent::ToolCall {
+            step_id: "s".to_string(),
+            tool_call_id: "c".to_string(),
+            tool_name: "Whatever".to_string(),
+            args: serde_json::json!({}),
+        });
+
+        // When settled as cancelled with that resolver
+        let events = mem.close_cancelled(&|_| CancellationClass::Generic);
+
+        // Then the generic wording is used (unknown + partial effects)
+        let LoopEvent::ToolResult { output, .. } = &events[0] else {
+            panic!("expected a tool result, got {:?}", events[0]);
+        };
+        let ToolOutput::Text(text) = output else {
+            panic!("text expected");
+        };
+        assert!(text.contains("unknown"));
+        assert!(text.contains("partial"));
+    }
+
+    #[test]
+    fn should_return_empty_events_when_closing_a_cancelled_turn_with_nothing_open() {
+        let mut mem = ContextMemory::new();
+        mem.append_user_message(
+            vec![ContentPart::Text {
+                text: "hello".to_string(),
+            }],
+            PromptOrigin::User,
+        );
+
+        let events = mem.close_cancelled(&|_| CancellationClass::Generic);
+
+        assert!(events.is_empty());
+    }
+
+    #[test]
+    fn should_differ_from_the_resume_interrupted_wording_when_closing_as_cancelled() {
+        // Given a pending call in each of two memories
+        let mut mem_for_cancel = ContextMemory::new();
+        let mut mem_for_interrupt = ContextMemory::new();
+        for mem in [&mut mem_for_cancel, &mut mem_for_interrupt] {
+            mem.append_loop_event(LoopEvent::StepBegin {
+                step_id: "s".to_string(),
+                entry_seq: None,
+            });
+            mem.append_loop_event(LoopEvent::ToolCall {
+                step_id: "s".to_string(),
+                tool_call_id: "c".to_string(),
+                tool_name: "Whatever".to_string(),
+                args: serde_json::json!({}),
+            });
+        }
+
+        // When one is closed as cancelled (this domain) and the other as
+        // interrupted-on-resume (the recovery domain)
+        let cancelled = mem_for_cancel.close_cancelled(&|_| CancellationClass::Generic);
+        let interrupted = mem_for_interrupt.close_interrupted();
+
+        // Then the two narratives stay distinct: the cancelled path never
+        // borrows the resume wording, and only it carries the stop note.
+        let text_of = |events: &[LoopEvent]| match &events[0] {
+            LoopEvent::ToolResult { output, note, .. } => {
+                let ToolOutput::Text(text) = output else {
+                    panic!("text expected");
+                };
+                (text.clone(), note.clone())
+            }
+            other => panic!("expected ToolResult, got {other:?}"),
+        };
+        let (cancelled_text, cancelled_note) = text_of(&cancelled);
+        let (interrupted_text, interrupted_note) = text_of(&interrupted);
+        assert_ne!(
+            cancelled_text, interrupted_text,
+            "the cancelled and interrupted domains own different wording"
+        );
+        assert_eq!(cancelled_note.as_deref(), Some(CANCELLED_BY_USER_STOP_NOTE));
+        assert_eq!(interrupted_note, None);
+    }
     use crate::system_reminder_wire::system_reminder_text;
 
     #[test]

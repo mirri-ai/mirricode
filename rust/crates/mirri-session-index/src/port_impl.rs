@@ -169,7 +169,9 @@ impl PatchValue {
         match column {
             "title" => PatchValue::Set(String::new()),
             "tags" => PatchValue::Set("[]".to_string()),
-            "archived" | "compressed" | "pinned" => PatchValue::Set("0".to_string()),
+            "archived" | "compressed" | "pinned" | "halted" => {
+                PatchValue::Set("0".to_string())
+            }
             // Every other column (cwd, last_prompt, last_used_at, archived_at,
             // compressed_at, pre_compressed_size, pinned_at, pin_color) is
             // nullable and defaults to NULL; `updated_at`'s now-fallback is
@@ -186,7 +188,7 @@ impl PatchValue {
     }
 }
 
-/// The compiled `apply` statement — the full 17-column INSERT with an
+/// The compiled `apply` statement — the full 18-column INSERT with an
 /// `ON CONFLICT(id) DO UPDATE SET <touched columns>` clause whose SET list
 /// spells exactly the patch's named columns.
 pub(crate) struct PatchSql {
@@ -199,7 +201,7 @@ pub(crate) struct PatchSql {
 /// Compile the patch's SQL — the one place the tri-state overlay becomes
 /// column bindings.
 ///
-/// The insert branch always spells all 17 columns: the untouched fields take
+/// The insert branch always spells all 18 columns: the untouched fields take
 /// their storage defaults (`title` `''`, `tags` `'[]'`, booleans `0`, the
 /// rest NULL) and the touched ones carry the patch's value (`updated_at`
 /// defaults to now — a session is inserted as "just modified"). The update
@@ -275,12 +277,15 @@ fn compile_patch(patch: &MetadataPatch) -> PatchSql {
     if let Some(pin_color) = &patch.pin_color {
         touched.push(("pin_color", PatchValue::tri_state(pin_color.clone())));
     }
+    if let Some(halted) = patch.halted {
+        touched.push(("halted", PatchValue::Set((halted as i64).to_string())));
+    }
 
-    // The 17 columns every insert spells, in placeholder order — the
+    // The 18 columns every insert spells, in placeholder order — the
     // compile-time whitelist (format! never interpolates a user value into
     // this SQL; the column names and the SET list come from these constants
     // alone, and every user-controlled byte goes through a `?` binding).
-    const INSERT_COLUMNS: [&str; 17] = [
+    const INSERT_COLUMNS: [&str; 18] = [
         "id",
         "workspace_id",
         "created_at",
@@ -298,6 +303,7 @@ fn compile_patch(patch: &MetadataPatch) -> PatchSql {
         "pinned",
         "pinned_at",
         "pin_color",
+        "halted",
     ];
     let now = chrono::Utc::now()
         .format(crate::TIMESTAMP_FORMAT)
@@ -512,6 +518,7 @@ impl SessionIndexPort {
                 pre_compressed_size: record
                     .pre_compressed_size
                     .and_then(|size| i64::try_from(size).ok()),
+                halted: record.halted,
             })
             .map_err(|error| MetadataStoreError::Storage(error.to_string()))
     }
@@ -542,6 +549,7 @@ fn record_from_row(row: crate::SessionRow) -> SessionMetadataRecord {
         pinned: row.pinned,
         pinned_at: row.pinned_at,
         pin_color: row.pin_color,
+        halted: row.halted,
     }
 }
 
@@ -603,6 +611,7 @@ mod tests {
                     pin_color: None,
                     last_used_at: None,
                     pre_compressed_size: None,
+                    halted: false,
                 })
                 .unwrap();
         }
@@ -746,6 +755,7 @@ mod tests {
                 pinned: false,
                 pinned_at: None,
                 pin_color: None,
+                halted: false,
             },
         )
         .await

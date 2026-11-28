@@ -118,7 +118,10 @@ impl EmbeddedServer {
 
         let decision = if params.approved {
             let pending = artifacts.approval_gate.snapshot(request_id);
-            if let Some(dir) = pending.as_ref().and_then(|s| s.grant_dir.clone())
+            if let Some(dir) = pending
+                .as_ref()
+                .and_then(|s| s.payload.grant_dir.clone())
+                .map(std::path::PathBuf::from)
                 && let Some(scope) = params.scope.as_deref()
                 && (scope == "session" || scope == "persist")
             {

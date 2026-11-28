@@ -141,6 +141,9 @@ export interface AppSession {
   pinned: boolean;
   pinnedAt?: string;
   pinColor?: 'red' | 'orange' | 'yellow' | 'green' | 'blue' | 'purple' | 'gray';
+  /** Whether the user stopped the session and has not spoken since (the
+   *  turn-cancellation-and-halt halt flag). Absent on older engines. */
+  halted?: boolean;
   /** Whether the session's wire log is gzip-compressed on disk (the
    *  session-retention domain's shape verdict). Absent on older engines. */
   compressed?: boolean;
@@ -456,6 +459,12 @@ export interface ApprovalResponse {
   alwaysAllowRule?: string;
 }
 
+/** The engine's two-variant approval hint (SDR-009 / ADR-012): a
+ *  content-carrying fact the user needs to judge the call —
+ *  `resolved_fact` (e.g. a URL that actually resolves to a private
+ *  address) or `protected_area` (the call touches a protected path). */
+export type AppApprovalHint = { kind: 'resolved_fact' | 'protected_area'; text: string };
+
 export interface AppApprovalRequest {
   approvalId: string;
   sessionId: string;
@@ -478,6 +487,10 @@ export interface AppApprovalRequest {
    *  omit it (single-agent sessions stay unchanged). Drives the card's
    *  member badge via the live member roster. */
   agentId?: string;
+  /** The engine's two-variant hint (SDR-009 / ADR-012) — present only when
+   *  the gate attached one; an unknown kind or a missing text is dropped
+   *  rather than rendered half-formed. */
+  hint?: AppApprovalHint;
   createdAt: string;
 }
 
@@ -1019,6 +1032,9 @@ export type AppEvent =
       pinned?: boolean;
       pinnedAt?: string;
       pinColor?: 'red' | 'orange' | 'yellow' | 'green' | 'blue' | 'purple' | 'gray';
+      /** The halt flag (turn-cancellation-and-halt) — a stop or revive
+       *  announced by the engine or another client. */
+      halted?: boolean;
     }
   | { type: 'sessionUsageUpdated'; sessionId: string; usage: AppSessionUsage; model?: string; swarmMode?: boolean; planMode?: boolean; collaborationMode?: boolean; thinking?: string }
   | { type: 'historyCompacted'; sessionId: string; beforeSeq: number; reason: string; summaryMessageId?: string }

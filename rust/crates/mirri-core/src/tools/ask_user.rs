@@ -543,7 +543,10 @@ impl Tool for AskUserQuestionTool {
                 plan: ExecutionPlan {
                     accesses: Vec::new(),
                     display: ToolInputDisplay::Generic {
-                        summary: "Ask user a question (no client attached)".to_string(),
+                        summary: crate::session::approval_payload::NonEmptyString::new(
+                            "Ask user a question (no client attached)",
+                        )
+                        .expect("literal summary is non-empty"),
                     },
                     approval_rule: "AskUserQuestion".to_string(),
                     stop_batch_after_this: false,
@@ -602,7 +605,11 @@ impl Tool for AskUserQuestionTool {
                     plan: ExecutionPlan {
                         accesses: Vec::new(),
                         display: ToolInputDisplay::Generic {
-                            summary: format!("Background question: {description}"),
+                            // The literal prefix guarantees non-empty content.
+                            summary: crate::session::approval_payload::NonEmptyString::new(
+                                format!("Background question: {description}"),
+                            )
+                            .expect("summary carries a literal prefix"),
                         },
                         approval_rule: "AskUserQuestion".to_string(),
                         stop_batch_after_this: false,
@@ -848,7 +855,10 @@ impl Tool for AskUserQuestionTool {
             plan: ExecutionPlan {
                 accesses: Vec::new(),
                 display: ToolInputDisplay::Generic {
-                    summary: "Ask user a question".to_string(),
+                    summary: crate::session::approval_payload::NonEmptyString::new(
+                        "Ask user a question",
+                    )
+                    .expect("literal summary is non-empty"),
                 },
                 approval_rule: "AskUserQuestion".to_string(),
                 stop_batch_after_this: false,

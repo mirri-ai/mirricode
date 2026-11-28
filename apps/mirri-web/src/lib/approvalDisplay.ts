@@ -30,19 +30,24 @@ export function buildApprovalBlock(a: AppApprovalRequest): ApprovalBlock {
   const expiry = a.expiresAt !== undefined ? { expiresAt: a.expiresAt } : {};
   // The engine approval-rule facet (B9) rides every variant the same way.
   const facet = a.approvalRule !== undefined ? { approvalRule: a.approvalRule } : {};
+  // The two-variant hint (SDR-009 / ADR-012) rides every variant: it is a
+  // content-carrying fact about the call, not a property of one display kind.
+  const hint = a.hint !== undefined ? { hint: a.hint } : {};
+  // Everything every returned variant carries regardless of its kind.
+  const common = { ...expiry, ...facet, ...hint };
 
   // diff — protocol { path, before, after }, legacy { diff } / { old_text, new_text }
   if (kind === 'diff') {
     const path = str('path') ?? '';
     if (Array.isArray(d['diff'])) {
-      return { kind: 'diff', path, diff: d['diff'] as DiffLine[], ...expiry, ...facet };
+      return { kind: 'diff', path, diff: d['diff'] as DiffLine[], ...common };
     }
     const before = str('before') ?? str('old_text');
     const after = str('after') ?? str('new_text');
     if (before !== undefined && after !== undefined) {
-      return { kind: 'diff', path, diff: buildDiffLines(before, after), ...expiry, ...facet };
+      return { kind: 'diff', path, diff: buildDiffLines(before, after), ...common };
     }
-    return { kind: 'diff', path, diff: [], ...expiry, ...facet };
+    return { kind: 'diff', path, diff: [], ...common };
   }
 
   // command — protocol kind `command`, legacy alias `shell`
@@ -52,8 +57,7 @@ export function buildApprovalBlock(a: AppApprovalRequest): ApprovalBlock {
       command: str('command') ?? a.action,
       cwd: str('cwd'),
       danger: str('danger'),
-      ...expiry,
-      ...facet,
+      ...common,
     };
   }
 
@@ -64,8 +68,7 @@ export function buildApprovalBlock(a: AppApprovalRequest): ApprovalBlock {
       op: str('operation') ?? 'file',
       path: str('path') ?? '',
       detail: str('detail'),
-      ...expiry,
-      ...facet,
+      ...common,
     };
   }
 
@@ -76,8 +79,7 @@ export function buildApprovalBlock(a: AppApprovalRequest): ApprovalBlock {
       path: str('path') ?? '',
       content: str('content') ?? '',
       language: str('language'),
-      ...expiry,
-      ...facet,
+      ...common,
     };
   }
 
@@ -88,19 +90,18 @@ export function buildApprovalBlock(a: AppApprovalRequest): ApprovalBlock {
       op: str('operation') ?? str('op') ?? kind,
       path: str('path') ?? '',
       detail: str('detail'),
-      ...expiry,
-      ...facet,
+      ...common,
     };
   }
 
   // url_fetch / url
   if (kind === 'url_fetch' || kind === 'url') {
-    return { kind: 'url', url: str('url') ?? a.action, method: str('method'), ...expiry, ...facet };
+    return { kind: 'url', url: str('url') ?? a.action, method: str('method'), ...common };
   }
 
   // search — protocol { query, scope? }
   if (kind === 'search') {
-    return { kind: 'search', query: str('query') ?? a.action, scope: str('scope'), ...expiry, ...facet };
+    return { kind: 'search', query: str('query') ?? a.action, scope: str('scope'), ...common };
   }
 
   // agent_call / skill_call — protocol { agent_name | skill_name }, legacy { name }
@@ -110,8 +111,7 @@ export function buildApprovalBlock(a: AppApprovalRequest): ApprovalBlock {
       kind2: kind,
       name: str('agent_name') ?? str('skill_name') ?? str('name') ?? a.toolName,
       description: str('prompt') ?? str('args') ?? str('description'),
-      ...expiry,
-      ...facet,
+      ...common,
     };
   }
 
@@ -122,8 +122,7 @@ export function buildApprovalBlock(a: AppApprovalRequest): ApprovalBlock {
       kind2: 'task_stop',
       name: str('task_id') ?? a.toolName,
       description: str('task_description'),
-      ...expiry,
-      ...facet,
+      ...common,
     };
   }
 
@@ -137,7 +136,7 @@ export function buildApprovalBlock(a: AppApprovalRequest): ApprovalBlock {
         status: typeof it['status'] === 'string' ? it['status'] : 'pending',
       };
     });
-    return { kind: 'todo', items, ...expiry, ...facet };
+    return { kind: 'todo', items, ...common };
   }
 
   // plan_review — finalised plan presented at plan-mode exit
@@ -161,8 +160,7 @@ export function buildApprovalBlock(a: AppApprovalRequest): ApprovalBlock {
       plan,
       path,
       options: options.length > 0 ? options : undefined,
-      ...expiry,
-      ...facet,
+      ...common,
     };
   }
 
@@ -172,8 +170,7 @@ export function buildApprovalBlock(a: AppApprovalRequest): ApprovalBlock {
       kind: 'goal',
       objective: str('objective') ?? a.action,
       completionCriterion: str('completion_criterion'),
-      ...expiry,
-      ...facet,
+      ...common,
     };
   }
 
@@ -194,8 +191,7 @@ export function buildApprovalBlock(a: AppApprovalRequest): ApprovalBlock {
       recurring: d['recurring'] !== false,
       maxFires: typeof maxFires === 'number' ? maxFires : undefined,
       reason: str('reason'),
-      ...expiry,
-      ...facet,
+      ...common,
     };
   }
 
@@ -203,6 +199,20 @@ export function buildApprovalBlock(a: AppApprovalRequest): ApprovalBlock {
   // the fallback card is never blank — it always carries the tool name and
   // the raw display payload, and prefers the engine's own `summary` over
   // the derived action line.
+  //
+  // SDR-009 decision 6: a request that carries NO display payload at all
+  // (legacy backend, malformed event) degrades to an explicitly incomplete
+  // card — the tool name plus the marker — instead of posing as a complete
+  // card built from the action line alone.
+  if (a.display === undefined || a.display === null) {
+    return {
+      kind: 'generic',
+      summary: a.toolName,
+      toolName: a.toolName,
+      incomplete: true,
+      ...common,
+    };
+  }
   const summary = str('summary') ?? (a.action || a.toolName);
   const raw =
     d['kind'] !== undefined || Object.keys(d).length > 0 ? JSON.stringify(d, null, 2) : undefined;
@@ -211,7 +221,6 @@ export function buildApprovalBlock(a: AppApprovalRequest): ApprovalBlock {
     summary,
     toolName: a.toolName,
     raw,
-    ...expiry,
-    ...facet,
+    ...common,
   };
 }

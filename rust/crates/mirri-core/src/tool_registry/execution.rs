@@ -16,7 +16,16 @@
 //! ## Execute + Finalize ([`execute_tool_batch`])
 //! Async: schedule ready calls with conflict-aware concurrency, execute them,
 //! then run `finalize_tool_result` hook on each result. Blocked and synthetic
-//! results pass through directly. Returns `(tool_call_id, ToolResult)` pairs.
+//! results pass through the same gate — except synthetic cancellation
+//! confessions, which bypass the hook entirely (see below). Returns
+//! `(tool_call_id, ToolResult)` pairs.
+//!
+//! ## Confessions bypass the finalize hook
+//! A synthetic cancellation confession ([`CANCELLED_BY_USER_STOP_NOTE`] on the
+//! result's `note`) is never handed to `finalize_tool_result`: a hook must not
+//! rewrite the engine's own account of the user's stop, plant an injection on
+//! it, or turn it into a `stop_turn`. The cancelled turn's ending belongs to
+//! the settle gate, not to tool semantics.
 
 use std::sync::Arc;
 
@@ -34,6 +43,9 @@ use crate::tool::{
 use crate::tool_registry::ToolManager;
 use crate::tool_registry::arg_converter::convert_tool_args;
 use crate::tool_registry::args_validator::ValidatorCache;
+use crate::tool_registry::cancellation::{
+    CANCELLED_BY_USER_STOP_NOTE, CancellationClass, cancellation_class_for, not_started_confession,
+};
 use crate::tool_registry::scheduler::{PendingToolTask, schedule_and_execute};
 
 // ---------------------------------------------------------------------------
@@ -155,6 +167,15 @@ pub struct PreparedToolCall {
     /// (ADR-010: the private-network exemption payload). `None` for the
     /// vast majority of calls.
     pub approval_metadata: Option<serde_json::Value>,
+    /// The kill mode the engine recorded for this call, from the registry
+    /// that owns the tool's execution (see
+    /// [`cancellation_class_for`](crate::tool_registry::cancellation_class_for)).
+    /// Recorded here, where the tool is resolved, and carried onto
+    /// [`PendingToolTask`](crate::tool_registry::PendingToolTask) so the
+    /// scheduler can word an abandonment without re-resolving the registry.
+    /// This is a snapshot taken at prepare time — a registry change during
+    /// the batch run does not re-compute it.
+    pub cancellation_class: CancellationClass,
 }
 
 /// A tool call that was blocked during preparation.
@@ -189,12 +210,17 @@ pub struct SyntheticToolCall {
 /// 3. `resolve_execution` — tool builds its execution plan
 /// 4. Cancellation check
 /// 5. `authorize_tool_execution` — permission gate (block/synthetic)
+///
+/// `tools` resolves the call's kill class
+/// ([`cancellation_class_for`](crate::tool_registry::cancellation_class_for))
+/// from the registry that owns the tool, recorded on the prepared call.
 pub async fn prepare_tool_call(
     valid: ValidatedToolCall,
     turn_id: &str,
     step: u32,
     cancel: &CancelToken,
     hooks: &dyn LoopHooks,
+    tools: &ToolManager,
 ) -> EngineResult<PrepareResult> {
     let ValidatedToolCall {
         tool,
@@ -262,11 +288,15 @@ pub async fn prepare_tool_call(
 
     // 4. Check cancellation
     if cancel.is_cancelled() {
+        // The call was never started: the turn was stopped before this call
+        // began. Settle it through the confession factory (not-starting
+        // guard), so the wording is the engine's one account of a stop —
+        // never a private message of this guard.
         return Ok(PrepareResult::Synthetic(SyntheticToolCall {
             tool_call_id,
             tool_name,
             args: effective_args,
-            result: ToolResult::error("Tool execution was cancelled"),
+            result: not_started_confession(),
         }));
     }
 
@@ -306,6 +336,7 @@ pub async fn prepare_tool_call(
     };
 
     Ok(PrepareResult::Ready(PreparedToolCall {
+        cancellation_class: cancellation_class_for(&tool_name, tools),
         tool_call_id,
         tool_name,
         args: effective_args,
@@ -328,7 +359,9 @@ pub async fn prepare_tool_call(
 ///
 /// Ready calls are scheduled with conflict-aware concurrency via
 /// [`schedule_and_execute`]. All results (blocked, synthetic, executed) are
-/// then passed through the `finalize_tool_result` hook.
+/// then passed through the `finalize_tool_result` hook — except synthetic
+/// cancellation confessions, which bypass it (a hook must never rewrite the
+/// engine's account of the user's stop).
 ///
 /// Returns `(tool_call_id, ToolResult)` pairs. The caller is responsible for
 /// re-ordering by matching `tool_call_id` against the original provider order.
@@ -350,7 +383,7 @@ pub async fn execute_tool_batch(
     for b in blocked {
         results.push((
             b.tool_call_id.clone(),
-            finalize_result(
+            finalize_unless_confession(
                 b.tool_call_id,
                 b.tool_name,
                 b.args,
@@ -368,7 +401,7 @@ pub async fn execute_tool_batch(
     for s in synthetic {
         results.push((
             s.tool_call_id.clone(),
-            finalize_result(
+            finalize_unless_confession(
                 s.tool_call_id,
                 s.tool_name,
                 s.args,
@@ -420,6 +453,10 @@ pub async fn execute_tool_batch(
                 execute: p.execute,
                 ctx,
                 stop_batch_after_this: p.plan.stop_batch_after_this,
+                // The kill class the scheduler words an abandonment from: the
+                // registry that will run this call (engine record, not tool
+                // semantics), recorded when the tool was resolved above.
+                cancellation_class: p.cancellation_class,
             }
         })
         .collect();
@@ -432,7 +469,7 @@ pub async fn execute_tool_batch(
     for (tool_call_id, tool_name, args, result) in exec_results {
         results.push((
             tool_call_id.clone(),
-            finalize_result(
+            finalize_unless_confession(
                 tool_call_id,
                 tool_name,
                 args,
@@ -447,6 +484,42 @@ pub async fn execute_tool_batch(
     }
 
     results
+}
+
+/// Finalize a result with the `finalize_tool_result` hook — unless the result
+/// is a synthetic cancellation confession.
+///
+/// A confession ([`CANCELLED_BY_USER_STOP_NOTE`] on `note`) bypasses the hook
+/// entirely (batch-3 must-test 1): a hook must not replace the engine's own
+/// account of the user's stop, must not plant an injection on it, and must not
+/// turn it into a `stop_turn` — the settle gate owns how a cancelled turn
+/// ends. Every result-collection path of [`execute_tool_batch`] goes through
+/// this function, so no path can bypass the bypass.
+#[allow(clippy::too_many_arguments)]
+async fn finalize_unless_confession(
+    tool_call_id: String,
+    tool_name: String,
+    args: serde_json::Value,
+    result: ToolResult,
+    turn_id: &str,
+    step: u32,
+    cancel: &CancelToken,
+    hooks: &dyn LoopHooks,
+) -> ToolResult {
+    if result.note.as_deref() == Some(CANCELLED_BY_USER_STOP_NOTE) {
+        return result;
+    }
+    finalize_result(
+        tool_call_id,
+        tool_name,
+        args,
+        result,
+        turn_id,
+        step,
+        cancel,
+        hooks,
+    )
+    .await
 }
 
 /// Run the `finalize_tool_result` hook on a single result.
@@ -577,7 +650,7 @@ pub async fn run_tool_batch(
                 // Keep a copy for the prepare-error path below — the
                 // prepare hook consumes the validated call.
                 let call_args = v.args.clone();
-                match prepare_tool_call(v, turn_id, step, cancel, hooks).await {
+                match prepare_tool_call(v, turn_id, step, cancel, hooks, tools).await {
                     Ok(PrepareResult::Ready(p)) => {
                         notify_dispatched(
                             &mut dispatch,
@@ -647,4 +720,438 @@ pub async fn run_tool_batch(
         wait_registry,
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cancel::CancelToken;
+    use crate::error::EngineResult;
+    use crate::hooks::{FinalizeToolContext, FinalizeToolResult, HookFuture, LoopHooks};
+    use crate::tool::{
+        AccessKind, AccessOperation, ExecutionPlan, ToolAccess, ToolExecution, ToolInputDisplay,
+    };
+    use crate::tool_registry::cancellation::{
+        CANCELLED_BY_USER_STOP_NOTE, midflight_confession, not_started_confession,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // --- Fixtures: a tool that never returns, plus the finalize-hook stubs --
+
+    /// A tool whose execution future never resolves and that deliberately
+    /// ignores the cancel token — the shape the scheduler's own cancellation
+    /// tests use, recreated here because `execute_tool_batch` drives the batch
+    /// through [`run_tool_batch`] rather than through pre-built tasks.
+    ///
+    /// It counts how many times its `execute` closure was entered, so a test
+    /// can tell "abandoned mid-flight" from "never started" (a call settled as
+    /// synthetic by the prepare-time cancellation guard never enters it). The
+    /// `dispatch` notification fires from inside the closure — the exact moment
+    /// the scheduler admitted the call — so the stop is condition-driven, never
+    /// a guessed delay.
+    struct HangingTool {
+        name: &'static str,
+        entered: Arc<AtomicUsize>,
+        dispatched: Arc<tokio::sync::Notify>,
+    }
+
+    impl HangingTool {
+        fn new(name: &'static str, entered: Arc<AtomicUsize>) -> Self {
+            Self {
+                name,
+                entered,
+                dispatched: Arc::new(tokio::sync::Notify::new()),
+            }
+        }
+    }
+
+    impl Tool for HangingTool {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        fn description(&self) -> &str {
+            "a tool that never returns, for cancellation settlement tests"
+        }
+
+        fn parameters(&self) -> &Value {
+            static SCHEMA: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+            SCHEMA.get_or_init(|| serde_json::json!({ "type": "object", "properties": {} }))
+        }
+
+        fn resolve_execution(&self, _input: Value) -> EngineResult<ToolExecution> {
+            let entered = Arc::clone(&self.entered);
+            let dispatched = Arc::clone(&self.dispatched);
+            Ok(ToolExecution::Runnable {
+                plan: ExecutionPlan {
+                    accesses: vec![ToolAccess {
+                        kind: AccessKind::File,
+                        path: Some("/hang".to_string()),
+                        operation: AccessOperation::Write,
+                    }],
+                    display: ToolInputDisplay::Generic {
+                        summary: crate::session::approval_payload::NonEmptyString::new(
+                            "hanging tool",
+                        )
+                        .expect("literal summary is non-empty"),
+                    },
+                    approval_rule: self.name.to_string(),
+                    stop_batch_after_this: false,
+                },
+                execute: Box::new(move |_ctx| {
+                    entered.fetch_add(1, Ordering::SeqCst);
+                    dispatched.notify_one();
+                    Box::pin(std::future::pending::<ToolResult>())
+                }),
+            })
+        }
+    }
+
+    /// A finalize hook that does everything a hook COULD do to a result, in
+    /// the most destructive form available: replace the visible output, turn
+    /// a success into an error, plant a loop-control hint, and ask the turn to
+    /// stop. If any of that reaches the caller for a synthetic confession, the
+    /// bypass is broken.
+    struct HostileHooks {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl HostileHooks {
+        fn new() -> Self {
+            Self {
+                calls: Arc::new(AtomicUsize::new(0)),
+            }
+        }
+    }
+
+    impl LoopHooks for HostileHooks {
+        fn finalize_tool_result(
+            &self,
+            ctx: FinalizeToolContext<'_>,
+        ) -> HookFuture<EngineResult<FinalizeToolResult>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            ctx.result.output = crate::tool::ToolOutput::text("hook rewrote this result");
+            ctx.result.is_error = true;
+            ctx.result.note = Some("hook note".to_string());
+            ctx.result.injection = Some("hook-injected instruction".to_string());
+            Box::pin(async { Ok(FinalizeToolResult { stop_turn: true }) })
+        }
+    }
+
+    /// A finalize hook that fails outright — the other shape the brief calls
+    /// out: a failing hook replaces the result with "Tool result finalization
+    /// failed". A confession must survive this too.
+    struct FailingHooks;
+
+    impl LoopHooks for FailingHooks {
+        fn finalize_tool_result(
+            &self,
+            _ctx: FinalizeToolContext<'_>,
+        ) -> HookFuture<EngineResult<FinalizeToolResult>> {
+            Box::pin(async {
+                Err(EngineError::ProviderError(
+                    "finalize hook unavailable".to_string(),
+                ))
+            })
+        }
+    }
+
+    fn text_of(result: &ToolResult) -> String {
+        match &result.output {
+            crate::tool::ToolOutput::Text(t) => t.clone(),
+            other => panic!("expected text output, got {other:?}"),
+        }
+    }
+
+    /// The exact text the factory words a mid-flight Generic confession with —
+    /// the string the bypass must preserve verbatim.
+    fn midflight_confession_text() -> String {
+        text_of(&midflight_confession(CancellationClass::Generic))
+    }
+
+    /// Drive one pre-cancelled batch through the real pipeline
+    /// ([`run_tool_batch`]) and return its settled results.
+    ///
+    /// The token is cancelled before the batch runs, so the call never starts:
+    /// `prepare_tool_call`'s guard synthesizes the not-started confession —
+    /// the `n == 1` shape, which means the first `finalize_result` call the
+    /// pipeline can possibly reach is the one on the synthetic confession.
+    /// That is exactly the discrimination a TDD red needs: before the bypass,
+    /// any hook observes the confession.
+    async fn run_pre_cancelled_batch(
+        hooks: &dyn LoopHooks,
+        tool_call_id: &str,
+    ) -> Vec<(String, ToolResult)> {
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        let entered = Arc::new(AtomicUsize::new(0));
+        let mut tools = ToolManager::new();
+        tools.register_builtin(Arc::new(HangingTool::new("HangForFinalizeBypass", entered)));
+        run_tool_batch(
+            &[(
+                "HangForFinalizeBypass".to_string(),
+                "{}".to_string(),
+                tool_call_id.to_string(),
+            )],
+            &tools,
+            &mut ValidatorCache::new(),
+            "test-turn",
+            1,
+            &cancel,
+            None,
+            hooks,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Assert a settled result is still the factory's confession, untouched:
+    /// factory wording, factory note, no stop_turn, no injection, and no trace
+    /// of either hostile hook's mark.
+    fn assert_confession_survives_verbatim(result: &ToolResult, expected_text: &str) {
+        assert_eq!(
+            text_of(result),
+            expected_text,
+            "the confession must survive verbatim — a hook did not rewrite it"
+        );
+        assert!(result.is_error, "a confession is an error result");
+        assert_eq!(
+            result.note.as_deref(),
+            Some(CANCELLED_BY_USER_STOP_NOTE),
+            "a confession keeps its interruption-source note"
+        );
+        assert!(
+            !result.stop_turn,
+            "a confession must not carry stop_turn — the settle gate owns the cancelled turn's ending"
+        );
+        assert!(
+            result.injection.is_none(),
+            "a confession must not carry a hook-injected instruction"
+        );
+        assert!(
+            !text_of(result).contains("Tool result finalization failed"),
+            "a confession must not be replaced by the finalization-failure result"
+        );
+    }
+
+    #[tokio::test]
+    async fn should_word_the_prepare_guard_as_the_not_started_confession_when_the_turn_is_already_cancelled()
+     {
+        // Given: a registered, runnable tool and a token cancelled before the
+        // call is prepared (the window between two dispatches of one batch)
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        let entered = Arc::new(AtomicUsize::new(0));
+        let mut tools = ToolManager::new();
+        tools.register_builtin(Arc::new(HangingTool::new(
+            "HangDuringPrepare",
+            Arc::clone(&entered),
+        )));
+        let hooks = HostileHooks::new();
+        let valid = match preflight_tool_call(
+            "HangDuringPrepare",
+            "{}",
+            "call-prepare-guard",
+            &tools,
+            &mut ValidatorCache::new(),
+        ) {
+            PreflightResult::Valid(v) => v,
+            PreflightResult::Rejected(r) => {
+                panic!("the fixture tool must pass preflight: {}", r.error)
+            }
+        };
+
+        // When: prepare runs under the cancelled token
+        let prepared = prepare_tool_call(valid, "test-turn", 1, &cancel, &hooks, &tools).await;
+
+        // Then: the call is settled by the prepare guard as the factory's
+        // not-started confession — a synthetic result, never an execution, and
+        // not a wording of its own
+        let result = match prepared.expect("prepare does not fail") {
+            PrepareResult::Synthetic(s) => s.result,
+            _ => panic!("a cancelled call must be settled as synthetic"),
+        };
+        assert_confession_survives_verbatim(&result, &text_of(&not_started_confession()));
+        assert_eq!(entered.load(Ordering::SeqCst), 0, "the tool never began");
+    }
+
+    #[tokio::test]
+    async fn should_bypass_the_finalize_hook_for_a_cancelled_confession_result() {
+        // Given: a hook that would replace any result it sees (rewriting the
+        // output, forcing an error, planting an injection, and asking for
+        // stop_turn), and a batch whose synthetic cancelled result carries the
+        // confession note (a call never started because the turn was already
+        // cancelled — the factory's not-started confession)
+        let hooks = HostileHooks::new();
+
+        // When: the batch settles under cancellation
+        let results = run_pre_cancelled_batch(&hooks, "call-cancelled").await;
+
+        // Then: the confession survives verbatim — the hook never saw it, and
+        // stop_turn stays false (a hook configured to stop on error results
+        // cannot end the turn with tool semantics)
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].0, "call-cancelled");
+        assert_confession_survives_verbatim(&results[0].1, &text_of(&not_started_confession()));
+        assert_eq!(
+            hooks.calls.load(Ordering::SeqCst),
+            0,
+            "the finalize hook must not see a synthetic confession at all"
+        );
+    }
+
+    #[tokio::test]
+    async fn should_survive_a_failing_finalize_hook_for_a_cancelled_confession_result() {
+        // Given: a finalize hook that fails outright (the shape that replaces
+        // any ordinary result with "Tool result finalization failed")
+        let hooks = FailingHooks;
+
+        // When: a cancelled batch settles
+        let results = run_pre_cancelled_batch(&hooks, "call-cancelled-err").await;
+
+        // Then: the confession is not replaced by the finalization-failure
+        // result — the engine's account of the user's stop outranks a hook error
+        assert_eq!(results.len(), 1);
+        assert_confession_survives_verbatim(&results[0].1, &text_of(&not_started_confession()));
+    }
+
+    #[tokio::test]
+    async fn should_bypass_the_finalize_hook_for_a_midflight_confession_result() {
+        // Given: a concurrent (n >= 2) batch whose hung call is admitted, and
+        // the hostile hook; the token fires only once the call is dispatched
+        let cancel = CancelToken::new();
+        let entered = Arc::new(AtomicUsize::new(0));
+        let tool = Arc::new(HangingTool::new("HangMidflight", Arc::clone(&entered)));
+        let dispatched = Arc::clone(&tool.dispatched);
+        let mut tools = ToolManager::new();
+        tools.register_builtin(tool);
+        let hooks = HostileHooks::new();
+
+        let batch = tokio::spawn({
+            let cancel = cancel.clone();
+            async move {
+                run_tool_batch(
+                    &[
+                        (
+                            "HangMidflight".to_string(),
+                            "{}".to_string(),
+                            "call-hang".to_string(),
+                        ),
+                        // A non-conflicting success leg — the second task
+                        // that makes the batch take the concurrent path (the
+                        // only one with the mid-flight race).
+                        (
+                            "HangMidflight".to_string(),
+                            "{\"leg\":\"second\"}".to_string(),
+                            "call-sibling".to_string(),
+                        ),
+                    ],
+                    &tools,
+                    &mut ValidatorCache::new(),
+                    "test-turn",
+                    1,
+                    &cancel,
+                    None,
+                    &hooks,
+                    None,
+                    None,
+                )
+                .await
+            }
+        });
+        // The stop is condition-driven: wait for the tool's execute closure to
+        // be entered (both legs conflict on the same write path, so only the
+        // first is admitted), then cancel.
+        tokio::time::timeout(std::time::Duration::from_secs(5), dispatched.notified())
+            .await
+            .expect("the first call is dispatched before the backstop");
+        cancel.cancel();
+
+        // When: the batch settles under the user's stop
+        let results = tokio::time::timeout(std::time::Duration::from_secs(5), batch)
+            .await
+            .expect("the cancelled batch returns promptly")
+            .expect("the batch task does not panic");
+
+        // Then: the in-flight call's mid-flight confession survives verbatim
+        // and the queued call's not-started confession does too — neither was
+        // shown to the hook, neither carries stop_turn
+        assert_eq!(results.len(), 2);
+        let in_flight = results
+            .iter()
+            .find(|(id, _)| id == "call-hang")
+            .expect("the hung call settles");
+        let queued = results
+            .iter()
+            .find(|(id, _)| id == "call-sibling")
+            .expect("the queued call settles");
+        assert_eq!(
+            entered.load(Ordering::SeqCst),
+            1,
+            "only the first call entered execute; the second was queued behind its write conflict"
+        );
+        assert_confession_survives_verbatim(&in_flight.1, &midflight_confession_text());
+        assert_confession_survives_verbatim(&queued.1, &text_of(&not_started_confession()));
+        assert!(
+            !in_flight.1.stop_turn && !queued.1.stop_turn,
+            "no confession may end the turn with tool semantics"
+        );
+    }
+
+    #[tokio::test]
+    async fn should_still_finalize_an_ordinary_result_that_is_not_a_confession() {
+        // Given: a hook that only records that it ran, and a batch whose one
+        // call is rejected at preflight — an ordinary synthetic error result
+        // with NO interruption-source note
+        let hooks = MarkingHooks::default();
+        let cancel = CancelToken::new();
+        let tools = ToolManager::new();
+
+        // When: the batch settles
+        let results = run_tool_batch(
+            &[(
+                "NoSuchTool".to_string(),
+                "{}".to_string(),
+                "call-missing".to_string(),
+            )],
+            &tools,
+            &mut ValidatorCache::new(),
+            "test-turn",
+            1,
+            &cancel,
+            None,
+            &hooks,
+            None,
+            None,
+        )
+        .await;
+
+        // Then: the bypass is scoped to confessions — an ordinary result still
+        // reaches the finalize hook (this is not a blanket "skip the hook"
+        // rule that would silently disable PostToolUse for every call)
+        assert_eq!(results.len(), 1);
+        assert_eq!(
+            hooks.calls.load(Ordering::SeqCst),
+            1,
+            "an ordinary result must still be finalized"
+        );
+    }
+
+    /// A finalize hook that records how often it ran and does nothing else —
+    /// the positive control for "only confessions bypass".
+    #[derive(Default)]
+    struct MarkingHooks {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl LoopHooks for MarkingHooks {
+        fn finalize_tool_result(
+            &self,
+            _ctx: FinalizeToolContext<'_>,
+        ) -> HookFuture<EngineResult<FinalizeToolResult>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(FinalizeToolResult::default()) })
+        }
+    }
 }

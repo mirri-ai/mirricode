@@ -86,7 +86,10 @@ impl Tool for EnterPlanModeTool {
         let execution_plan = ExecutionPlan {
             accesses: Vec::new(),
             display: ToolInputDisplay::Generic {
-                summary: "Entering plan mode".to_string(),
+                summary: crate::session::approval_payload::NonEmptyString::new(
+                    "Entering plan mode",
+                )
+                .expect("literal summary is non-empty"),
             },
             approval_rule: "EnterPlanMode".to_string(),
             // Entering plan mode changes the permission landscape for every
@@ -267,7 +270,7 @@ mod tests {
         match &plan.display {
             ToolInputDisplay::Generic { summary } => {
                 assert!(
-                    summary.contains("plan mode"),
+                    summary.as_str().contains("plan mode"),
                     "display summary should mention plan mode: {summary}"
                 );
             }

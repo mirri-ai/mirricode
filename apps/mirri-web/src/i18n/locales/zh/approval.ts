@@ -15,6 +15,7 @@ export default {
   },
   genericTool: '工具：{tool}',
   genericRaw: '原始请求载荷',
+  incomplete: '这次请求没有携带可展示的详情，只能显示工具名。',
   subagentBadge: '子 agent · {name}',
   required: '需要批准',
   danger: '危险: {detail}',

@@ -416,6 +416,9 @@ fn collect_seed_rows(
                                 pre_compressed_size: info
                                     .pre_compressed_size
                                     .and_then(|size| i64::try_from(size).ok()),
+                                // Not a `state.json` field: a legacy row
+                                // migrates un-halted.
+                                halted: false,
                             })
                         })
                 })

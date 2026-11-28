@@ -320,6 +320,12 @@ pub struct SessionManager {
 /// cwd. Retention stamps are deliberately absent: the scope layer does not
 /// model them (only the retention lifecycle writes them), and a
 /// full-snapshot patch would erase a retention stamp it did not know.
+///
+/// `halted` does NOT ride here: the scope keeps it as a gate flag, not a
+/// metadata field, so this pure snapshot builder cannot see it. Live-session
+/// writers must go through [`session_metadata_patch`], which adds the flag;
+/// a creation patch leaves it to the store's `false` default (a new session —
+/// including a fork, which starts a fresh conversation — is never halted).
 pub fn full_metadata_patch(metadata: &SessionMetadata) -> MetadataPatch {
     MetadataPatch {
         title: Some(metadata.title.clone()),
@@ -330,6 +336,25 @@ pub fn full_metadata_patch(metadata: &SessionMetadata) -> MetadataPatch {
         last_prompt: Some(metadata.last_prompt.clone()),
         cwd: Some(metadata.work_dir.clone()),
         ..Default::default()
+    }
+}
+
+/// [`full_metadata_patch`] for a LIVE session: the scope's metadata snapshot
+/// plus its `halted` flag.
+///
+/// The halt flag lives on [`SessionScope`]'s atomic (it is a gate, not a
+/// descriptor), so [`full_metadata_patch`] — a pure function of the metadata
+/// snapshot — never carries it. Every full-snapshot write of a live session
+/// (the `SessionMetaUpdated` write-through, the close flush, the materialize
+/// refresh) goes through THIS builder, so a snapshot write never reverts the
+/// row's halt flag to a stale value.
+pub fn session_metadata_patch(
+    metadata: &SessionMetadata,
+    session: &SessionScope,
+) -> MetadataPatch {
+    MetadataPatch {
+        halted: Some(session.is_halted()),
+        ..full_metadata_patch(metadata)
     }
 }
 
@@ -786,10 +811,8 @@ impl SessionManager {
                         continue;
                     }
                     let metadata = session.metadata().await;
-                    if let Err(error) = store
-                        .apply(&session_id, &workspace_id, full_metadata_patch(&metadata))
-                        .await
-                    {
+                    let patch = session_metadata_patch(&metadata, &session);
+                    if let Err(error) = store.apply(&session_id, &workspace_id, patch).await {
                         tracing::warn!(
                             session_id = %session_id,
                             %error,
@@ -1931,7 +1954,7 @@ impl SessionManager {
                 .apply(
                     session_id,
                     &self.metadata_workspace_id(),
-                    full_metadata_patch(&metadata),
+                    session_metadata_patch(&metadata, &session),
                 )
                 .await
             {
@@ -2203,7 +2226,7 @@ impl SessionManager {
             .apply(
                 session_id,
                 &self.metadata_workspace_id(),
-                full_metadata_patch(&metadata),
+                session_metadata_patch(&metadata, &session),
             )
             .await
         {

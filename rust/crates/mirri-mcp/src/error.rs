@@ -57,6 +57,19 @@ pub enum McpError {
     #[error("MCP server timeout")]
     Timeout,
 
+    /// The caller cancelled the operation while it was in flight
+    /// (turn-cancellation-and-halt chokepoint ①). A best-effort
+    /// `notifications/cancelled` carrying the abandoned request's id has
+    /// been attempted; the outcome is this variant regardless of whether the
+    /// notification reached the server or the server heeds it.
+    ///
+    /// Unit-shaped on purpose: the only reader of this variant is a caller
+    /// that settles the tool call with its own neutral wording (the wording
+    /// source is `mirri_core::tool_registry`), so a reason string here would
+    /// be dead text.
+    #[error("MCP call cancelled")]
+    Cancelled,
+
     /// The transport closed unexpectedly after a successful connection.
     #[error("MCP server disconnected")]
     Disconnected,

@@ -458,6 +458,7 @@ impl ForeignWorkspaceRouting {
                     cache_root_id: None,
                     custom: None,
                     last_used_at: None,
+                    halted: false,
                 },
                 SessionScopeConfig::default(),
             )

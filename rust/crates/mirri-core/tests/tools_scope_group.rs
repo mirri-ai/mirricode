@@ -97,9 +97,20 @@ async fn call_tool(
             }
         }
     };
-    let prepared = prepare_tool_call(valid, "turn-1", 0, &CancelToken::default(), &NoopHooks)
-        .await
-        .expect("prepare should not fail");
+    // `prepare_tool_call` takes `&ToolManager`; hand it a snapshot taken
+    // under a guard that closes before the await (the helper's contract: no
+    // lock held across an await point).
+    let tools_snapshot = tools.read().clone();
+    let prepared = prepare_tool_call(
+        valid,
+        "turn-1",
+        0,
+        &CancelToken::default(),
+        &NoopHooks,
+        &tools_snapshot,
+    )
+    .await
+    .expect("prepare should not fail");
     match prepared {
         mirri_core::PrepareResult::Ready(prepared) => {
             let ctx = ExecutableToolContext {
@@ -1923,8 +1934,8 @@ use mirri_core::tool::{
     ToolOutput, ToolResult,
 };
 use mirri_core::tool_registry::{
-    PendingToolTask, PreflightResult, ToolManager, ValidatorCache, preflight_tool_call,
-    run_tool_batch, schedule_and_execute,
+    CANCELLED_BY_USER_STOP_NOTE, PendingToolTask, PreflightResult, ToolManager, ValidatorCache,
+    preflight_tool_call, run_tool_batch, schedule_and_execute,
 };
 
 // ---------------------------------------------------------------------------
@@ -1969,7 +1980,8 @@ impl Tool for EchoTool {
             plan: ExecutionPlan {
                 accesses: vec![],
                 display: ToolInputDisplay::Generic {
-                    summary: text.clone(),
+                    summary: mirri_core::session::approval_payload::NonEmptyString::new(text.clone())
+                        .expect("test summary is non-empty"),
                 },
                 approval_rule: "Echo".to_string(),
                 stop_batch_after_this: false,
@@ -2828,6 +2840,7 @@ fn make_simple_task(
         execute: Box::new(move |_ctx| Box::pin(async move { ToolResult::success(result_text) })),
         ctx,
         stop_batch_after_this: false,
+        cancellation_class: mirri_core::CancellationClass::Generic,
     }
 }
 
@@ -3170,8 +3183,20 @@ async fn should_return_cancelled_error_when_cancelled_before_execution() {
 
     assert_eq!(results.len(), 1);
     assert!(results[0].1.is_error);
+    // A call the turn's stop prevented from starting settles through the
+    // confession factory: the not-started confession, carrying the
+    // interruption-source note (batch-3 must-test 1 — being a confession, it
+    // also bypasses the finalize hook).
+    assert_eq!(
+        results[0].1.note.as_deref(),
+        Some(CANCELLED_BY_USER_STOP_NOTE)
+    );
+    assert!(!results[0].1.stop_turn);
     match &results[0].1.output {
-        ToolOutput::Text(s) => assert!(s.contains("cancelled")),
+        ToolOutput::Text(s) => assert!(
+            s.to_lowercase().contains("not started") && s.contains("user"),
+            "the wording is the factory's not-started confession, got: {s}"
+        ),
         _ => panic!("expected text output"),
     }
 }
@@ -3612,7 +3637,11 @@ impl Tool for EchoTool {
             plan: ExecutionPlan {
                 accesses: Vec::new(),
                 display: ToolInputDisplay::Generic {
-                    summary: format!("Echo: {}", msg),
+                    summary: mirri_core::session::approval_payload::NonEmptyString::new(format!(
+                        "Echo: {}",
+                        msg,
+                    ))
+                    .expect("test summary is non-empty"),
                 },
                 approval_rule: "Echo".to_string(),
                 stop_batch_after_this: false,
@@ -3644,7 +3673,8 @@ impl Tool for ErrorTool {
             plan: ExecutionPlan {
                 accesses: Vec::new(),
                 display: ToolInputDisplay::Generic {
-                    summary: "ErrorTool".to_string(),
+                    summary: mirri_core::session::approval_payload::NonEmptyString::new("ErrorTool".to_string())
+                        .expect("test summary is non-empty"),
                 },
                 approval_rule: "ErrorTool".to_string(),
                 stop_batch_after_this: false,
@@ -3823,7 +3853,8 @@ fn should_approve_tool_when_permission_manager_in_yolo_mode() {
     let cancel = CancelToken::new();
     let args = serde_json::Value::Null;
     let display = ToolInputDisplay::Generic {
-        summary: "test".to_string(),
+        summary: mirri_core::session::approval_payload::NonEmptyString::new("test".to_string())
+            .expect("test summary is non-empty"),
     };
     let effective_rules = manager.effective_rules();
     let session_approvals = std::collections::HashSet::new();
@@ -3868,7 +3899,8 @@ fn should_deny_tool_when_deny_rule_matches() {
     let cancel = CancelToken::new();
     let args = serde_json::Value::Null;
     let display = ToolInputDisplay::Generic {
-        summary: "test".to_string(),
+        summary: mirri_core::session::approval_payload::NonEmptyString::new("test".to_string())
+            .expect("test summary is non-empty"),
     };
     let effective_rules = manager.effective_rules();
     let session_approvals = std::collections::HashSet::new();
@@ -3908,7 +3940,8 @@ fn should_approve_when_before_tool_call_in_headless_mode() {
     let cancel = CancelToken::new();
     let args = serde_json::Value::Null;
     let display = ToolInputDisplay::Generic {
-        summary: "test".to_string(),
+        summary: mirri_core::session::approval_payload::NonEmptyString::new("test".to_string())
+            .expect("test summary is non-empty"),
     };
     let effective_rules = manager.effective_rules();
     let session_approvals = std::collections::HashSet::new();
@@ -3949,7 +3982,8 @@ fn should_block_when_before_tool_call_in_non_headless_mode() {
     let cancel = CancelToken::new();
     let args = serde_json::Value::Null;
     let display = ToolInputDisplay::Generic {
-        summary: "test".to_string(),
+        summary: mirri_core::session::approval_payload::NonEmptyString::new("test".to_string())
+            .expect("test summary is non-empty"),
     };
     let effective_rules = manager.effective_rules();
     let session_approvals = std::collections::HashSet::new();
@@ -4027,7 +4061,8 @@ fn should_fire_permission_result_when_before_tool_call_approves_in_yolo_mode() {
     let cancel = CancelToken::new();
     let args = serde_json::Value::Null;
     let display = ToolInputDisplay::Generic {
-        summary: "test".to_string(),
+        summary: mirri_core::session::approval_payload::NonEmptyString::new("test".to_string())
+            .expect("test summary is non-empty"),
     };
     let effective_rules = manager.effective_rules();
     let session_approvals = std::collections::HashSet::new();
@@ -4091,7 +4126,8 @@ fn should_fire_permission_result_when_before_tool_call_rejects_with_deny_rule() 
     let cancel = CancelToken::new();
     let args = serde_json::Value::Null;
     let display = ToolInputDisplay::Generic {
-        summary: "test".to_string(),
+        summary: mirri_core::session::approval_payload::NonEmptyString::new("test".to_string())
+            .expect("test summary is non-empty"),
     };
     let effective_rules = manager.effective_rules();
     let session_approvals = std::collections::HashSet::new();
@@ -5257,7 +5293,8 @@ fn file_write_access(path: &str) -> ToolAccess {
 
 fn generic_display() -> ToolInputDisplay {
     ToolInputDisplay::Generic {
-        summary: "test".to_string(),
+        summary: mirri_core::session::approval_payload::NonEmptyString::new("test".to_string())
+            .expect("test summary is non-empty"),
     }
 }
 
@@ -5784,7 +5821,8 @@ fn origin_bundle() -> OriginCtxBundle {
         cancel: CancelToken::new(),
         args: serde_json::Value::Null,
         display: ToolInputDisplay::Generic {
-            summary: "Bash".to_string(),
+            summary: mirri_core::session::approval_payload::NonEmptyString::new("Bash".to_string())
+                .expect("test summary is non-empty"),
         },
         approvals: HashSet::new(),
     }
@@ -6939,6 +6977,8 @@ fn test_cancel() -> CancelToken {
 fn test_display() -> ToolInputDisplay {
     ToolInputDisplay::Command {
         command: "test-command".to_string(),
+        cwd: None,
+        danger: None,
     }
 }
 
