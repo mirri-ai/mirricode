@@ -38,6 +38,7 @@ function argValue(flag) {
 }
 const lockPath = argValue('--lock') ?? join(ROOT, 'rust', 'Cargo.lock');
 const denyPath = argValue('--deny') ?? join(ROOT, 'rust', 'deny.toml');
+const overflowPath = argValue('--overflow') ?? join(ROOT, 'rust', 'dup-ledger-overflow.toml');
 
 // Shrink-only ceiling over the ledger entry count (see rule 4). The current
 // ledger holds 39 entries (19 duplicate names; getrandom has three cohorts).
@@ -70,20 +71,21 @@ function duplicatePairs(packages) {
 }
 
 /**
- * Ledger entries from the `[bans]` `skip = [...]` array of deny.toml.
- * Entries must be inline tables shaped exactly like
+ * Ledger entries from a `skip = [...]` array: the `[bans]` one in deny.toml,
+ * or the file-level one in dup-ledger-overflow.toml. Entries must be inline
+ * tables shaped exactly like
  *   { name = "x", version = "0.1", reason = "…; revisit by 2027-06-30" },
  * Anything else inside the array is a parse error (loud, never silently
  * undercounted).
  */
-function parseSkipEntries(text) {
+function parseSkipEntries(text, label) {
   const section = /^\[bans\]$/m.test(text)
     ? text.slice(text.search(/^\[bans\]$/m), nextSectionStart(text, text.search(/^\[bans\]$/m)))
-    : '';
+    : text;
   const arrayStart = section.indexOf('skip = [');
-  if (arrayStart === -1) throw new Error('deny.toml: no `skip = [...]` array in [bans]');
+  if (arrayStart === -1) throw new Error(`${label}: no \`skip = [...]\` array`);
   const close = /\n\]/.exec(section.slice(arrayStart + 'skip = ['.length));
-  if (close === null) throw new Error('deny.toml: unterminated `skip` array in [bans]');
+  if (close === null) throw new Error(`${label}: unterminated \`skip\` array`);
   const arrayEnd = arrayStart + 'skip = ['.length + close.index;
   const body = section.slice(arrayStart + 'skip = ['.length, arrayEnd);
 
@@ -104,7 +106,7 @@ function parseSkipEntries(text) {
     .join('\n');
   if (leftover !== '') {
     throw new Error(
-      `deny.toml: unparseable content in [bans] skip array (entries must be { name = "…", version = "…", reason = "…" }):\n${leftover}`,
+      `${label}: unparseable content in skip array (entries must be { name = "…", version = "…", reason = "…" }):\n${leftover}`,
     );
   }
   return entries;
@@ -167,12 +169,17 @@ function cohortOf(version) {
 }
 
 const packages = parseLockPackages(readFileSync(lockPath, 'utf8'));
+// The ledger spans two files: deny.toml's skip (pairs `cargo deny` sees) plus
+// dup-ledger-overflow.toml (lock-level pairs its graph cannot reach). The
+// rules below run over the union — 1:1 lock coverage is the invariant.
 let entries;
 try {
-  entries = parseSkipEntries(readFileSync(denyPath, 'utf8'));
+  entries = parseSkipEntries(readFileSync(denyPath, 'utf8'), 'deny.toml').concat(
+    parseSkipEntries(readFileSync(overflowPath, 'utf8'), 'dup-ledger-overflow.toml'),
+  );
 } catch (err) {
   console.error(`  ${err.message}`);
-  console.error('\ncheck-dup-ledger: deny.toml parse error.');
+  console.error('\ncheck-dup-ledger: ledger parse error.');
   process.exit(1);
 }
 
@@ -184,7 +191,7 @@ if (problems.length > 0) {
   console.error(
     'The duplicate ledger is exact and shrink-only: one entry per duplicate (name, version) ' +
       'in Cargo.lock, each with a "revisit by" review date. See rust/deny.toml [bans] and ' +
-      'plan 2026-11-28-warning-debt-cleanup (B2).',
+      'plan 2026-11-28-warning-debt-cleanup (B2). The ledger spans rust/deny.toml [bans] +\n      rust/dup-ledger-overflow.toml.',
   );
   process.exit(1);
 }

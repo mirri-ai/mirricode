@@ -9,18 +9,23 @@ import { test } from 'node:test';
 const SCRIPT = join(import.meta.dirname, 'check-dup-ledger.mjs');
 
 /**
- * 用合成 Cargo.lock + deny.toml 黑盒跑门禁：不读真实仓库，
- * 命中/放行的判定全部落在脚本的规则上。
+ * 用合成 Cargo.lock + deny.toml + overflow 黑盒跑门禁：不读真实仓库，
+ * 命中/放行的判定全部落在脚本的规则上。overflow 恒传（默认空），
+ * 免得用例读到真实仓库的溢出台账。
  */
-function runGate({ lock, deny }) {
+function runGate({ lock, deny, overflow = 'skip = [\n]\n' }) {
   const dir = mkdtempSync(join(tmpdir(), 'dup-ledger-'));
   const lockPath = join(dir, 'Cargo.lock');
   const denyPath = join(dir, 'deny.toml');
+  const overflowPath = join(dir, 'dup-ledger-overflow.toml');
   writeFileSync(lockPath, lock);
   writeFileSync(denyPath, deny);
-  const res = spawnSync(process.execPath, [SCRIPT, '--lock', lockPath, '--deny', denyPath], {
-    encoding: 'utf8',
-  });
+  writeFileSync(overflowPath, overflow);
+  const res = spawnSync(
+    process.execPath,
+    [SCRIPT, '--lock', lockPath, '--deny', denyPath, '--overflow', overflowPath],
+    { encoding: 'utf8' },
+  );
   return { status: res.status, stdout: res.stdout ?? '', stderr: res.stderr ?? '' };
 }
 
@@ -133,4 +138,45 @@ test('should fail when the ledger grows past the shrink-only ceiling', () => {
   const r = runGate({ lock: lockText(groups), deny: denyText(entries) });
   assert.equal(r.status, 1);
   assert.match(r.stderr, /ledger grew: 50 entries > ceiling \d+/);
+});
+
+/** 合成溢出台账：与 denyText 同形状的 skip 数组，不带 [bans] 节。 */
+function overflowText(entries) {
+  const rows = entries
+    .map((e) => `  { name = "${e.name}", version = "${e.version}", reason = "${e.reason}" },`)
+    .join('\n');
+  return `skip = [\n${rows}\n]\n`;
+}
+
+test('should pass when a lock-only pair is covered by the overflow file', () => {
+  // 重复对只在 overflow 有记录、deny 为空（cargo-deny 图外的孤儿链形态）。
+  const groups = [
+    { name: 'dep', versions: ['1.0.0', '2.0.0'] },
+    { name: 'app', versions: ['1.0.0'] },
+  ];
+  const overflow = overflowText([
+    { name: 'dep', version: '1', reason: REVIEWED },
+    { name: 'dep', version: '2', reason: REVIEWED },
+  ]);
+  const r = runGate({ lock: lockText(groups), deny: denyText([]), overflow });
+  assert.equal(r.status, 0, r.stderr);
+});
+
+test('should fail when the same pair is recorded in both deny and the overflow file', () => {
+  // 双源重复记账 = 覆盖数不 1:1，必须炸（防止两层漂移出双重记录）。
+  const groups = [
+    { name: 'dep', versions: ['1.0.0', '2.0.0'] },
+    { name: 'app', versions: ['1.0.0'] },
+  ];
+  const entries = [
+    { name: 'dep', version: '1', reason: REVIEWED },
+    { name: 'dep', version: '2', reason: REVIEWED },
+  ];
+  const r = runGate({
+    lock: lockText(groups),
+    deny: denyText(entries),
+    overflow: overflowText(entries),
+  });
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /entry count 4 != duplicate pair count 2/);
 });

@@ -8,6 +8,8 @@
 # dependencies — vulnerabilities in test-only deps still matter for a
 # development tool that executes untrusted input in tests.
 all-features = true
+# Track the full Cargo.lock universe (check-dup-ledger's stricter scope): activate the optional HTTP/3 chain so its duplicate pairs (getrandom 0.2, windows-sys 0.52) land in this graph too.
+features = ["reqwest/http3"]
 
 # Advisory DB: https://github.com/rustsec/advisory-db
 [advisories]
@@ -68,10 +70,15 @@ allow = [
 #     entries and lower the ceiling in the same commit (lint-budget idiom).
 # Note: a brand-new major of an already-ledgered name is invisible to
 # cargo-deny (one unskipped version is not a duplicate) — the ratchet script
-# is the layer that rejects it. The ledger is keyed on Cargo.lock, which is
-# stricter than this graph (dev/build-edge-only pairs such as rand 0.10 or
-# getrandom 0.2 sit outside it), so cargo-deny may print `unnecessary-skip` /
-# `unmatched` warnings for those rows — expected, warning-level only.
+# is the layer that rejects it. The ledger is keyed on Cargo.lock and spans
+# two files: THIS skip array covers every pair `cargo deny`'s graph sees
+# (all targets + dev edges), and rust/dup-ledger-overflow.toml carries the
+# pairs that graph cannot reach at all (optional chains no build activates,
+# currently reqwest's http3 -> quinn -> ring). Splitting them keeps the
+# check warning-free: a skip row that cargo-deny never encounters is noise,
+# and a ledger row that lives only for the lock belongs where the lock
+# lives. Either way `check-dup-ledger.mjs` enforces 1:1 coverage over the
+# union.
 #
 # How to shrink: each entry records who pins the old side and what has to
 # happen for the pair to converge. The portable-pty chain (bitflags 1 /
@@ -79,6 +86,7 @@ allow = [
 # when PtyProvider replaced portable-pty (2026-11-28) — ten entries gone.
 # Everything left is upstream-held; converge when the named holder moves.
 multiple-versions = "deny"
+multiple-versions-include-dev = true
 skip = [
     # --- RustCrypto digest split: sha1 0.10 (axum / tungstenite) vs 0.11 (zip);
     # --- our own pins are unified on 0.11 (sha2 0.11) ------------------------
@@ -94,7 +102,6 @@ skip = [
     { name = "cpufeatures", version = "0.3", reason = "sha2 / sha1 0.11 chain; revisit by 2027-06-30" },
 
     # --- getrandom generations: 0.2 (ring) / 0.3 (ours + ahash) / 0.4 (rand) --
-    { name = "getrandom", version = "0.2", reason = "ring 0.17 (rustls chain); upstream; revisit by 2027-06-30" },
     { name = "getrandom", version = "0.3", reason = "ours (unified pins) + ahash / rand_core 0.9; revisit by 2027-06-30" },
     { name = "getrandom", version = "0.4", reason = "rand 0.10 / uuid / tempfile / zip chain; revisit by 2027-06-30" },
     { name = "r-efi", version = "5", reason = "getrandom 0.3 wasip2 chain; revisit by 2027-06-30" },
@@ -121,8 +128,6 @@ skip = [
     { name = "shlex", version = "2", reason = "cc 1.10; revisit by 2027-06-30" },
     { name = "syn", version = "2", reason = "bindgen / napi-derive / rust-embed-impl chain; revisit by 2027-06-30" },
     { name = "syn", version = "3", reason = "async-trait / clap_derive / jiff-static chain; revisit by 2027-06-30" },
-    { name = "windows-sys", version = "0.52", reason = "ring 0.17 chain; revisit by 2027-06-30" },
-    { name = "windows-sys", version = "0.61", reason = "mio / errno / notify / mirri-os; revisit by 2027-06-30" },
     { name = "bit-set", version = "0.8", reason = "fancy-regex 0.20 (jsonschema chain); revisit by 2027-06-30" },
     { name = "bit-set", version = "0.11", reason = "proptest 1.12 (dev); revisit by 2027-06-30" },
     { name = "bit-vec", version = "0.8", reason = "bit-set 0.8 chain; revisit by 2027-06-30" },
