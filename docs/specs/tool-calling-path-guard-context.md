@@ -1,6 +1,6 @@
 # 工具调用 · 命令匹配与路径守卫缺陷核查（Context）
 
-> 快照日期：2026-11-29 · 类型：context（现状盘点 + 缺陷实证）
+> 快照日期：2026-11-30 · 类型：context（现状盘点 + 缺陷实证）
 > 本文只盘点**当前状态**，不含已裁决决策（设计裁决见 [tools/path-guard-design.md](tools/path-guard-design.md)）。
 > 代码事实以 `rust/crates/` 当前工作区为准，全部 file:line 当场核实。
 
@@ -27,6 +27,8 @@
 | `bash -c 'rm -rf /'`、`eval "..."` | 段首词非 `rm`，`rm *` deny **绕过**；属动态执行形态——deny 不穿透，设计以询问兜底（US-PG5/PG-ADR-2） |
 | `(rm -rf x)`、`if true; then rm -rf x; fi`、`X=1 rm -rf x` | 段首词非 `rm`，`rm *` deny **全部绕过** | 剥除包装后命中（US-PG5） |
 | `xargs rm -rf x` | 段首词 `xargs`，deny 绕过 | 字面目标剥除后命中（US-PG5） |
+
+注：批次 A 落地后本表「当前行为」列即为历史快照。
 
 注：通配型 deny 规则（如 `Bash(*rm -rf*)` 命中任何提及该字样的单段文本）的"拦文本"行为是规则语义使然（用户写了包含匹配），不属拆段缺陷；引号感知拆段不改变该行为。
 

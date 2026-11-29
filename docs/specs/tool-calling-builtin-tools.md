@@ -1518,3 +1518,10 @@ Guidelines:
 - 跨工具机制：[tool-calling-architecture.md](tool-calling-architecture.md)
 - 代码定位与现状：[tool-calling-context.md](tool-calling-context.md) §1.8
 - 执行状态与开放项：[tool-calling-ROADMAP.md](tool-calling-ROADMAP.md)
+
+## 8. 决策记录（SDR）
+
+### SDR-010（2026-11-29）：拆段引号感知与受保护路径拼写收敛（随 path-guard 批次 A）
+
+- §2.1 Bash：命令判别为引号/转义/here-doc 感知的文本级匹配（引号内文本不产生独立命令段）；受保护目录判定覆盖 Windows 等价拼写与云重定向规范形，Windows 增系统类目（UAC 对应性待 Windows 环境实证）。
+- §0.5 路径守卫："不解析符号链接"表述以 [path-guard-design.md](tools/path-guard-design.md) US-PG3 裁决为准（批次 B 收敛）。
