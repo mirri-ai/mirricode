@@ -40,7 +40,7 @@
 | F-14 | 边界声明的未立项域汇总 | requirements §1 边界 | 本域边界指向的域文档未立项：background-tasks / execution-environment / skills / goal / plan / cron / hooks / media（approval 已由 F-8 跟踪）；各域立项后交叉复核。另：跨域术语「工具结果落盘/两级截断」为 glossary 登记候选（与 compaction 域同批） |
 | F-15 | ✅ 已落地（2026-09-12，rust `03c3ecb1`/`929983d9`） | context §7 增补 | 启用工具集稳定有序（字典序，初始与再启用一致）——公告（US6.2）跨重启稳定、provider 提示词缓存不失效；协作工具模式门控归属协作域 SDR-003（本域仅工具面索引） |
 | F-16 | 读图证据约定（L2，跨域登记自多模态输入域 SDR-003） | 多模态输入域 SDR-003 / requirements E8 | ReadMediaFile 工具说明追加行为约定：对含文字的图片（报错截图、日志、代码片段）应把决定性内容**逐字引用**进回复——证据在第一时间沉淀为文本，媒体退场（压缩文本化）后替代物完备。待落地；落地时更新 builtin-tools §ReadMediaFile 描述原文 |
-| F-17 | Bash 前台超时自动转后台（Rust 面）：`bashAutoBackgroundOnTimeout` 配置项接线 | architecture ADR-4 / builtin-tools §2.1 | 行为本体已裁决（ADR-4，2026-10-13，撤销 Rust 实现层既有杀灭行为，先落常开，含第二时限强制路径与交接并发互斥两项实现约束）；配置开关（杀灭逃生舱）与任务三件套不可用时的杀灭回退归本项，待后续批次接入 config 域 |
+| F-17 | Bash 前台超时自动转后台（Rust 面）：任务三件套不可用时的杀灭回退 | architecture ADR-4+ADR-4-R2 / builtin-tools §2.1 | 行为本体已裁决（ADR-4，2026-10-13，常开转后台）；**配置开关已裁决不提供**（2026-11-29，ADR-4-R2：常开即终态——`bashAutoBackgroundOnTimeout` 是死配置键（config 面已定义、执行链无消费者），删键移除配置谎言，不接线逃生舱）；余留：任务三件套不可用时的杀灭回退（超时仍直接杀灭）待落地 |
 | F-18 | 终端（TUI）工具级耗时呈现排期 | requirements US3.4+US3.8 / architecture ADR-7 | 数据裁决已定（ADR-7 服务端权威时间戳）；终端卡片呈现待排期，呈现语义与 web 端一致（US3.4 各端一致要求） |
 | F-19 | 工具耗时的参照系呈现（后续增强候选） | Echo 走查 E1（2026-11-02，synthetic hypothesis） | 绝对数字无"是否合理"参照（如该工具历史耗时、超时上限进度）；按 YAGNI 本期不做，待真实用户验证有需求再评估 |
 | F-20 | 审批等待期间的用户侧时长可见 | Echo 走查（2026-11-02 发现）/ 评审 M-2 暴露 | 审批卡片目前只有过期倒计时、无已等待时长；属 approval 域潜在需求，本域 ADR-7 已明确不计入工具等待，approval 域立项时评估 |

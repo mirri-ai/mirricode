@@ -257,6 +257,7 @@ flowchart LR
 5. **影响范围**：builtin-tools §2.1（规格本就如此，无文本变更）；Rust 前台执行路径的超时分支与后台续跑交接；转后台消息面（复用既有 moved-to-background 模板，附超时原因行）；Bash 工具的静态描述文案（现述"timed-out commands are killed"须同步为转后台语义，含三件套不可用时的杀灭回退分支）；配置开关 `bashAutoBackgroundOnTimeout` 的 Rust 面接线（杀灭开关）登记为 ROADMAP F-17——本裁决先落常开行为，配置面接入另批裁决。
 6. **已知偏差登记**：转后台后的任务 id 前缀，规格要求 `bash`，Rust 现行任务 id 形态与之不同——属既有偏差，是否对齐另行裁决，本 ADR 不隐含变更。
 7. **裁决关系**：`!` 用户命令通道的前台超时转后台（SHELL_FOREGROUND_TIMEOUT_SECS）是独立既定行为，与本裁决无耦合。Rust 内核域内部的 B7 系列编号（bash.rs 注释引用）属实现层标记，非本域裁决记录。
+- **修订记录（2026-11-29，ADR-4-R2，用户裁决）**：配置开关 `bashAutoBackgroundOnTimeout` **裁决不提供**——前台超时自动转后台常开即终态。理由：① 该行为没有"关掉它"的真实需求（转后台保住进度对所有用户是纯收益）；② 死配置键构成配置谎言——键已定义在 `[task]` 配置面（`config/mod.rs` TaskConfig + wire 往返）但执行链无任何消费者，用户改配置等于没改，比没有配置更糟；与其接线一个无人需要的逃生舱，不如删键恢复诚实（YAGNI）。配置键已从 `[task]` 配置面删除（TaskConfig 字段、wire 序列化/KNOWN_SECTION_KEYS、合并覆盖点），zh/en 配置参考表与 builtin-tools §2.1"可配置为杀灭"表述同步移除。**范围限定**：任务三件套不可用时的杀灭回退（本 ADR 决策第 2 条后半段）不在本修订范围，仍登记 F-17 开放。备选"接线开关 + 杀灭回退"被否决：为不存在的需求保留逃生舱，成本高于收益。
 
 ### ADR-5 Rust 面：Grep 能力升级——块状输出、多路径、排除过滤、默认收紧（2026-10-22 裁决，源自 [tools/grep-design.md](tools/grep-design.md) v1.1）
 
