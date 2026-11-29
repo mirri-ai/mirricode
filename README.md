@@ -120,9 +120,6 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the full contribution guide.
 - [Issues](https://github.com/mirri-ai/mirricode/issues)
 - For security vulnerabilities, see [SECURITY.md](SECURITY.md).
 
-## Acknowledgements
-
-The early terminal UI was built on top of [`pi-tui`](https://github.com/earendil-works/pi-mono/tree/main/packages/tui); we thank its authors for their valuable work.
 
 ## License
 
