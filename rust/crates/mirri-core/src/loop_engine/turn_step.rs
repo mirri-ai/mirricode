@@ -408,7 +408,7 @@ pub async fn execute_loop_step(deps: TurnStepDeps<'_>) -> EngineResult<StepResul
     .await
 }
 
-/// Parameter object for [`try_media_fallback`](fn@try_media_fallback) — one argument instead of 12.
+/// Parameter object for `try_media_fallback` — one argument instead of 12.
 struct MediaFallbackInputs<'a> {
     pub llm: &'a dyn Llm,
     pub _tools: &'a ToolManager,
@@ -562,7 +562,7 @@ enum FallbackLevel {
     Strict,
 }
 
-/// Parameter object for [`finalize_step`](fn@finalize_step) — one argument instead of 17.
+/// Parameter object for `finalize_step` — one argument instead of 17.
 struct FinalizeStepInputs<'a> {
     pub chat_result: ChatResult,
     pub step_id: String,

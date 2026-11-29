@@ -1398,7 +1398,7 @@ fn estimate_user_message_tokens(conv: &ConversationState, wire: usize) -> u64 {
     }
 }
 
-/// Parameter object for [`reconstruct_compacted_conversation`](fn@reconstruct_compacted_conversation) — one argument instead of 8.
+/// Parameter object for `reconstruct_compacted_conversation` — one argument instead of 8.
 struct ReconstructCompactedInputs<'a> {
     pub conv: &'a mut ConversationState,
     pub retained_tail_count: usize,

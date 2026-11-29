@@ -978,7 +978,7 @@ fn settle_parked_aborted(
     });
 }
 
-/// Parameter object for [`settle_attempt`](fn@settle_attempt) — one argument instead of 10.
+/// Parameter object for `settle_attempt` — one argument instead of 10.
 struct SettleAttemptInputs<'a> {
     pub done: AttemptDone,
     pub results: &'a mut [Option<SwarmRunResult>],

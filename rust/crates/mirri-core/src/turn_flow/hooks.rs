@@ -554,7 +554,7 @@ pub struct TurnFlowHooks {
     stop_hook_continuation_used: Arc<AtomicBool>,
 }
 
-/// Parameter object for [`new`](fn@new) — one argument instead of 16.
+/// Parameter object for `new` — one argument instead of 16.
 pub struct TurnFlowHooksParts {
     pub memory: Arc<Mutex<ContextMemory>>,
     pub compaction: Arc<Mutex<FullCompaction>>,

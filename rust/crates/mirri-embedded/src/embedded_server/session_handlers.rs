@@ -161,13 +161,13 @@ struct CronAddParams {
     interval: Option<mirri_core::cron::IntervalSpec>,
 }
 
-/// Parameter object for [`add_session_cron_task`](fn@add_session_cron_task) — one argument instead of 2.
+/// Parameter object for `add_session_cron_task` — one argument instead of 2.
 struct AddSessionCronTaskInputs<'a> {
     pub params: &'a CronAddParams,
     pub session_id: String,
 }
 
-/// Parameter object for [`add_workspace_cron_task`](fn@add_workspace_cron_task) — one argument instead of 2.
+/// Parameter object for `add_workspace_cron_task` — one argument instead of 2.
 struct AddWorkspaceCronTaskInputs<'a> {
     pub params: &'a CronAddParams,
     pub workspace_id: String,

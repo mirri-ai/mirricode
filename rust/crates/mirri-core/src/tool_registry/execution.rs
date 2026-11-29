@@ -350,7 +350,7 @@ pub async fn prepare_tool_call(
 // Execute + Finalize function
 // ---------------------------------------------------------------------------
 
-/// Parameter object for [`execute_tool_batch`](fn@execute_tool_batch) — one argument instead of 9.
+/// Parameter object for `execute_tool_batch` — one argument instead of 9.
 pub struct ExecuteToolBatchInputs<'a> {
     pub ready: Vec<PreparedToolCall>,
     pub blocked: Vec<BlockedToolCall>,
@@ -489,7 +489,7 @@ pub async fn execute_tool_batch(inputs: ExecuteToolBatchInputs<'_>) -> Vec<(Stri
     results
 }
 
-/// Parameter object for [`finalize_unless_confession`](fn@finalize_unless_confession) — one argument instead of 8.
+/// Parameter object for `finalize_unless_confession` — one argument instead of 8.
 struct FinalizeUnlessConfessionInputs<'a> {
     pub tool_call_id: String,
     pub tool_name: String,
@@ -528,7 +528,7 @@ async fn finalize_unless_confession(inputs: FinalizeUnlessConfessionInputs<'_>) 
     .await
 }
 
-/// Parameter object for [`finalize_result`](fn@finalize_result) — one argument instead of 8.
+/// Parameter object for `finalize_result` — one argument instead of 8.
 struct FinalizeResultInputs<'a> {
     pub tool_call_id: String,
     pub tool_name: String,
@@ -598,7 +598,7 @@ fn notify_dispatched(
     }
 }
 
-/// Parameter object for [`run_tool_batch`](fn@run_tool_batch) — one argument instead of 10.
+/// Parameter object for `run_tool_batch` — one argument instead of 10.
 pub struct RunToolBatchInputs<'a> {
     pub tool_calls: &'a [(String, String, String)],
     pub tools: &'a ToolManager,

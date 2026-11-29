@@ -261,7 +261,7 @@ impl Tool for PowerShellTool {
     }
 }
 
-/// Parameter object for [`run_foreground`](fn@run_foreground) — one argument instead of 10.
+/// Parameter object for `run_foreground` — one argument instead of 10.
 struct RunForegroundInputs {
     pub process: Arc<dyn DynOsProcess>,
     pub command: String,
@@ -345,7 +345,7 @@ async fn run_foreground(inputs: RunForegroundInputs) -> ToolResult {
     }
 }
 
-/// Parameter object for [`run_windows_shell`](fn@run_windows_shell) — one argument instead of 8.
+/// Parameter object for `run_windows_shell` — one argument instead of 8.
 #[cfg(windows)]
 struct RunWindowsShellInputs<'a> {
     pub process: Arc<dyn DynOsProcess>,

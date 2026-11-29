@@ -39,7 +39,7 @@ pub(crate) fn resolve_step_llm(llm_resolver: &dyn LlmResolver) -> EngineResult<A
     })
 }
 
-/// Parameter object for [`run_turn`](fn@run_turn) — one argument instead of 11.
+/// Parameter object for `run_turn` — one argument instead of 11.
 pub struct RunTurnInputs<'a> {
     pub config: RunTurnConfig,
     pub llm_resolver: &'a dyn LlmResolver,

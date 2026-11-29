@@ -133,7 +133,7 @@ pub struct AgentScope {
     base_system_prompt: RwLock<Option<String>>,
 }
 
-/// Parameter object for [`new`](fn@new) — one argument instead of 14.
+/// Parameter object for `new` — one argument instead of 14.
 pub struct AgentScopeParts {
     pub id: AgentId,
     pub config: AgentScopeConfig,

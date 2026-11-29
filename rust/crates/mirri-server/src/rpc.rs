@@ -4989,7 +4989,7 @@ impl From<mirri_transport::adapter::EngineError> for RpcError {
 // Transport registry
 // ===========================================================================
 
-/// Parameter object for [`build_transport_registry`](fn@build_transport_registry) — one argument instead of 8.
+/// Parameter object for `build_transport_registry` — one argument instead of 8.
 pub struct BuildTransportRegistryInputs {
     pub engine: Arc<dyn mirri_transport::adapter::EngineAdapter>,
     pub session_manager: Arc<SessionManager>,

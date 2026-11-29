@@ -34,7 +34,7 @@ pub fn derive_step_stop_reason(stop_reason: &StopReason, _has_tool_calls: bool) 
     }
 }
 
-/// Parameter object for [`execute_tool_calls`](fn@execute_tool_calls) — one argument instead of 10.
+/// Parameter object for `execute_tool_calls` — one argument instead of 10.
 pub struct ExecuteToolCallsInputs<'a> {
     pub tool_calls: &'a [LlmToolCall],
     pub tools: &'a ToolManager,

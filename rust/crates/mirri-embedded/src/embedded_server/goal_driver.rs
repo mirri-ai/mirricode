@@ -694,7 +694,7 @@ pub(super) fn reset_goal_chain_guards(states: &GoalChainStateMap, session_id: &s
     }
 }
 
-/// Parameter object for [`inject_goal_continuation_turn`](fn@inject_goal_continuation_turn) — one argument instead of 18.
+/// Parameter object for `inject_goal_continuation_turn` — one argument instead of 18.
 struct InjectGoalContinuationInputs<'a> {
     pub registry: &'a Arc<WorkspaceRegistry>,
     pub turn_flows: &'a TurnFlowMap,

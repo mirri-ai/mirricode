@@ -56,7 +56,7 @@
 | 3.7 | 告警债务：cargo-deny wildcard 91 条 | **已收口（2026-11-28，B1）✅**：19 个内部 crate 补 `publish = false`，新增 `rust/scripts/check-dep-versions.mjs`（内部 path 依赖必须目标不发布、外部依赖必须写死版本）并挂 gate/CI，`cargo deny` wildcard 91 → 0。计划 [plans/2026-11-28-warning-debt-cleanup.md](plans/2026-11-28-warning-debt-cleanup.md) |
 | 3.8 | 告警债务：重复 crate 28 个 | **已收口（2026-11-28，B2）✅**：自身 pin 全部收敛（sha2 0.11 / toml 1.2 / base64 0.23 / nix 0.31 / getrandom 0.3 + workspace 集中），`multiple-versions` 升 deny + 49 条 (name, cohort) 台账（reason + review 日期），`check-dup-ledger.mjs` 棘轮保证只减不增；余量全部为上游/portable-pty 链，收敛路径记在台账 reason 里。计划 [plans/2026-11-28-warning-debt-cleanup.md](plans/2026-11-28-warning-debt-cleanup.md) |
 | 3.9 | 告警债务：rustdoc 约 290 条 | **已收口（2026-11-28，B3）✅**：288 → 0（详见计划 §6），rustdoc 五类 lint 升 deny，gate 新增 `rust-doc`、CI 增 doc 步骤；改动仅限文档注释，零 API 变化 |
-| 3.10 | 抑制清单 156 处 | **已收口（2026-11-28，B4 三批）✅**：`await_holding_lock` 44 → 8（两种裁决按边界收口）、`dead_code` 40 → 15（13 删 + 命名约定 + 逐条裁决保留）、`too_many_arguments` 50 → 2（41 处参数对象化约 250 调用点、2 处过期删除、2 处带注记保留）；每处剩余抑制都携带裁决注记。计划 [plans/2026-11-28-warning-debt-cleanup.md](plans/2026-11-28-warning-debt-cleanup.md) B4 |
+| 3.10 | 抑制清单 156 处 | **已收口（2026-11-28，B4 三批）✅**：`await_holding_lock` 44 → 8（两种裁决按边界收口）、`dead_code` 40 → 6（删 + 命名约定 + 6 处裁决保留）、`too_many_arguments` 50 → 2（41 处参数对象化约 250 调用点、2 处过期删除、2 处带注记保留）；每处剩余抑制都携带裁决注记。计划 [plans/2026-11-28-warning-debt-cleanup.md](plans/2026-11-28-warning-debt-cleanup.md) B4 |
 | 3.11 | rustfmt 无门禁 | `cargo fmt --all --check` 现存 134 文件 / 809 处 diff；一次性格式化需独立批次与单独 commit，之后加 fmt 阶段 |
 
 ## 4. 功能遗留清单（真实 gap，实测确认）

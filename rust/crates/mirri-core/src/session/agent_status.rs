@@ -154,7 +154,7 @@ pub struct AgentStatusPublisher {
     swarm_mode: Arc<Mutex<SwarmModeService>>,
 }
 
-/// Parameter object for [`new`](fn@new) — one argument instead of 8.
+/// Parameter object for `new` — one argument instead of 8.
 pub struct AgentStatusPublisherParts {
     pub bus: Arc<EventBus>,
     pub agent_id: String,

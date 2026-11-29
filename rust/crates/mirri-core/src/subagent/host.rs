@@ -367,7 +367,7 @@ fn parse_thinking_effort(effort: &str) -> Option<ThinkingEffort> {
     serde_json::from_value(serde_json::Value::String(effort.to_string())).ok()
 }
 
-/// Parameter object for [`new`](fn@new) — one argument instead of 8.
+/// Parameter object for `new` — one argument instead of 8.
 pub struct SessionSubagentHostParts {
     pub session: Weak<SessionScope>,
     pub profile_manager: Arc<ProfileManager>,
@@ -2446,7 +2446,7 @@ enum DistillError {
     MaxTokens,
 }
 
-/// Parameter object for [`distill_summary`](fn@distill_summary) — one argument instead of 10.
+/// Parameter object for `distill_summary` — one argument instead of 10.
 struct DistillSummaryInputs<'a, 'b> {
     pub turn_flow: &'a mut tokio::sync::MutexGuard<'b, TurnFlow>,
     pub agent: &'a AgentScope,

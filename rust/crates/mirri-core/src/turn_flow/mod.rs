@@ -435,7 +435,7 @@ pub struct TurnFlow {
     approval_wait_hook: Option<ApprovalWaitHook>,
 }
 
-/// Parameter object for [`run_one_turn`](fn@run_one_turn) — one argument instead of 9.
+/// Parameter object for `run_one_turn` — one argument instead of 9.
 pub struct RunOneTurnInputs<'a> {
     pub prompt: Vec<ContentPart>,
     pub origin: PromptOrigin,
@@ -448,7 +448,7 @@ pub struct RunOneTurnInputs<'a> {
     pub with_skills: Option<Vec<crate::message::WithSkillsEntry>>,
 }
 
-/// Parameter object for [`run_one_turn_inner`](fn@run_one_turn_inner) — one argument instead of 9.
+/// Parameter object for `run_one_turn_inner` — one argument instead of 9.
 struct RunOneTurnInnerInputs<'a> {
     pub prompt: Option<Vec<ContentPart>>,
     pub origin: PromptOrigin,
@@ -461,7 +461,7 @@ struct RunOneTurnInnerInputs<'a> {
     pub with_skills: Option<Option<Vec<crate::message::WithSkillsEntry>>>,
 }
 
-/// Parameter object for [`run_step_loop`](fn@run_step_loop) — one argument instead of 10.
+/// Parameter object for `run_step_loop` — one argument instead of 10.
 struct StepLoopInputs<'a> {
     pub turn_id: u64,
     pub memory: Arc<Mutex<ContextMemory>>,

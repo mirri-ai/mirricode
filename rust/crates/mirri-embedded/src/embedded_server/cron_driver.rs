@@ -897,7 +897,7 @@ pub(super) async fn schedule_session_cron_pass(
     }
 }
 
-/// Parameter object for [`inject_and_clear_held`](fn@inject_and_clear_held) — one argument instead of 21.
+/// Parameter object for `inject_and_clear_held` — one argument instead of 21.
 struct InjectAndClearHeldInputs<'a> {
     pub registry: &'a Arc<WorkspaceRegistry>,
     pub turn_flows: &'a TurnFlowMap,
@@ -978,7 +978,7 @@ async fn inject_and_clear_held(inputs: InjectAndClearHeldInputs<'_>) {
     }
 }
 
-/// Parameter object for [`spawn_held_redelivery`](fn@spawn_held_redelivery) — one argument instead of 19.
+/// Parameter object for `spawn_held_redelivery` — one argument instead of 19.
 pub(crate) struct SpawnHeldRedeliveryInputs {
     pub registry: Arc<WorkspaceRegistry>,
     pub turn_flows: TurnFlowMap,
@@ -1170,7 +1170,7 @@ pub(crate) enum InjectedStatus {
     TurnFailed(String),
 }
 
-/// Parameter object for [`inject_cron_prompt`](fn@inject_cron_prompt) — one argument instead of 22.
+/// Parameter object for `inject_cron_prompt` — one argument instead of 22.
 pub(crate) struct InjectCronPromptInputs<'a> {
     pub registry: &'a Arc<WorkspaceRegistry>,
     pub turn_flows: &'a TurnFlowMap,
@@ -1258,7 +1258,7 @@ fn fire_reject_asks_for(
         .is_some_and(|task| task.permission_mode.is_none())
 }
 
-/// Parameter object for [`inject_cron_prompt_into_session`](fn@inject_cron_prompt_into_session) — one argument instead of 24.
+/// Parameter object for `inject_cron_prompt_into_session` — one argument instead of 24.
 pub(crate) struct InjectCronPromptIntoSessionInputs<'a> {
     pub registry: &'a Arc<WorkspaceRegistry>,
     pub session: Arc<mirri_core::SessionScope>,

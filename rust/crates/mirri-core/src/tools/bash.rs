@@ -586,7 +586,7 @@ async fn read_and_forward<R: tokio::io::AsyncRead + Unpin>(
     Ok(String::from_utf8(all)?)
 }
 
-/// Parameter object for [`run_shell_command`](fn@run_shell_command) — one argument instead of 8.
+/// Parameter object for `run_shell_command` — one argument instead of 8.
 struct RunShellCommandInputs<'a> {
     pub process: &'a dyn DynOsProcess,
     pub command: &'a str,
@@ -658,7 +658,7 @@ async fn run_shell_command(inputs: RunShellCommandInputs<'_>) -> anyhow::Result<
     }
 }
 
-/// Parameter object for [`run_external_command`](fn@run_external_command) — one argument instead of 9.
+/// Parameter object for `run_external_command` — one argument instead of 9.
 pub(crate) struct RunExternalCommandInputs<'a> {
     pub process: &'a dyn DynOsProcess,
     pub program: &'a str,
@@ -928,7 +928,7 @@ pub(crate) fn format_external_result(exit_code: i32, captured: String) -> ToolRe
 /// practically-unreachable instant, so the select arm simply never fires.
 const NO_DEADLINE: Duration = Duration::from_secs(60 * 60 * 24 * 365 * 100);
 
-/// Parameter object for [`run_foreground_tracked`](fn@run_foreground_tracked) — one argument instead of 13.
+/// Parameter object for `run_foreground_tracked` — one argument instead of 13.
 struct RunForegroundTrackedInputs {
     pub process: Arc<dyn DynOsProcess>,
     pub command: String,
@@ -1192,7 +1192,7 @@ async fn run_foreground_tracked(inputs: RunForegroundTrackedInputs) -> ToolResul
     }
 }
 
-/// Parameter object for [`hand_over_to_background`](fn@hand_over_to_background) — one argument instead of 8.
+/// Parameter object for `hand_over_to_background` — one argument instead of 8.
 struct HandOverToBackgroundInputs<'a> {
     pub child: Box<dyn DynChildProcess>,
     pub chunk_rx: mpsc::Receiver<ShellChunk>,
@@ -1405,7 +1405,7 @@ fn capture_fingerprint(child: &dyn DynChildProcess, tasks: &TaskManager, task_id
     );
 }
 
-/// Parameter object for [`start_background_command`](fn@start_background_command) — one argument instead of 10.
+/// Parameter object for `start_background_command` — one argument instead of 10.
 pub struct StartBackgroundCommandInputs {
     pub process: Arc<dyn DynOsProcess>,
     pub command: String,
@@ -1496,7 +1496,7 @@ pub async fn start_background_command(inputs: StartBackgroundCommandInputs) -> T
     }
 }
 
-/// Parameter object for [`run_bash_background`](fn@run_bash_background) — one argument instead of 8.
+/// Parameter object for `run_bash_background` — one argument instead of 8.
 struct RunBashBackgroundInputs<'a> {
     pub process: Arc<dyn DynOsProcess>,
     pub command: &'a str,

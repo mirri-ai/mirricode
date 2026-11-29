@@ -455,7 +455,7 @@ pub fn session_scope_config_from(server_config: &ServerConfig) -> SessionScopeCo
     }
 }
 
-/// Parameter object for [`create_session_inner`](fn@create_session_inner) — one argument instead of 6.
+/// Parameter object for `create_session_inner` — one argument instead of 6.
 struct CreateSessionInputs<'a> {
     pub session_id: SessionId,
     pub metadata: SessionMetadata,
@@ -1123,7 +1123,7 @@ impl SessionManager {
     }
 }
 
-/// Parameter object for [`land_fork_pipeline`](fn@land_fork_pipeline) — one argument instead of 5.
+/// Parameter object for `land_fork_pipeline` — one argument instead of 5.
 struct LandForkPipelineInputs<'a> {
     pub source_session: Arc<SessionScope>,
     pub source_agent: Arc<AgentScope>,

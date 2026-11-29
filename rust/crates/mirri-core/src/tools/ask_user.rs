@@ -381,7 +381,7 @@ async fn delivery_interrupt(
     }
 }
 
-/// Parameter object for [`deliver_question_with_reconnect`](fn@deliver_question_with_reconnect) — one argument instead of 8.
+/// Parameter object for `deliver_question_with_reconnect` — one argument instead of 8.
 struct DeliverQuestionInputs {
     pub callback_slot: ReverseRpcSlot,
     pub gate_rx: tokio::sync::oneshot::Receiver<String>,

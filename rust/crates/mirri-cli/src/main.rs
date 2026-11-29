@@ -132,7 +132,7 @@ async fn run(cli: Cli) -> Result<()> {
     Ok(())
 }
 
-/// Parameter object for [`serve`](fn@serve) — one argument instead of 10.
+/// Parameter object for `serve` — one argument instead of 10.
 struct ServeInputs<'a> {
     pub host: &'a str,
     pub port: u16,

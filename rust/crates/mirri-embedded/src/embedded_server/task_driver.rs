@@ -258,7 +258,7 @@ impl EmbeddedServer {
     }
 }
 
-/// Parameter object for [`deliver_due_notifications`](fn@deliver_due_notifications) — one argument instead of 19.
+/// Parameter object for `deliver_due_notifications` — one argument instead of 19.
 pub(super) struct DeliverDueNotificationsInputs<'a> {
     pub index: Option<Arc<SessionIndex>>,
     pub registry: &'a Arc<WorkspaceRegistry>,

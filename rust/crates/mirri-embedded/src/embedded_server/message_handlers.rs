@@ -280,7 +280,7 @@ fn turn_abort_guard_for(
     }))
 }
 
-/// Parameter object for [`run_engine_turn`](fn@run_engine_turn) — one argument instead of 25.
+/// Parameter object for `run_engine_turn` — one argument instead of 25.
 pub(super) struct RunEngineTurnInputs {
     pub flow_handle: Arc<std::sync::Mutex<TurnFlow>>,
     pub turn_origin: Option<mirri_core::permission::TurnOriginContext>,
@@ -584,7 +584,7 @@ struct StallTurnKey<'a> {
     wire_turn_id: &'a str,
 }
 
-/// Parameter object for [`run_turn_with_stall_deadline`](fn@run_turn_with_stall_deadline) — one argument instead of 7.
+/// Parameter object for `run_turn_with_stall_deadline` — one argument instead of 7.
 struct RunTurnWithStallDeadlineInputs<'a, T, F>
 where
     F: Future<Output = T>,
