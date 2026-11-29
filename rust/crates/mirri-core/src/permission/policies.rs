@@ -1078,6 +1078,36 @@ impl BashExecutionDirectoryAskPolicy {
     }
 }
 
+/// Fold a path spelling for matching: lowercase ASCII, `\` → `/`, and the
+/// MSYS drive form (`/c/x` → `c:/x`). Pure string work — deliberately not
+/// `normalize_for_comparison` (which only folds the drive letter and the
+/// verbatim prefix, and is Windows-gated at the semantic layer).
+pub(crate) fn fold_path_spelling(text: &str) -> String {
+    let mut s: String = text.chars().map(|c| if c == '\\' { '/' } else { c }).collect();
+    // MSYS drive form: "/c/..." -> "c:/...".
+    let bytes = s.as_bytes();
+    if bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b'/' {
+        s = format!("{}:/{}", (bytes[1] as char).to_ascii_lowercase(), &s[3..]);
+    }
+    s.to_ascii_lowercase()
+}
+
+/// The folded home spelling a folded path is anchored against: a drive-less
+/// path (`/users/me/desktop`) is compared against the home's form with its
+/// drive stripped (`c:/users/me` → `/users/me`), while a path carrying a
+/// drive must match the home's drive (US-PG2 b1 — the anchor-drive mirror).
+fn folded_home_anchor<'a>(folded_home: &'a str, folded_path: &str) -> &'a str {
+    if !folded_path.starts_with('/') {
+        return folded_home;
+    }
+    let bytes = folded_home.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        &folded_home[2..]
+    } else {
+        folded_home
+    }
+}
+
 impl BashExecutionDirectoryAskPolicy {
     /// Expand a `~`-rooted target against the wired OS home. `None` when
     /// `os_home` is unwired (the legacy skip) or the text is not
@@ -1092,44 +1122,124 @@ impl BashExecutionDirectoryAskPolicy {
         })
     }
 
-    /// Whether the given home-absolute path hits a protected category as
-    /// its first segment under the OS home — the `/Users/<name>/Desktop`
-    /// form written out in the command text (case-insensitive). Returns
-    /// the category directory in the category constant's own spelling
-    /// (the grant target — one grant covers the whole category, and the
-    /// recorded grant must not depend on the casing the command used).
-    fn protected_category_of(&self, path: &Path) -> Option<PathBuf> {
-        let home = self.os_home.as_deref()?;
-        let rest = path.strip_prefix(home).ok()?;
-        let head = rest.components().next()?.as_os_str().to_string_lossy();
+    /// The folded canonical spelling of each protected category's resolved
+    /// location, paired with the category dir in canonical spelling — the
+    /// shared Route 3 input. Computed once per command-text scan (up to 3
+    /// `canonicalize()` calls per scan, never per token).
+    fn folded_canonical_categories(&self) -> Vec<(String, PathBuf)> {
+        let Some(home) = self.os_home.as_deref() else {
+            return Vec::new();
+        };
         PROTECTED_HOME_CATEGORIES
             .iter()
-            .find(|category| head.eq_ignore_ascii_case(category))
-            .map(|category| home.join(category))
+            .filter_map(|category| {
+                let dir = home.join(category);
+                let canonical = dir.canonicalize().ok()?; // zero-io-allow: baseline Path IO, see F-T13-2
+                Some((fold_path_spelling(&canonical.to_string_lossy()), dir))
+            })
+            .collect()
     }
 
-    /// The string-level scan of the whole command text for protected
-    /// patterns as plain arguments (`cp a ~/Desktop/b`): the `~`-form
-    /// (`~/Desktop`, case-insensitive head) and the home-absolute expanded
-    /// form (`/Users/<name>/Desktop/...`). Only full path segments count
-    /// — a bare "Desktop" substring in prose must not hit. Returns the
-    /// expanded token (for the sandbox containment check) and the
-    /// category directory (the grant target).
+    /// Resolve the protected category for a home-anchored path. Three
+    /// routes: structural compare (exact spelling), folded compare
+    /// (equivalent spellings, drive-less forms included), and the
+    /// category's resolved form (cloud redirection, matched against the
+    /// precomputed `canonical_categories` — see
+    /// [`Self::folded_canonical_categories`]). Returns the category dir in
+    /// canonical spelling — the grant target must not depend on the casing
+    /// the command used.
+    fn resolve_protected_category(
+        &self,
+        path: &Path,
+        canonical_categories: &[(String, PathBuf)],
+    ) -> Option<PathBuf> {
+        let home = self.os_home.as_deref()?;
+        // Route 1: structural, exact spelling.
+        if let Ok(rest) = path.strip_prefix(home)
+            && let Some(head) = rest.components().next()
+        {
+            let head = head.as_os_str().to_string_lossy();
+            if let Some(category) = PROTECTED_HOME_CATEGORIES
+                .iter()
+                .find(|category| head.eq_ignore_ascii_case(category))
+            {
+                return Some(home.join(category));
+            }
+        }
+        // Route 2: folded compare for equivalent spellings. A drive-less
+        // spelling is compared against the home's form with its drive
+        // stripped; a spelling carrying a drive must match the home's
+        // drive (US-PG2 b1 anchor-drive mirror).
+        let folded_path = fold_path_spelling(&path.to_string_lossy());
+        let folded_home = fold_path_spelling(&home.to_string_lossy());
+        let anchor = folded_home_anchor(&folded_home, &folded_path);
+        if let Some(rest) = folded_path.strip_prefix(&format!("{anchor}/")) {
+            let head = rest.split('/').next()?;
+            if let Some(category) = PROTECTED_HOME_CATEGORIES
+                .iter()
+                .find(|category| head.eq_ignore_ascii_case(category))
+            {
+                return Some(home.join(category));
+            }
+        }
+        // Route 3: the category's resolved (redirected) location.
+        for (folded_canonical, dir) in canonical_categories {
+            if folded_path == *folded_canonical
+                || folded_path.starts_with(&format!("{folded_canonical}/"))
+            {
+                return Some(dir.clone());
+            }
+        }
+        None
+    }
+
+    /// [`Self::resolve_protected_category`] for callers without a
+    /// precomputed Route 3 input — computes the folded canonical category
+    /// forms itself (up to 3 `canonicalize()` calls).
+    fn protected_category_of(&self, path: &Path) -> Option<PathBuf> {
+        let canonical_categories = self.folded_canonical_categories();
+        self.resolve_protected_category(path, &canonical_categories)
+    }
+
+    /// String-level scan of the whole command text for protected patterns
+    /// as plain arguments (`cp a ~/Desktop/b`): the `~`-form, any
+    /// home-anchored equivalent spelling (folded compare, drive-less forms
+    /// included), and a plain spelling of a category's resolved
+    /// (redirected) location. Only full path segments count — a bare
+    /// "Desktop" substring in prose must not hit. Returns `(PathBuf,
+    /// PathBuf)`: the expanded token and the category dir as grant target.
     fn protected_hit_in_command_text(&self, command: &str) -> Option<(PathBuf, PathBuf)> {
         let home = self.os_home.as_deref()?;
-        let home_prefix = format!("{}/", home.display());
+        let folded_home = fold_path_spelling(&home.to_string_lossy());
+        // Route 3's resolved forms, computed once per scan (up to 3
+        // `canonicalize()` calls, never per token) — the entry filter needs
+        // them to let a redirected spelling through (US-PG2 b3).
+        let canonical_categories = self.folded_canonical_categories();
         for token in command.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`')) {
             if token.is_empty() || token == "~" {
                 continue; // bare `~` folds into the candidate-loop arm
             }
             let expanded = if let Some(rest) = token.strip_prefix("~/") {
                 home.join(rest)
-            } else if token.starts_with(&home_prefix) {
-                PathBuf::from(token)
             } else {
-                continue;
+                let folded_token = fold_path_spelling(token);
+                let anchor = folded_home_anchor(&folded_home, &folded_token);
+                let home_anchored = folded_token.starts_with(&format!("{anchor}/"));
+                // A plain spelling of a category's resolved (redirected)
+                // location is let through too — it resolves through
+                // Route 3. Segment-boundary prefix match only: `x/y`
+                // matches `x/y` or `x/y/...`, never `x/y2`.
+                let resolved_spelling = canonical_categories.iter().any(|(folded_canonical, _)| {
+                    folded_token == *folded_canonical
+                        || folded_token.starts_with(&format!("{folded_canonical}/"))
+                });
+                if !home_anchored && !resolved_spelling {
+                    continue;
+                }
+                PathBuf::from(token)
             };
-            if let Some(category) = self.protected_category_of(&expanded) {
+            if let Some(category) = self.resolve_protected_category(&expanded, &canonical_categories)
+            {
                 return Some((expanded, category));
             }
         }
@@ -3622,5 +3732,107 @@ mod tests {
                 "a granted category must not re-ask for '{cmd}', got {r:?}"
             );
         }
+    }
+
+    /// Given a home directory and its protected category spelled in any
+    /// equivalent form (native backslash, mixed, MSYS drive form,
+    /// case-folded), When the spelling is folded, Then all forms map to the
+    /// same folded spine (US-PG2). The matcher is pure string work, so the
+    /// matrix runs on every host.
+    #[test]
+    fn should_match_every_equivalent_spelling_when_folding_protected_paths() {
+        let cases = [
+            (r"C:\Users\me\Desktop", "c:/users/me/desktop"),
+            ("C:/Users/me/Desktop", "c:/users/me/desktop"),
+            (r"c:\users\me\desktop", "c:/users/me/desktop"),
+            (r"C:\Users\me\Desktop\x.txt", "c:/users/me/desktop/x.txt"),
+            ("/c/Users/me/Desktop", "c:/users/me/desktop"),
+        ];
+        for (spelling, expected) in cases {
+            assert_eq!(fold_path_spelling(spelling), expected, "spelling: {spelling}");
+        }
+    }
+
+    /// Given a command token naming the home-absolute expanded form with a
+    /// different separator/case than the OS home, When the protected scan
+    /// runs, Then it hits the category all the same (US-PG2).
+    #[test]
+    fn should_hit_the_protected_category_regardless_of_home_spelling_when_scanning() {
+        let (_home, policy, os_home) = home_fixture();
+        let home_folded = fold_path_spelling(&os_home.to_string_lossy());
+        // Synthesize a Windows-style spelling of <home>/Desktop: swapped
+        // separators and upper-case. The blanket `/`→`\` swap also turns a
+        // drive-less home's leading `/` into `\`, so on such hosts the
+        // token is a drive-relative Windows spelling (`\var\...\DESKTOP\x`,
+        // root of the current drive), not the same directory spelled
+        // differently — `fold_path_spelling` folds it back onto the same
+        // spine either way.
+        let equivalent = format!("{}/DESKTOP/x", home_folded).replace('/', "\\");
+        let hit = policy.protected_hit_in_command_text(&format!("cp a {equivalent}"));
+        assert!(hit.is_some(), "equivalent spelling must hit: {equivalent}");
+    }
+
+    /// Given the home-absolute expanded form whose case differs from the
+    /// OS home, When the category is resolved, Then the canonical category
+    /// spelling (not the command's casing) is returned as the grant target
+    /// (US-PG2 grant-equivalence).
+    #[test]
+    fn should_return_the_canonical_category_spelling_when_resolving_a_hit() {
+        let (_home, policy, os_home) = home_fixture();
+        let hit = policy.protected_hit_in_command_text("cp a ~/desktop/x");
+        let (_, category) = hit.expect("case-folded head must hit");
+        assert_eq!(category, os_home.join("Desktop"));
+    }
+
+    /// Given the home's `Desktop` redirected outside the home (a symlink
+    /// to a second tempdir) and a command spelling that resolved location
+    /// as a plain argument, When the protected scan runs, Then it hits and
+    /// carries the home category dir as the grant target — the scan's
+    /// entry filter admits resolved-location spellings (US-PG2 b3).
+    #[cfg(unix)]
+    #[test]
+    fn should_hit_the_protected_category_when_the_command_spells_the_redirected_location() {
+        let root = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), home.path().join("Desktop")).unwrap();
+        let policy = BashExecutionDirectoryAskPolicy::new(
+            Some(Arc::new(WorkspacePaths::new(root.path().into()))),
+            Some(Arc::new(home.path().to_path_buf())),
+        );
+        // Spell the location's resolved (canonical) form — the same
+        // spelling Route 3 matches against (on macOS this is the
+        // `/private/var/...` alias form of the tempdir).
+        let resolved = outside.path().canonicalize().unwrap();
+        let cmd = format!("cp x {}/y", resolved.display());
+        let (expanded, category) = policy
+            .protected_hit_in_command_text(&cmd)
+            .expect("a redirected-location spelling must hit");
+        assert_eq!(
+            category,
+            home.path().join("Desktop"),
+            "the grant target is the home category, not the redirect"
+        );
+        assert_eq!(expanded, PathBuf::from(format!("{}/y", resolved.display())));
+    }
+
+    /// Given a home carrying a drive (`C:\Users\me`) and command tokens in
+    /// the drive-less equivalent spellings (`\Users\me\Desktop\x`,
+    /// `/Users/me/Desktop/x`), When the protected scan runs, Then both hit
+    /// with the category as grant target, while a token whose drive
+    /// mismatches the home's (`D:\Users\me\Desktop`) does not (US-PG2 b1
+    /// anchor-drive mirror).
+    #[test]
+    fn should_hit_a_drive_less_home_spelling_but_not_a_mismatched_drive_when_scanning() {
+        let os_home: Arc<PathBuf> = Arc::new(PathBuf::from(r"C:\Users\me"));
+        let policy = BashExecutionDirectoryAskPolicy::new(None, Some(Arc::clone(&os_home)));
+        for token in [r"\Users\me\Desktop\x", "/Users/me/Desktop/x"] {
+            let (_, category) = policy
+                .protected_hit_in_command_text(&format!("cp a {token}"))
+                .unwrap_or_else(|| panic!("drive-less spelling must hit: {token}"));
+            assert_eq!(category, os_home.join("Desktop"), "grant target for {token}");
+        }
+        let hit = policy.protected_hit_in_command_text(r"cp a D:\Users\me\Desktop");
+        assert!(hit.is_none(), "a mismatched drive must not hit, got {hit:?}");
     }
 }
