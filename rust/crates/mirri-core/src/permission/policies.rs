@@ -1016,6 +1016,17 @@ const BOUNDARY_TOOLS: &[&str] = &["Read", "Write", "Edit", "Glob", "Grep", "Read
 /// conservative unclassified-`~` ask rather than this (stronger) list.
 pub const PROTECTED_HOME_CATEGORIES: &[&str] = &["Desktop", "Documents", "Downloads"];
 
+/// Windows protected system categories (US-PG2 / PG-ADR-8): touching these
+/// can trigger a UAC elevation prompt, the Windows counterpart of the
+/// macOS TCC story. Matched as folded absolute prefixes with a wildcard
+/// drive segment (`?`), so the table itself stays platform-neutral and
+/// cross-platform testable.
+pub const PROTECTED_SYSTEM_CATEGORIES: &[&str] = &[
+    "?/windows/system32",
+    "?/program files",
+    "?/program files (x86)",
+];
+
 /// The user-facing ask reason when a command touches a protected
 /// home directory (English, matching the sentence-form reasons of the
 /// sibling policies in this file).
@@ -1106,6 +1117,48 @@ fn folded_home_anchor<'a>(folded_home: &'a str, folded_path: &str) -> &'a str {
     } else {
         folded_home
     }
+}
+
+/// String-level scan for Windows protected system categories: every
+/// quote-aware shell token is folded and matched against the
+/// wildcard-drive prefixes. Returns `(expanded token, category)` — the
+/// matched token as the touched target and the folded category as the
+/// grant-target shape.
+fn protected_system_hit_in_text(command: &str) -> Option<(PathBuf, PathBuf)> {
+    use super::command_facet::shell_tokens;
+    // Quote-aware tokenization: a spaced category (`Program Files`) is a
+    // single token only when the shell spelling quotes it.
+    for token in shell_tokens(command) {
+        if token.is_empty() {
+            continue;
+        }
+        let folded = fold_path_spelling(&token);
+        // The wildcard `?` stands for the drive segment of a folded
+        // absolute form ("c:/windows/system32") — a drive-less or
+        // non-drive first segment never matches.
+        let Some((drive, tail)) = folded.split_once('/') else {
+            continue;
+        };
+        if !drive.ends_with(':') {
+            continue;
+        }
+        for category in PROTECTED_SYSTEM_CATEGORIES {
+            // Strip the "?/" wildcard prefix; an entry without it is a
+            // table bug — skip it rather than silently truncating.
+            let Some(expected) = category.strip_prefix("?/") else {
+                continue;
+            };
+            // Segment-boundary match: the category itself or a path under
+            // it, never a longer sibling segment ("system32x").
+            if tail == expected || tail.starts_with(&format!("{expected}/")) {
+                return Some((
+                    PathBuf::from(token),
+                    PathBuf::from(format!("{drive}/{expected}")),
+                ));
+            }
+        }
+    }
+    None
 }
 
 impl BashExecutionDirectoryAskPolicy {
@@ -1205,8 +1258,10 @@ impl BashExecutionDirectoryAskPolicy {
     /// as plain arguments (`cp a ~/Desktop/b`): the `~`-form, any
     /// home-anchored equivalent spelling (folded compare, drive-less forms
     /// included), and a plain spelling of a category's resolved
-    /// (redirected) location. Only full path segments count — a bare
-    /// "Desktop" substring in prose must not hit. Returns `(PathBuf,
+    /// (redirected) location. When the home-category scan misses, a second
+    /// pass matches Windows system categories
+    /// ([`protected_system_hit_in_text`]). Only full path segments count —
+    /// a bare "Desktop" substring in prose must not hit. Returns `(PathBuf,
     /// PathBuf)`: the expanded token and the category dir as grant target.
     fn protected_hit_in_command_text(&self, command: &str) -> Option<(PathBuf, PathBuf)> {
         let home = self.os_home.as_deref()?;
@@ -1243,7 +1298,11 @@ impl BashExecutionDirectoryAskPolicy {
                 return Some((expanded, category));
             }
         }
-        None
+        // Windows system categories (US-PG2 b2): second pass when the
+        // home-category scan missed — a wildcard-drive absolute prefix
+        // match carrying the same (expanded token, category) shape, with
+        // the folded category as the grant target.
+        protected_system_hit_in_text(command)
     }
 }
 
@@ -1363,10 +1422,12 @@ impl PermissionPolicy for BashExecutionDirectoryAskPolicy {
         }
         // US-BH11: the command text is also scanned as a whole — a
         // protected home directory appearing as a plain argument (`cp a
-        // ~/Desktop/b`) must hit, not only cwd/cd segments. The scan only
-        // counts full path segments (see `protected_hit_in_command_text`)
-        // so prose mentions of "Desktop" never hit. A hit inside the
-        // sandbox (a granted category) does not ask.
+        // ~/Desktop/b`) or a Windows system category (`cp a
+        // C:\Windows\System32\x`) must hit, not only cwd/cd segments. The
+        // scan only counts full path segments (see
+        // `protected_hit_in_command_text`) so prose mentions of "Desktop"
+        // never hit. A hit inside the sandbox (a granted category) does
+        // not ask.
         if let Some(command) = ctx.command_text
             && let Some((expanded, category)) = self.protected_hit_in_command_text(command)
             && !matches!(
@@ -3834,5 +3895,88 @@ mod tests {
         }
         let hit = policy.protected_hit_in_command_text(r"cp a D:\Users\me\Desktop");
         assert!(hit.is_none(), "a mismatched drive must not hit, got {hit:?}");
+    }
+
+    /// Given a Windows protected system category (System32 / Program
+    /// Files), When a command touches it in any equivalent spelling, Then
+    /// the protected hit fires with the category as grant target (US-PG2;
+    /// UAC correspondence verified on Windows hosts later per PG-ADR-8).
+    #[test]
+    fn should_hit_the_windows_system_categories_when_scanning() {
+        for (spelling, category) in [
+            (
+                r"C:\Windows\System32\drivers\etc\hosts",
+                "c:/windows/system32",
+            ),
+            ("C:/Windows/System32/x", "c:/windows/system32"),
+            ("/c/Windows/System32/x", "c:/windows/system32"),
+            (r"c:\program files\app\x", "c:/program files"),
+        ] {
+            // Quoted: a spaced category (`Program Files`) only reaches the
+            // scanner as one token when the shell spelling quotes it —
+            // quote-aware tokenization strips the quotes back off.
+            let hit = protected_system_hit_in_text(&format!("cp a \"{spelling}\""));
+            let (expanded, grant) =
+                hit.unwrap_or_else(|| panic!("system category must hit: {spelling}"));
+            assert_eq!(
+                expanded,
+                PathBuf::from(spelling),
+                "the touched token survives as the expanded target for {spelling}"
+            );
+            assert_eq!(
+                grant,
+                PathBuf::from(category),
+                "grant target for {spelling}"
+            );
+        }
+        // Bare unquoted spelling (no spaces): the most common shell form
+        // reaches the scanner as a single plain whitespace token.
+        let (bare, bare_grant) = protected_system_hit_in_text(r"cp a C:\Windows\System32\x")
+            .expect("the bare unquoted spelling must hit");
+        assert_eq!(bare, PathBuf::from(r"C:\Windows\System32\x"));
+        assert_eq!(bare_grant, PathBuf::from("c:/windows/system32"));
+        // Segment-boundary: the bare category matches, a longer sibling
+        // segment never does.
+        let (_, exact_grant) = protected_system_hit_in_text(r#"cp a "C:\Windows\System32""#)
+            .expect("the bare category must hit");
+        assert_eq!(exact_grant, PathBuf::from("c:/windows/system32"));
+        assert!(
+            protected_system_hit_in_text(r#"cp a "c:\windows\system32x""#).is_none(),
+            "a longer sibling segment must not hit"
+        );
+        assert!(protected_system_hit_in_text("cp a /usr/share/doc/x").is_none());
+    }
+
+    /// Given a command whose plain argument spells a Windows system
+    /// category, When the protected scan runs through the policy's
+    /// command-text entry, Then the hit fires with the system category as
+    /// grant target; and when the same command also touches a home
+    /// category, the home hit wins — the system scan is only the second
+    /// pass (US-PG2 b2).
+    #[test]
+    fn should_hit_a_system_category_spelling_in_the_command_text_with_the_home_hit_taking_precedence()
+    {
+        let (_home, policy, os_home) = home_fixture();
+        let (expanded, grant) = policy
+            .protected_hit_in_command_text(r#"cp a "C:\Windows\System32\x""#)
+            .expect("a system-category spelling must hit through the command-text scan");
+        assert_eq!(expanded, PathBuf::from(r"C:\Windows\System32\x"));
+        assert_eq!(grant, PathBuf::from("c:/windows/system32"));
+        // Home precedence: a command carrying both a home category and a
+        // system category returns the home one whichever comes first in
+        // the text — the system pass only runs when the home pass missed.
+        for cmd in [
+            r#"cp a ~/desktop/x "C:\Windows\System32\x""#,
+            r#"cp a "C:\Windows\System32\x" ~/desktop/x"#,
+        ] {
+            let (_, category) = policy
+                .protected_hit_in_command_text(cmd)
+                .expect("the home category must hit");
+            assert_eq!(
+                category,
+                os_home.join("Desktop"),
+                "the home hit must take precedence for {cmd}"
+            );
+        }
     }
 }

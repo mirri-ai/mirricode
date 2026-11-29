@@ -360,7 +360,7 @@ pub fn command_matches_pattern(command: &str, pattern: &str) -> bool {
 /// Quote-aware whitespace tokenization with outer quotes stripped.
 /// An unterminated quote keeps the remainder as one token (conservative:
 /// the caller's metacharacter screen still declines expansions).
-fn shell_tokens(segment: &str) -> Vec<String> {
+pub(crate) fn shell_tokens(segment: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut cur = String::new();
     let mut quote: Option<char> = None;
