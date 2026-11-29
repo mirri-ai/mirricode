@@ -10,7 +10,7 @@
 //!   join the registry with the M3 embedded migration).
 //! - **Server** — the serve wire of `mirri-server` (transport registry in
 //!   `mirri-server::rpc::build_transport_registry` behind the
-//!   [`EngineAdapter`](mirri_transport::adapter::EngineAdapter) seam;
+//!   `EngineAdapter` seam;
 //!   58 methods).
 //! - **Both** — the intersection (35 as of M5-3b: the M1.2-a 34 = the
 //!   M1.1 31 + the three rows that gained the server side via rename

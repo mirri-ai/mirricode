@@ -234,16 +234,16 @@ pub fn apply_with_limits(
                 (*retained_tail_count, *kept_head_user_message_count)
             {
                 // Branch 1 — rust-native record (ADR-005): unchanged.
-                reconstruct_compacted_conversation(
-                    &mut state.conversation,
-                    tail_count as usize,
-                    head_count as usize,
-                    elision_message.as_ref(),
-                    summary_text,
-                    replay_limits,
-                    *first_replaced_entry_seq,
-                    *last_replaced_entry_seq,
-                );
+                reconstruct_compacted_conversation(ReconstructCompactedInputs {
+        conv: &mut state.conversation,
+        retained_tail_count: tail_count as usize,
+        kept_head_user_message_count: head_count as usize,
+        elision_message: elision_message.as_ref(),
+        summary_text,
+        replay_limits,
+        first_replaced_entry_seq: *first_replaced_entry_seq,
+        last_replaced_entry_seq: *last_replaced_entry_seq,
+    });
             } else if retained_tail_count.is_some() {
                 // A rust record missing its head count never occurs live;
                 // the pre-Task-7 fallback holds for the torn shape.
@@ -1398,6 +1398,18 @@ fn estimate_user_message_tokens(conv: &ConversationState, wire: usize) -> u64 {
     }
 }
 
+/// Parameter object for `reconstruct_compacted_conversation` — one argument instead of 8.
+struct ReconstructCompactedInputs<'a> {
+    pub conv: &'a mut ConversationState,
+    pub retained_tail_count: usize,
+    pub kept_head_user_message_count: usize,
+    pub elision_message: Option<&'a serde_json::Value>,
+    pub summary_text: &'a str,
+    pub replay_limits: Option<ReplayLimits>,
+    pub first_replaced_entry_seq: Option<u64>,
+    pub last_replaced_entry_seq: Option<u64>,
+}
+
 /// Rebuild the conversation as `[head user essence][elision?][summary]
 /// [retained tail]` (ADR-005). The counts come from the live apply, which
 /// knows the exact memory-slot split; the timeline's slot coordinates are
@@ -1433,17 +1445,8 @@ fn estimate_user_message_tokens(conv: &ConversationState, wire: usize) -> u64 {
 /// is the shape the round-trip gate pins. Multi-undo or arbitrary-cut
 /// fidelity would need per-undo records (each carrying its own consumed
 /// numbers) — the escape hatch ADR-007's record shape deliberately defers.
-#[allow(clippy::too_many_arguments)]
-fn reconstruct_compacted_conversation(
-    conv: &mut ConversationState,
-    retained_tail_count: usize,
-    kept_head_user_message_count: usize,
-    elision_message: Option<&serde_json::Value>,
-    summary_text: &str,
-    replay_limits: Option<ReplayLimits>,
-    first_replaced_entry_seq: Option<u64>,
-    last_replaced_entry_seq: Option<u64>,
-) {
+fn reconstruct_compacted_conversation(inputs: ReconstructCompactedInputs<'_>) {
+    let ReconstructCompactedInputs { conv, retained_tail_count, kept_head_user_message_count, elision_message, summary_text, replay_limits, first_replaced_entry_seq, last_replaced_entry_seq } = inputs;
     let legacy_clear = |conv: &mut ConversationState| {
         conv.messages.clear();
         conv.loop_events.clear();

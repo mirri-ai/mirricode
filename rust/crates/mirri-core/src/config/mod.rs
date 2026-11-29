@@ -523,14 +523,14 @@ pub struct SubagentConfig {
     /// The nesting depth ceiling for subagent dispatch (B4 T5 / SDR-B4-03):
     /// a child may spawn grandchildren up to this depth (the main agent is
     /// depth 1). `0` means unlimited; absent keeps the default of
-    /// [`DEFAULT_MAX_NESTING_DEPTH`]. Wired through
+    /// [`DEFAULT_MAX_NESTING_DEPTH`](crate::subagent::host::DEFAULT_MAX_NESTING_DEPTH). Wired through
     /// `session_scope_config_from` so the refusal message's knob is real.
     #[serde(default, alias = "maxNestingDepth", alias = "max_nesting_depth")]
     pub max_nesting_depth: Option<u32>,
     /// The per-call item cap for `AgentSwarm` (SDR-012): a single swarm
     /// dispatches at most this many members. `0` means unlimited (mirrors
     /// `maxNestingDepth`); absent keeps the default of
-    /// [`DEFAULT_MAX_SWARM_ITEMS`] (3). Wired through
+    /// [`DEFAULT_MAX_SWARM_ITEMS`](crate::subagent::host::DEFAULT_MAX_SWARM_ITEMS) (3). Wired through
     /// `session_scope_config_from` and overridable per call by the
     /// `MIRRI_AGENT_SWARM_MAX_ITEMS` env (env > config file > default).
     #[serde(default, alias = "maxSwarmItems", alias = "max_swarm_items")]
@@ -996,7 +996,7 @@ impl ServerConfig {
 
     /// The resolved subagent nesting ceiling (B4 T5 / SDR-B4-03): the
     /// `[subagent]` `maxNestingDepth` when set, else the default of
-    /// [`DEFAULT_MAX_NESTING_DEPTH`] (5). `0` means unlimited.
+    /// [`DEFAULT_MAX_NESTING_DEPTH`](crate::subagent::host::DEFAULT_MAX_NESTING_DEPTH) (5). `0` means unlimited.
     pub fn resolve_subagent_max_nesting_depth(&self) -> u32 {
         self.subagent
             .as_ref()
@@ -1006,7 +1006,7 @@ impl ServerConfig {
 
     /// The resolved `AgentSwarm` per-call item cap (SDR-012): the
     /// `[subagent]` `maxSwarmItems` when set, else the default of
-    /// [`DEFAULT_MAX_SWARM_ITEMS`] (3). `0` means unlimited. The
+    /// [`DEFAULT_MAX_SWARM_ITEMS`](crate::subagent::host::DEFAULT_MAX_SWARM_ITEMS) (3). `0` means unlimited. The
     /// `MIRRI_AGENT_SWARM_MAX_ITEMS` env override is resolved at call time
     /// by the tool itself (it wins over this value when set).
     pub fn resolve_subagent_max_swarm_items(&self) -> u32 {

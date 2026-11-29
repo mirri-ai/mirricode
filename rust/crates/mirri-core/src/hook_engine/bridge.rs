@@ -23,7 +23,7 @@
 //! point — none of which the stateless bridge has. Tool-input rewriting is
 //! likewise NOT an external hook event here: the `PreToolUse` `updatedInput`
 //! output is the single external rewrite channel (TS parity), and
-//! [`LoopHooks::rewrite_tool_input`](crate::hooks::LoopHooks::rewrite_tool_input)
+//! [`LoopHooks::rewrite_tool_input`]
 //! remains a host-injection seam only.
 
 use std::collections::HashMap;

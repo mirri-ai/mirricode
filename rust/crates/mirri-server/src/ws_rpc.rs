@@ -16,7 +16,7 @@
 //!     "params":{"serverId":"...","version":"...","heartbeatMs":15000,
 //!               "maxEventBufferSize":256,"capabilities":{"eventBatching":true}}}
 //!    ```
-//! 2. Client → server, within [`HANDSHAKE_TIMEOUT`] or the connection is
+//! 2. Client → server, within `HANDSHAKE_TIMEOUT` or the connection is
 //!    dropped: a `client_hello` **request** carrying `clientId` and the
 //!    client's capabilities (`reverseRpc` whitelist).
 //! 3. Server → client: `client_hello` accepted (`{"accepted": true}`) — the
@@ -41,14 +41,14 @@
 //!   (`terminal_attach` / `terminal_input` / `terminal_resize` /
 //!   `terminal_detach` / `terminal_close`) are connection-local too — they
 //!   address per-connection attach state on the session's PTY
-//!   [`TerminalPool`](mirri_core::terminal_pool::TerminalPool). Attached
+//!   [`TerminalPool`]. Attached
 //!   terminals stream their output back as `terminal_output` /
 //!   `terminal_exit` notifications (snake_case payload, the v1 multiplexed
 //!   endpoint's frame shapes).
 //! - **Events**: subscribing to a session attaches this connection to the
 //!   session's [`SessionEventChannel`]. The channel's log task stamps every
 //!   durable [`SessionEvent`] with a per-session `{seq, epoch}` cursor
-//!   (in-memory ring buffer, [`EVENT_LOG_CAPACITY`]), then the connection's
+//!   (in-memory ring buffer, `EVENT_LOG_CAPACITY`), then the connection's
 //!   forwarder relays it through mirri-core's shared event projection
 //!   ([`event_projection::event_notification`]) as an `event.<type>`
 //!   notification with a flat `params` envelope (`sessionId`, `timestamp`,
@@ -57,12 +57,12 @@
 //!   from the ring buffer; a cursor whose `epoch` no longer matches gets no
 //!   replay (resync).
 //! - **Batching**: consecutive pending notifications are coalesced into one
-//!   array frame (≤ [`MAX_BATCH_SIZE`] members), the `eventBatching`
+//!   array frame (≤ `MAX_BATCH_SIZE` members), the `eventBatching`
 //!   capability advertised in `server_hello`.
 //! - **Reverse RPC**: the server may send requests with incrementing integer
 //!   ids; incoming responses resolve the matching pending one-shot
-//!   ([`ReverseRpcState`]). The engine initiates reverse RPC through
-//!   [`WsReverseRpcCallback`], which is stored on the session's artifacts
+//!   (`ReverseRpcState`). The engine initiates reverse RPC through
+//!   `WsReverseRpcCallback`, which is stored on the session's artifacts
 //!   when a client subscribes (`approval.ask` / `question.ask` wiring).
 //! - **Heartbeat**: every [`ServerState::heartbeat_interval`] the server
 //!   sends a `ping` notification with a fresh `nonce`; a client answers with
@@ -285,12 +285,12 @@ impl EventLogInner {
 /// One session's durable event log plus live fan-out — an opaque handle
 /// shared by every `/api/v1/rpc` connection subscribed to that session.
 ///
-/// A single log task (spawned by [`SessionEventChannelRegistry::get_or_create`])
+/// A single log task (spawned by `SessionEventChannelRegistry::get_or_create`)
 /// is the **only** appender: it receives every [`SessionEvent`] from the
 /// session's event bus, stamps a seq under the log lock, appends to the ring
 /// buffer, and publishes the record to this channel's live broadcast — all
 /// atomically, so a subscriber's replay window and live receiver can never
-/// overlap or gap (see [`SessionEventChannel::subscribe`]). Volatile events
+/// overlap or gap (see `SessionEventChannel::subscribe`). Volatile events
 /// (streaming chunks, `Unknown`) skip the log and are broadcast live with
 /// seq 0 instead.
 pub struct SessionEventChannel {

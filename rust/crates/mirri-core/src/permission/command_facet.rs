@@ -227,11 +227,10 @@ fn unquote(token: &str) -> &str {
 /// and is declined. On Windows it is *the* path separator: declining it there
 /// declined every absolute path, which silently disabled the whole
 /// outside-directory review — `cd C:\somewhere\outside && ...` returned `None`
-/// and [`BashExecutionDirectoryAskPolicy`] never asked. The Bash tool layer
+/// and `BashExecutionDirectoryAskPolicy` never asked. The Bash tool layer
 /// performs no cwd validation of its own, so on Windows that ask is the only
 /// review such a command ever gets.
 ///
-/// [`BashExecutionDirectoryAskPolicy`]: crate::permission::policies::BashExecutionDirectoryAskPolicy
 pub fn extract_directory_switch(segment: &str) -> Option<PathBuf> {
     let mut tokens = segment.split_whitespace().peekable();
     while matches!(tokens.peek(), Some(&"builtin") | Some(&"command")) {

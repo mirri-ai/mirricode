@@ -355,7 +355,7 @@ pub struct AgentTask {
     /// Short human-readable description of the work being done.
     pub description: String,
     /// What kind of work the task tracks (persisted; absent in pre-kind
-    /// files, which load as process-kind via [`legacy_task_kind`]).
+    /// files, which load as process-kind via `legacy_task_kind`).
     #[serde(default = "legacy_task_kind")]
     pub kind: TaskKind,
     /// Current lifecycle status.
@@ -779,7 +779,7 @@ impl TaskManager {
     ///
     /// Restored non-terminal tasks get a silence anchor derived from their
     /// output log's mtime, clamped to this process's runtime (B-ADR-16 ②;
-    /// see [`Self::with_persistence_and_clamp`] for the clamp's exact
+    /// see `Self::with_persistence_and_clamp` for the clamp's exact
     /// meaning and the test seam).
     pub fn with_persistence(persistence: Arc<TaskPersistence>) -> Self {
         Self::with_persistence_and_clamp(persistence, process_runtime())
@@ -1256,7 +1256,7 @@ impl TaskManager {
     /// instead (the same honest-terminal rule).
     ///
     /// Process-kind tasks additionally run under
-    /// [`Self::drive_with_process_heartbeat`]: their heartbeat keeps
+    /// `Self::drive_with_process_heartbeat`: their heartbeat keeps
     /// advancing while the future is pending (see that method for why).
     ///
     /// Settle-rule nondeterminism (documented tradeoff): the signal is
@@ -1879,7 +1879,7 @@ impl TaskManager {
     ///
     /// Exact ids pass through unchanged. A bare uuid — the `task-` prefix
     /// stripped, the shape models send when they misremember the id format
-    /// [`Self::register_inner`] generates — is repaired by normalizing the
+    /// `Self::register_inner` generates — is repaired by normalizing the
     /// uuid and retrying with the prefix; normalizing covers the uppercase
     /// and hyphenless spellings `Uuid::parse_str` accepts, which a plain
     /// string concatenation would miss. Only a uuid-shaped id qualifies for
@@ -2444,7 +2444,7 @@ impl TaskManager {
     /// that reaches a terminal status (completed/failed) inside the window
     /// keeps that honest status; only a task still running when the window
     /// expires escalates to [`TaskStatus::Stopped`] (wire `killed`) — the
-    /// first-terminal-wins rule of [`Self::transition`] makes a late settle
+    /// first-terminal-wins rule of `Self::transition` makes a late settle
     /// from the cancelled work a no-op.
     ///
     /// A task with **no attached signal** cannot settle in-window (nothing

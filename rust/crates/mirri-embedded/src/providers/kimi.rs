@@ -1,4 +1,4 @@
-//! [`KimiLlm`] — a [`Llm`](mirri_core::Llm) adapter over the Kimi (Moonshot)
+//! [`KimiLlm`] — a [`Llm`] adapter over the Kimi (Moonshot)
 //! API, an OpenAI Chat Completions wire dialect.
 //!
 //! Kimi speaks the OpenAI wire format except for the thinking intent: instead

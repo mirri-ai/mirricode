@@ -2,6 +2,14 @@
 // Domain group binary for the terminal_misc domain — consolidated from per-file
 // test binaries per 16-test-execution-strategy.md §4.4 (pure file moves).
 
+// clippy::await_holding_lock is allowed file-wide: every hit here is the env
+// gate (ENV_LOCK, std Mutex) deliberately spanning the env-window awaits —
+// it serializes process-global env mutation with the sibling test. Each
+// `#[tokio::test]` runs on its own current-thread runtime thread, so a waiter
+// blocks its own thread while the holder finishes: bounded serialization, no
+// deadlock (suite precedent).
+#![allow(clippy::await_holding_lock)]
+
 mod terminal_pool_ {
 //! Tests for the `TerminalPool` — session-level PTY terminal management.
 //!
@@ -1191,7 +1199,6 @@ async fn should_mark_terminal_exited_when_fake_session_emits_exit_event() {
 /// lock poisons it for the sibling test — acceptable: a poisoned lock would
 /// surface the race loudly instead of silently flaking).
 #[tokio::test]
-#[allow(clippy::await_holding_lock)] // ENV_LOCK must span the env-window awaits: the std Mutex serializes process-global env mutation with the sibling test
 async fn should_pass_mirri_shell_path_override_into_spawned_pty_config() {
     let _env_guard = mirri_test_support::env::lock();
     // Clean first in case a prior run leaked the var (panic before remove).
@@ -1218,7 +1225,6 @@ async fn should_pass_mirri_shell_path_override_into_spawned_pty_config() {
 /// through the assert and cleanup (same guard as the canonical-env test —
 /// the two must never run their env windows concurrently).
 #[tokio::test]
-#[allow(clippy::await_holding_lock)] // ENV_LOCK must span the env-window awaits: the std Mutex serializes process-global env mutation with the sibling test
 async fn should_pass_mirricode_shell_path_alias_into_spawned_pty_config() {
     let _env_guard = mirri_test_support::env::lock();
     unsafe { std::env::remove_var("MIRRI_SHELL_PATH") };
@@ -1854,19 +1860,19 @@ async fn should_end_turn_in_single_step_when_llm_returns_completed_response() {
     let cancel = CancelToken::new();
     let builders = make_message_builders();
 
-    let result = run_turn(
-        RunTurnConfig::new("turn-1"),
-        &FixedLlmResolver::new(Arc::new(llm)),
-        &hooks,
-        &tools,
-        &mut validators,
-        memory.clone(),
-        &cancel,
-        &builders,
-        None,
-        None,
-        None,
-    )
+    let result = run_turn(mirri_core::loop_engine::run_turn::RunTurnInputs {
+        config: RunTurnConfig::new("turn-1"),
+        llm_resolver: &FixedLlmResolver::new(Arc::new(llm)),
+        hooks: &hooks,
+        tools: &tools,
+        validators: &mut validators,
+        memory: memory.clone(),
+        cancel: &cancel,
+        message_builders: &builders,
+        live_callback: None,
+        record_step_usage: None,
+        wire_recorder: None,
+    })
     .await
     .expect("turn should succeed");
 
@@ -1893,19 +1899,19 @@ async fn should_continue_to_next_step_when_tool_call_is_made() {
     let cancel = CancelToken::new();
     let builders = make_message_builders();
 
-    let result = run_turn(
-        RunTurnConfig::new("turn-1"),
-        &FixedLlmResolver::new(Arc::new(llm)),
-        &hooks,
-        &tools,
-        &mut validators,
-        memory.clone(),
-        &cancel,
-        &builders,
-        None,
-        None,
-        None,
-    )
+    let result = run_turn(mirri_core::loop_engine::run_turn::RunTurnInputs {
+        config: RunTurnConfig::new("turn-1"),
+        llm_resolver: &FixedLlmResolver::new(Arc::new(llm)),
+        hooks: &hooks,
+        tools: &tools,
+        validators: &mut validators,
+        memory: memory.clone(),
+        cancel: &cancel,
+        message_builders: &builders,
+        live_callback: None,
+        record_step_usage: None,
+        wire_recorder: None,
+    })
     .await
     .expect("turn should succeed");
 
@@ -1943,19 +1949,19 @@ async fn should_return_max_steps_exceeded_error_when_step_limit_reached() {
     let mut config = RunTurnConfig::new("turn-1");
     config.max_steps = Some(2);
 
-    let result = run_turn(
+    let result = run_turn(mirri_core::loop_engine::run_turn::RunTurnInputs {
         config,
-        &FixedLlmResolver::new(Arc::new(llm)),
-        &hooks,
-        &tools,
-        &mut validators,
-        memory.clone(),
-        &cancel,
-        &builders,
-        None,
-        None,
-        None,
-    )
+        llm_resolver: &FixedLlmResolver::new(Arc::new(llm)),
+        hooks: &hooks,
+        tools: &tools,
+        validators: &mut validators,
+        memory: memory.clone(),
+        cancel: &cancel,
+        message_builders: &builders,
+        live_callback: None,
+        record_step_usage: None,
+        wire_recorder: None,
+    })
     .await;
 
     assert!(result.is_err());
@@ -1976,19 +1982,19 @@ async fn should_abort_when_cancel_token_cancelled_before_turn() {
     // Cancel before running.
     cancel.cancel();
 
-    let result = run_turn(
-        RunTurnConfig::new("turn-1"),
-        &FixedLlmResolver::new(Arc::new(llm)),
-        &hooks,
-        &tools,
-        &mut validators,
-        memory.clone(),
-        &cancel,
-        &builders,
-        None,
-        None,
-        None,
-    )
+    let result = run_turn(mirri_core::loop_engine::run_turn::RunTurnInputs {
+        config: RunTurnConfig::new("turn-1"),
+        llm_resolver: &FixedLlmResolver::new(Arc::new(llm)),
+        hooks: &hooks,
+        tools: &tools,
+        validators: &mut validators,
+        memory: memory.clone(),
+        cancel: &cancel,
+        message_builders: &builders,
+        live_callback: None,
+        record_step_usage: None,
+        wire_recorder: None,
+    })
     .await
     .expect("turn should return (aborted)");
 
@@ -2029,19 +2035,19 @@ async fn should_refuse_the_first_llm_call_when_the_session_is_halted() {
     let mut config = RunTurnConfig::new("turn-halted");
     config.session_halted = Some(Arc::new(|| true));
 
-    let result = run_turn(
+    let result = run_turn(mirri_core::loop_engine::run_turn::RunTurnInputs {
         config,
-        &FixedLlmResolver::new(llm.clone()),
-        &hooks,
-        &tools,
-        &mut validators,
-        memory.clone(),
-        &cancel,
-        &builders,
-        Some(&live_callback),
-        None,
-        None,
-    )
+        llm_resolver: &FixedLlmResolver::new(llm.clone()),
+        hooks: &hooks,
+        tools: &tools,
+        validators: &mut validators,
+        memory: memory.clone(),
+        cancel: &cancel,
+        message_builders: &builders,
+        live_callback: Some(&live_callback),
+        record_step_usage: None,
+        wire_recorder: None,
+    })
     .await
     .expect("a halted refusal is an aborted turn, not an error");
 
@@ -2135,19 +2141,19 @@ async fn should_close_the_turn_before_the_next_llm_call_when_the_session_halts_m
     let mut tools = tools;
     tools.register_builtin(Arc::new(HaltTool(halted)));
 
-    let result = run_turn(
+    let result = run_turn(mirri_core::loop_engine::run_turn::RunTurnInputs {
         config,
-        &FixedLlmResolver::new(llm.clone()),
-        &hooks,
-        &tools,
-        &mut validators,
-        memory.clone(),
-        &cancel,
-        &builders,
-        None,
-        None,
-        None,
-    )
+        llm_resolver: &FixedLlmResolver::new(llm.clone()),
+        hooks: &hooks,
+        tools: &tools,
+        validators: &mut validators,
+        memory: memory.clone(),
+        cancel: &cancel,
+        message_builders: &builders,
+        live_callback: None,
+        record_step_usage: None,
+        wire_recorder: None,
+    })
     .await
     .expect("the refused step aborts the turn, it never errors");
 
@@ -2185,19 +2191,19 @@ async fn should_run_a_normal_turn_when_the_session_halt_probe_reports_revived() 
     let mut config = RunTurnConfig::new("turn-revived");
     config.session_halted = Some(Arc::new(|| false));
 
-    let result = run_turn(
+    let result = run_turn(mirri_core::loop_engine::run_turn::RunTurnInputs {
         config,
-        &FixedLlmResolver::new(llm.clone()),
-        &hooks,
-        &tools,
-        &mut validators,
-        memory.clone(),
-        &cancel,
-        &builders,
-        None,
-        None,
-        None,
-    )
+        llm_resolver: &FixedLlmResolver::new(llm.clone()),
+        hooks: &hooks,
+        tools: &tools,
+        validators: &mut validators,
+        memory: memory.clone(),
+        cancel: &cancel,
+        message_builders: &builders,
+        live_callback: None,
+        record_step_usage: None,
+        wire_recorder: None,
+    })
     .await
     .expect("the revived turn succeeds");
 
@@ -2225,19 +2231,19 @@ async fn should_hit_max_steps_error_when_should_continue_returns_true() {
     let mut config = RunTurnConfig::new("turn-1");
     config.max_steps = Some(2);
 
-    let result = run_turn(
+    let result = run_turn(mirri_core::loop_engine::run_turn::RunTurnInputs {
         config,
-        &FixedLlmResolver::new(Arc::new(llm)),
-        &hooks,
-        &tools,
-        &mut validators,
-        memory.clone(),
-        &cancel,
-        &builders,
-        None,
-        None,
-        None,
-    )
+        llm_resolver: &FixedLlmResolver::new(Arc::new(llm)),
+        hooks: &hooks,
+        tools: &tools,
+        validators: &mut validators,
+        memory: memory.clone(),
+        cancel: &cancel,
+        message_builders: &builders,
+        live_callback: None,
+        record_step_usage: None,
+        wire_recorder: None,
+    })
     .await;
 
     // After 2 steps with should_continue=true, max_steps triggers an error.
@@ -2259,19 +2265,19 @@ async fn should_end_turn_when_should_continue_returns_false() {
     let cancel = CancelToken::new();
     let builders = make_message_builders();
 
-    let result = run_turn(
-        RunTurnConfig::new("turn-1"),
-        &FixedLlmResolver::new(Arc::new(llm)),
-        &hooks,
-        &tools,
-        &mut validators,
-        memory.clone(),
-        &cancel,
-        &builders,
-        None,
-        None,
-        None,
-    )
+    let result = run_turn(mirri_core::loop_engine::run_turn::RunTurnInputs {
+        config: RunTurnConfig::new("turn-1"),
+        llm_resolver: &FixedLlmResolver::new(Arc::new(llm)),
+        hooks: &hooks,
+        tools: &tools,
+        validators: &mut validators,
+        memory: memory.clone(),
+        cancel: &cancel,
+        message_builders: &builders,
+        live_callback: None,
+        record_step_usage: None,
+        wire_recorder: None,
+    })
     .await
     .expect("turn should succeed");
 
@@ -2297,19 +2303,19 @@ async fn should_aggregate_usage_across_steps_when_multiple_steps_executed() {
     let cancel = CancelToken::new();
     let builders = make_message_builders();
 
-    let result = run_turn(
-        RunTurnConfig::new("turn-1"),
-        &FixedLlmResolver::new(Arc::new(llm)),
-        &hooks,
-        &tools,
-        &mut validators,
-        memory.clone(),
-        &cancel,
-        &builders,
-        None,
-        None,
-        None,
-    )
+    let result = run_turn(mirri_core::loop_engine::run_turn::RunTurnInputs {
+        config: RunTurnConfig::new("turn-1"),
+        llm_resolver: &FixedLlmResolver::new(Arc::new(llm)),
+        hooks: &hooks,
+        tools: &tools,
+        validators: &mut validators,
+        memory: memory.clone(),
+        cancel: &cancel,
+        message_builders: &builders,
+        live_callback: None,
+        record_step_usage: None,
+        wire_recorder: None,
+    })
     .await
     .expect("turn should succeed");
 
@@ -2335,19 +2341,19 @@ async fn should_record_tool_call_results_in_history_when_tool_call_executed() {
     let cancel = CancelToken::new();
     let builders = make_message_builders();
 
-    let result = run_turn(
-        RunTurnConfig::new("turn-1"),
-        &FixedLlmResolver::new(Arc::new(llm)),
-        &hooks,
-        &tools,
-        &mut validators,
-        memory.clone(),
-        &cancel,
-        &builders,
-        None,
-        None,
-        None,
-    )
+    let result = run_turn(mirri_core::loop_engine::run_turn::RunTurnInputs {
+        config: RunTurnConfig::new("turn-1"),
+        llm_resolver: &FixedLlmResolver::new(Arc::new(llm)),
+        hooks: &hooks,
+        tools: &tools,
+        validators: &mut validators,
+        memory: memory.clone(),
+        cancel: &cancel,
+        message_builders: &builders,
+        live_callback: None,
+        record_step_usage: None,
+        wire_recorder: None,
+    })
     .await
     .expect("turn should succeed");
 
@@ -2403,19 +2409,19 @@ async fn should_pause_turn_with_unexecuted_tool_calls_when_stop_reason_is_paused
     let cancel = CancelToken::new();
     let builders = make_message_builders();
 
-    let result = run_turn(
-        RunTurnConfig::new("turn-1"),
-        &FixedLlmResolver::new(Arc::new(llm)),
-        &hooks,
-        &tools,
-        &mut validators,
-        memory.clone(),
-        &cancel,
-        &builders,
-        None,
-        None,
-        None,
-    )
+    let result = run_turn(mirri_core::loop_engine::run_turn::RunTurnInputs {
+        config: RunTurnConfig::new("turn-1"),
+        llm_resolver: &FixedLlmResolver::new(Arc::new(llm)),
+        hooks: &hooks,
+        tools: &tools,
+        validators: &mut validators,
+        memory: memory.clone(),
+        cancel: &cancel,
+        message_builders: &builders,
+        live_callback: None,
+        record_step_usage: None,
+        wire_recorder: None,
+    })
     .await
     .expect("turn should succeed");
 
@@ -2458,19 +2464,19 @@ async fn should_succeed_on_retry_when_first_attempt_errors() {
     let mut config = RunTurnConfig::new("turn-1");
     config.max_retry_attempts = 3;
 
-    let result = run_turn(
+    let result = run_turn(mirri_core::loop_engine::run_turn::RunTurnInputs {
         config,
-        &FixedLlmResolver::new(Arc::new(llm)),
-        &hooks,
-        &tools,
-        &mut validators,
-        memory.clone(),
-        &cancel,
-        &builders,
-        None,
-        None,
-        None,
-    )
+        llm_resolver: &FixedLlmResolver::new(Arc::new(llm)),
+        hooks: &hooks,
+        tools: &tools,
+        validators: &mut validators,
+        memory: memory.clone(),
+        cancel: &cancel,
+        message_builders: &builders,
+        live_callback: None,
+        record_step_usage: None,
+        wire_recorder: None,
+    })
     .await
     .expect("turn should succeed after retry");
 
@@ -2497,19 +2503,19 @@ async fn should_return_provider_error_when_retry_attempts_exhausted() {
     let mut config = RunTurnConfig::new("turn-1");
     config.max_retry_attempts = 2;
 
-    let result = run_turn(
+    let result = run_turn(mirri_core::loop_engine::run_turn::RunTurnInputs {
         config,
-        &FixedLlmResolver::new(Arc::new(llm)),
-        &hooks,
-        &tools,
-        &mut validators,
-        memory.clone(),
-        &cancel,
-        &builders,
-        None,
-        None,
-        None,
-    )
+        llm_resolver: &FixedLlmResolver::new(Arc::new(llm)),
+        hooks: &hooks,
+        tools: &tools,
+        validators: &mut validators,
+        memory: memory.clone(),
+        cancel: &cancel,
+        message_builders: &builders,
+        live_callback: None,
+        record_step_usage: None,
+        wire_recorder: None,
+    })
     .await;
 
     assert!(result.is_err());
@@ -2537,19 +2543,19 @@ async fn should_fail_without_retry_when_error_is_non_retryable() {
     let mut config = RunTurnConfig::new("turn-1");
     config.max_retry_attempts = 5;
 
-    let result = run_turn(
+    let result = run_turn(mirri_core::loop_engine::run_turn::RunTurnInputs {
         config,
-        &FixedLlmResolver::new(Arc::new(llm)),
-        &hooks,
-        &tools,
-        &mut validators,
-        memory.clone(),
-        &cancel,
-        &builders,
-        None,
-        None,
-        None,
-    )
+        llm_resolver: &FixedLlmResolver::new(Arc::new(llm)),
+        hooks: &hooks,
+        tools: &tools,
+        validators: &mut validators,
+        memory: memory.clone(),
+        cancel: &cancel,
+        message_builders: &builders,
+        live_callback: None,
+        record_step_usage: None,
+        wire_recorder: None,
+    })
     .await;
 
     assert!(result.is_err());
@@ -2573,19 +2579,19 @@ async fn should_stop_turn_when_tool_returns_stop_turn_flag() {
     let cancel = CancelToken::new();
     let builders = make_message_builders();
 
-    let result = run_turn(
-        RunTurnConfig::new("turn-1"),
-        &FixedLlmResolver::new(Arc::new(llm)),
-        &hooks,
-        &tools,
-        &mut validators,
-        memory.clone(),
-        &cancel,
-        &builders,
-        None,
-        None,
-        None,
-    )
+    let result = run_turn(mirri_core::loop_engine::run_turn::RunTurnInputs {
+        config: RunTurnConfig::new("turn-1"),
+        llm_resolver: &FixedLlmResolver::new(Arc::new(llm)),
+        hooks: &hooks,
+        tools: &tools,
+        validators: &mut validators,
+        memory: memory.clone(),
+        cancel: &cancel,
+        message_builders: &builders,
+        live_callback: None,
+        record_step_usage: None,
+        wire_recorder: None,
+    })
     .await
     .expect("turn should succeed");
 
@@ -2608,19 +2614,19 @@ async fn should_return_hook_blocked_error_when_before_step_blocks() {
     let cancel = CancelToken::new();
     let builders = make_message_builders();
 
-    let result = run_turn(
-        RunTurnConfig::new("turn-1"),
-        &FixedLlmResolver::new(Arc::new(llm)),
-        &hooks,
-        &tools,
-        &mut validators,
-        memory.clone(),
-        &cancel,
-        &builders,
-        None,
-        None,
-        None,
-    )
+    let result = run_turn(mirri_core::loop_engine::run_turn::RunTurnInputs {
+        config: RunTurnConfig::new("turn-1"),
+        llm_resolver: &FixedLlmResolver::new(Arc::new(llm)),
+        hooks: &hooks,
+        tools: &tools,
+        validators: &mut validators,
+        memory: memory.clone(),
+        cancel: &cancel,
+        message_builders: &builders,
+        live_callback: None,
+        record_step_usage: None,
+        wire_recorder: None,
+    })
     .await;
 
     assert!(result.is_err());
@@ -2649,19 +2655,19 @@ async fn should_stop_turn_when_after_step_hook_returns_stop_turn() {
     let cancel = CancelToken::new();
     let builders = make_message_builders();
 
-    let result = run_turn(
-        RunTurnConfig::new("turn-1"),
-        &FixedLlmResolver::new(Arc::new(llm)),
-        &hooks,
-        &tools,
-        &mut validators,
-        memory.clone(),
-        &cancel,
-        &builders,
-        None,
-        None,
-        None,
-    )
+    let result = run_turn(mirri_core::loop_engine::run_turn::RunTurnInputs {
+        config: RunTurnConfig::new("turn-1"),
+        llm_resolver: &FixedLlmResolver::new(Arc::new(llm)),
+        hooks: &hooks,
+        tools: &tools,
+        validators: &mut validators,
+        memory: memory.clone(),
+        cancel: &cancel,
+        message_builders: &builders,
+        live_callback: None,
+        record_step_usage: None,
+        wire_recorder: None,
+    })
     .await
     .expect("turn should succeed");
 
@@ -2691,19 +2697,19 @@ async fn should_stop_turn_when_record_step_usage_returns_stop() {
     let record_fn: RecordStepUsageFn =
         Box::new(|_usage, _natural_stop, _step| Box::pin(async { Ok(Some(true)) }));
 
-    let result = run_turn(
-        RunTurnConfig::new("turn-1"),
-        &FixedLlmResolver::new(Arc::new(llm)),
-        &hooks,
-        &tools,
-        &mut validators,
-        memory.clone(),
-        &cancel,
-        &builders,
-        None,
-        Some(&record_fn),
-        None,
-    )
+    let result = run_turn(mirri_core::loop_engine::run_turn::RunTurnInputs {
+        config: RunTurnConfig::new("turn-1"),
+        llm_resolver: &FixedLlmResolver::new(Arc::new(llm)),
+        hooks: &hooks,
+        tools: &tools,
+        validators: &mut validators,
+        memory: memory.clone(),
+        cancel: &cancel,
+        message_builders: &builders,
+        live_callback: None,
+        record_step_usage: Some(&record_fn),
+        wire_recorder: None,
+    })
     .await
     .expect("turn should succeed");
 
@@ -2735,19 +2741,19 @@ async fn should_record_think_part_in_assistant_message_when_llm_returns_thinking
     let cancel = CancelToken::new();
     let builders = make_message_builders();
 
-    let result = run_turn(
-        RunTurnConfig::new("turn-1"),
-        &FixedLlmResolver::new(Arc::new(llm)),
-        &hooks,
-        &tools,
-        &mut validators,
-        memory.clone(),
-        &cancel,
-        &builders,
-        None,
-        None,
-        None,
-    )
+    let result = run_turn(mirri_core::loop_engine::run_turn::RunTurnInputs {
+        config: RunTurnConfig::new("turn-1"),
+        llm_resolver: &FixedLlmResolver::new(Arc::new(llm)),
+        hooks: &hooks,
+        tools: &tools,
+        validators: &mut validators,
+        memory: memory.clone(),
+        cancel: &cancel,
+        message_builders: &builders,
+        live_callback: None,
+        record_step_usage: None,
+        wire_recorder: None,
+    })
     .await
     .expect("turn should succeed");
 
@@ -2798,19 +2804,19 @@ async fn should_record_the_think_part_before_the_text_part_when_llm_returns_both
     let cancel = CancelToken::new();
     let builders = make_message_builders();
 
-    run_turn(
-        RunTurnConfig::new("turn-1"),
-        &FixedLlmResolver::new(Arc::new(llm)),
-        &hooks,
-        &tools,
-        &mut validators,
-        memory.clone(),
-        &cancel,
-        &builders,
-        None,
-        None,
-        None,
-    )
+    run_turn(mirri_core::loop_engine::run_turn::RunTurnInputs {
+        config: RunTurnConfig::new("turn-1"),
+        llm_resolver: &FixedLlmResolver::new(Arc::new(llm)),
+        hooks: &hooks,
+        tools: &tools,
+        validators: &mut validators,
+        memory: memory.clone(),
+        cancel: &cancel,
+        message_builders: &builders,
+        live_callback: None,
+        record_step_usage: None,
+        wire_recorder: None,
+    })
     .await
     .expect("turn should succeed");
 
@@ -2865,19 +2871,19 @@ async fn should_return_max_tokens_stop_reason_when_stop_reason_is_truncated() {
     let cancel = CancelToken::new();
     let builders = make_message_builders();
 
-    let result = run_turn(
-        RunTurnConfig::new("turn-1"),
-        &FixedLlmResolver::new(Arc::new(llm)),
-        &hooks,
-        &tools,
-        &mut validators,
-        memory.clone(),
-        &cancel,
-        &builders,
-        None,
-        None,
-        None,
-    )
+    let result = run_turn(mirri_core::loop_engine::run_turn::RunTurnInputs {
+        config: RunTurnConfig::new("turn-1"),
+        llm_resolver: &FixedLlmResolver::new(Arc::new(llm)),
+        hooks: &hooks,
+        tools: &tools,
+        validators: &mut validators,
+        memory: memory.clone(),
+        cancel: &cancel,
+        message_builders: &builders,
+        live_callback: None,
+        record_step_usage: None,
+        wire_recorder: None,
+    })
     .await
     .expect("turn should succeed");
 
@@ -2907,19 +2913,19 @@ async fn should_return_filtered_stop_reason_when_stop_reason_is_filtered() {
     let cancel = CancelToken::new();
     let builders = make_message_builders();
 
-    let result = run_turn(
-        RunTurnConfig::new("turn-1"),
-        &FixedLlmResolver::new(Arc::new(llm)),
-        &hooks,
-        &tools,
-        &mut validators,
-        memory.clone(),
-        &cancel,
-        &builders,
-        None,
-        None,
-        None,
-    )
+    let result = run_turn(mirri_core::loop_engine::run_turn::RunTurnInputs {
+        config: RunTurnConfig::new("turn-1"),
+        llm_resolver: &FixedLlmResolver::new(Arc::new(llm)),
+        hooks: &hooks,
+        tools: &tools,
+        validators: &mut validators,
+        memory: memory.clone(),
+        cancel: &cancel,
+        message_builders: &builders,
+        live_callback: None,
+        record_step_usage: None,
+        wire_recorder: None,
+    })
     .await
     .expect("turn should succeed");
 
@@ -2948,19 +2954,19 @@ async fn should_forward_text_delta_events_to_callback_when_live_events_provided(
     let cancel = CancelToken::new();
     let builders = make_message_builders();
 
-    let result = run_turn(
-        RunTurnConfig::new("turn-1"),
-        &FixedLlmResolver::new(Arc::new(llm)),
-        &hooks,
-        &tools,
-        &mut validators,
-        memory.clone(),
-        &cancel,
-        &builders,
-        Some(&callback),
-        None,
-        None,
-    )
+    let result = run_turn(mirri_core::loop_engine::run_turn::RunTurnInputs {
+        config: RunTurnConfig::new("turn-1"),
+        llm_resolver: &FixedLlmResolver::new(Arc::new(llm)),
+        hooks: &hooks,
+        tools: &tools,
+        validators: &mut validators,
+        memory: memory.clone(),
+        cancel: &cancel,
+        message_builders: &builders,
+        live_callback: Some(&callback),
+        record_step_usage: None,
+        wire_recorder: None,
+    })
     .await
     .expect("turn should succeed");
 
@@ -3029,19 +3035,19 @@ async fn should_forward_tool_call_part_identity_to_callback_when_parts_carry_it(
     let cancel = CancelToken::new();
     let builders = make_message_builders();
 
-    run_turn(
-        RunTurnConfig::new("turn-1"),
-        &FixedLlmResolver::new(Arc::new(llm)),
-        &hooks,
-        &tools,
-        &mut validators,
-        memory.clone(),
-        &cancel,
-        &builders,
-        Some(&callback),
-        None,
-        None,
-    )
+    run_turn(mirri_core::loop_engine::run_turn::RunTurnInputs {
+        config: RunTurnConfig::new("turn-1"),
+        llm_resolver: &FixedLlmResolver::new(Arc::new(llm)),
+        hooks: &hooks,
+        tools: &tools,
+        validators: &mut validators,
+        memory: memory.clone(),
+        cancel: &cancel,
+        message_builders: &builders,
+        live_callback: Some(&callback),
+        record_step_usage: None,
+        wire_recorder: None,
+    })
     .await
     .expect("turn should succeed");
 
@@ -3112,19 +3118,19 @@ async fn should_forward_tool_progress_updates_to_callback_when_tool_emits_update
     let builders = make_message_builders();
 
     // When a turn runs the tool with the live callback installed
-    let result = run_turn(
-        RunTurnConfig::new("turn-1"),
-        &FixedLlmResolver::new(Arc::new(llm)),
-        &hooks,
-        &tools,
-        &mut validators,
+    let result = run_turn(mirri_core::loop_engine::run_turn::RunTurnInputs {
+        config: RunTurnConfig::new("turn-1"),
+        llm_resolver: &FixedLlmResolver::new(Arc::new(llm)),
+        hooks: &hooks,
+        tools: &tools,
+        validators: &mut validators,
         memory,
-        &cancel,
-        &builders,
-        Some(&callback),
-        None,
-        None,
-    )
+        cancel: &cancel,
+        message_builders: &builders,
+        live_callback: Some(&callback),
+        record_step_usage: None,
+        wire_recorder: None,
+    })
     .await
     .expect("turn should succeed");
 
@@ -3182,19 +3188,19 @@ async fn should_emit_step_retrying_event_when_request_level_retry_occurs() {
     let mut config = RunTurnConfig::new("turn-1");
     config.max_retry_attempts = 3;
 
-    let result = run_turn(
+    let result = run_turn(mirri_core::loop_engine::run_turn::RunTurnInputs {
         config,
-        &FixedLlmResolver::new(Arc::new(llm)),
-        &hooks,
-        &tools,
-        &mut validators,
-        memory.clone(),
-        &cancel,
-        &builders,
-        Some(&callback),
-        None,
-        None,
-    )
+        llm_resolver: &FixedLlmResolver::new(Arc::new(llm)),
+        hooks: &hooks,
+        tools: &tools,
+        validators: &mut validators,
+        memory: memory.clone(),
+        cancel: &cancel,
+        message_builders: &builders,
+        live_callback: Some(&callback),
+        record_step_usage: None,
+        wire_recorder: None,
+    })
     .await
     .expect("turn should succeed");
 
@@ -3235,19 +3241,19 @@ async fn should_retry_failed_step_when_step_level_retry_is_granted() {
     config.max_retry_attempts = 1; // surface the provider error immediately
     config.step_retry = Some(Arc::new(StepRetryService::with_defaults()));
 
-    let result = run_turn(
+    let result = run_turn(mirri_core::loop_engine::run_turn::RunTurnInputs {
         config,
-        &FixedLlmResolver::new(Arc::new(llm)),
-        &hooks,
-        &tools,
-        &mut validators,
-        memory.clone(),
-        &cancel,
-        &builders,
-        Some(&callback),
-        None,
-        None,
-    )
+        llm_resolver: &FixedLlmResolver::new(Arc::new(llm)),
+        hooks: &hooks,
+        tools: &tools,
+        validators: &mut validators,
+        memory: memory.clone(),
+        cancel: &cancel,
+        message_builders: &builders,
+        live_callback: Some(&callback),
+        record_step_usage: None,
+        wire_recorder: None,
+    })
     .await
     .expect("turn should succeed after step-level retry");
 
@@ -3284,19 +3290,19 @@ async fn should_give_up_step_retry_when_step_retry_budget_is_exhausted() {
     config.max_retry_attempts = 1; // surface the provider error immediately
     config.step_retry = Some(Arc::new(StepRetryService::with_defaults()));
 
-    let result = run_turn(
+    let result = run_turn(mirri_core::loop_engine::run_turn::RunTurnInputs {
         config,
-        &FixedLlmResolver::new(Arc::new(llm)),
-        &hooks,
-        &tools,
-        &mut validators,
-        memory.clone(),
-        &cancel,
-        &builders,
-        None,
-        None,
-        None,
-    )
+        llm_resolver: &FixedLlmResolver::new(Arc::new(llm)),
+        hooks: &hooks,
+        tools: &tools,
+        validators: &mut validators,
+        memory: memory.clone(),
+        cancel: &cancel,
+        message_builders: &builders,
+        live_callback: None,
+        record_step_usage: None,
+        wire_recorder: None,
+    })
     .await;
 
     let error = result.expect_err("step retry budget must be exhausted");
@@ -3333,19 +3339,19 @@ async fn should_retry_step_when_llm_returns_empty_end_turn_response() {
     config.step_retry = Some(Arc::new(StepRetryService::with_defaults()));
 
     // When the turn runs
-    let result = run_turn(
+    let result = run_turn(mirri_core::loop_engine::run_turn::RunTurnInputs {
         config,
-        &FixedLlmResolver::new(Arc::new(llm)),
-        &hooks,
-        &tools,
-        &mut validators,
-        memory.clone(),
-        &cancel,
-        &builders,
-        Some(&callback),
-        None,
-        None,
-    )
+        llm_resolver: &FixedLlmResolver::new(Arc::new(llm)),
+        hooks: &hooks,
+        tools: &tools,
+        validators: &mut validators,
+        memory: memory.clone(),
+        cancel: &cancel,
+        message_builders: &builders,
+        live_callback: Some(&callback),
+        record_step_usage: None,
+        wire_recorder: None,
+    })
     .await
     .expect("the turn should succeed after the empty response was retried");
 
@@ -3392,19 +3398,19 @@ async fn should_fail_with_visible_wire_marker_when_empty_response_exhausts_step_
     config.step_retry = Some(Arc::new(StepRetryService::with_defaults()));
 
     // When the turn runs
-    let result = run_turn(
+    let result = run_turn(mirri_core::loop_engine::run_turn::RunTurnInputs {
         config,
-        &FixedLlmResolver::new(Arc::new(llm)),
-        &hooks,
-        &tools,
-        &mut validators,
-        memory.clone(),
-        &cancel,
-        &builders,
-        None,
-        None,
-        Some(&recorder as &dyn WireOpRecorder),
-    )
+        llm_resolver: &FixedLlmResolver::new(Arc::new(llm)),
+        hooks: &hooks,
+        tools: &tools,
+        validators: &mut validators,
+        memory: memory.clone(),
+        cancel: &cancel,
+        message_builders: &builders,
+        live_callback: None,
+        record_step_usage: None,
+        wire_recorder: Some(&recorder as &dyn WireOpRecorder),
+    })
     .await;
 
     // Then the turn fails explicitly with the dedicated error — it is never
@@ -3478,19 +3484,19 @@ async fn should_fallback_to_media_degraded_when_payload_too_large() {
 
     // The mock LLM is not retryable, so the 413 error will not retry via
     // chat_with_retry. But the media fallback in turn_step should kick in.
-    let result = run_turn(
-        RunTurnConfig::new("turn-1"),
-        &FixedLlmResolver::new(Arc::new(llm)),
-        &hooks,
-        &tools,
-        &mut validators,
-        memory.clone(),
-        &cancel,
-        &builders,
-        None,
-        None,
-        None,
-    )
+    let result = run_turn(mirri_core::loop_engine::run_turn::RunTurnInputs {
+        config: RunTurnConfig::new("turn-1"),
+        llm_resolver: &FixedLlmResolver::new(Arc::new(llm)),
+        hooks: &hooks,
+        tools: &tools,
+        validators: &mut validators,
+        memory: memory.clone(),
+        cancel: &cancel,
+        message_builders: &builders,
+        live_callback: None,
+        record_step_usage: None,
+        wire_recorder: None,
+    })
     .await;
 
     // The media fallback should succeed.
@@ -3513,19 +3519,19 @@ async fn should_strip_image_into_placeholder_for_text_only_model() {
     let builders = memory_backed_builders(memory.clone());
 
     // When the turn executes and the LLM receives the request
-    run_turn(
-        RunTurnConfig::new("turn-1"),
-        &FixedLlmResolver::new(llm.clone() as Arc<dyn Llm>),
-        &hooks,
-        &tools,
-        &mut validators,
-        memory.clone(),
-        &cancel,
-        &builders,
-        None,
-        None,
-        None,
-    )
+    run_turn(mirri_core::loop_engine::run_turn::RunTurnInputs {
+        config: RunTurnConfig::new("turn-1"),
+        llm_resolver: &FixedLlmResolver::new(llm.clone() as Arc<dyn Llm>),
+        hooks: &hooks,
+        tools: &tools,
+        validators: &mut validators,
+        memory: memory.clone(),
+        cancel: &cancel,
+        message_builders: &builders,
+        live_callback: None,
+        record_step_usage: None,
+        wire_recorder: None,
+    })
     .await
     .expect("turn should succeed");
 
@@ -3571,19 +3577,19 @@ async fn should_strip_image_into_placeholder_for_strict_retry_after_structure_er
 
     // When the turn runs and the structure-error fallback chain retries
     // with the strict projection
-    run_turn(
-        RunTurnConfig::new("turn-1"),
-        &FixedLlmResolver::new(llm.clone() as Arc<dyn Llm>),
-        &hooks,
-        &tools,
-        &mut validators,
-        memory.clone(),
-        &cancel,
-        &builders,
-        None,
-        None,
-        None,
-    )
+    run_turn(mirri_core::loop_engine::run_turn::RunTurnInputs {
+        config: RunTurnConfig::new("turn-1"),
+        llm_resolver: &FixedLlmResolver::new(llm.clone() as Arc<dyn Llm>),
+        hooks: &hooks,
+        tools: &tools,
+        validators: &mut validators,
+        memory: memory.clone(),
+        cancel: &cancel,
+        message_builders: &builders,
+        live_callback: None,
+        record_step_usage: None,
+        wire_recorder: None,
+    })
     .await
     .expect("turn should succeed via the strict fallback");
 
@@ -3618,19 +3624,19 @@ async fn should_strip_image_into_placeholder_for_media_degraded_retry_after_413(
 
     // When the turn runs and the 413 fallback chain retries with the
     // media-degraded projection
-    run_turn(
-        RunTurnConfig::new("turn-1"),
-        &FixedLlmResolver::new(llm.clone() as Arc<dyn Llm>),
-        &hooks,
-        &tools,
-        &mut validators,
-        memory.clone(),
-        &cancel,
-        &builders,
-        None,
-        None,
-        None,
-    )
+    run_turn(mirri_core::loop_engine::run_turn::RunTurnInputs {
+        config: RunTurnConfig::new("turn-1"),
+        llm_resolver: &FixedLlmResolver::new(llm.clone() as Arc<dyn Llm>),
+        hooks: &hooks,
+        tools: &tools,
+        validators: &mut validators,
+        memory: memory.clone(),
+        cancel: &cancel,
+        message_builders: &builders,
+        live_callback: None,
+        record_step_usage: None,
+        wire_recorder: None,
+    })
     .await
     .expect("turn should succeed via the degraded fallback");
 
@@ -3708,19 +3714,19 @@ async fn should_use_format_rejected_placeholders_for_stripped_retry_after_format
     let builders = MessageBuilders::from_shared_memory(memory.clone());
 
     // When the turn runs through the format-error fallback chain
-    run_turn(
-        RunTurnConfig::new("turn-1"),
-        &FixedLlmResolver::new(llm.clone() as Arc<dyn Llm>),
-        &hooks,
-        &tools,
-        &mut validators,
-        memory.clone(),
-        &cancel,
-        &builders,
-        None,
-        None,
-        None,
-    )
+    run_turn(mirri_core::loop_engine::run_turn::RunTurnInputs {
+        config: RunTurnConfig::new("turn-1"),
+        llm_resolver: &FixedLlmResolver::new(llm.clone() as Arc<dyn Llm>),
+        hooks: &hooks,
+        tools: &tools,
+        validators: &mut validators,
+        memory: memory.clone(),
+        cancel: &cancel,
+        message_builders: &builders,
+        live_callback: None,
+        record_step_usage: None,
+        wire_recorder: None,
+    })
     .await
     .expect("turn should succeed via the stripped fallback");
 
@@ -3786,19 +3792,19 @@ async fn should_keep_size_limit_placeholders_for_stripped_retry_after_413() {
     let builders = MessageBuilders::from_shared_memory(memory.clone());
 
     // When the turn runs through the 413 fallback chain
-    run_turn(
-        RunTurnConfig::new("turn-1"),
-        &FixedLlmResolver::new(llm.clone() as Arc<dyn Llm>),
-        &hooks,
-        &tools,
-        &mut validators,
-        memory.clone(),
-        &cancel,
-        &builders,
-        None,
-        None,
-        None,
-    )
+    run_turn(mirri_core::loop_engine::run_turn::RunTurnInputs {
+        config: RunTurnConfig::new("turn-1"),
+        llm_resolver: &FixedLlmResolver::new(llm.clone() as Arc<dyn Llm>),
+        hooks: &hooks,
+        tools: &tools,
+        validators: &mut validators,
+        memory: memory.clone(),
+        cancel: &cancel,
+        message_builders: &builders,
+        live_callback: None,
+        record_step_usage: None,
+        wire_recorder: None,
+    })
     .await
     .expect("turn should succeed via the stripped fallback");
 
@@ -3856,19 +3862,19 @@ async fn should_hide_read_media_file_from_models_without_media_input() {
     let builders = make_message_builders();
 
     // When the turn executes and the LLM receives the request
-    run_turn(
-        RunTurnConfig::new("turn-1"),
-        &FixedLlmResolver::new(llm.clone() as Arc<dyn Llm>),
-        &hooks,
-        &tools,
-        &mut validators,
-        memory.clone(),
-        &cancel,
-        &builders,
-        None,
-        None,
-        None,
-    )
+    run_turn(mirri_core::loop_engine::run_turn::RunTurnInputs {
+        config: RunTurnConfig::new("turn-1"),
+        llm_resolver: &FixedLlmResolver::new(llm.clone() as Arc<dyn Llm>),
+        hooks: &hooks,
+        tools: &tools,
+        validators: &mut validators,
+        memory: memory.clone(),
+        cancel: &cancel,
+        message_builders: &builders,
+        live_callback: None,
+        record_step_usage: None,
+        wire_recorder: None,
+    })
     .await
     .expect("turn should succeed");
 
@@ -3903,19 +3909,19 @@ async fn should_return_unknown_stop_reason_when_stop_reason_is_unrecognized() {
     let cancel = CancelToken::new();
     let builders = make_message_builders();
 
-    let result = run_turn(
-        RunTurnConfig::new("turn-1"),
-        &FixedLlmResolver::new(Arc::new(llm)),
-        &hooks,
-        &tools,
-        &mut validators,
-        memory.clone(),
-        &cancel,
-        &builders,
-        None,
-        None,
-        None,
-    )
+    let result = run_turn(mirri_core::loop_engine::run_turn::RunTurnInputs {
+        config: RunTurnConfig::new("turn-1"),
+        llm_resolver: &FixedLlmResolver::new(Arc::new(llm)),
+        hooks: &hooks,
+        tools: &tools,
+        validators: &mut validators,
+        memory: memory.clone(),
+        cancel: &cancel,
+        message_builders: &builders,
+        live_callback: None,
+        record_step_usage: None,
+        wire_recorder: None,
+    })
     .await
     .expect("turn should succeed");
 
@@ -3938,19 +3944,19 @@ async fn should_execute_all_tool_calls_when_multiple_tool_calls_in_one_step() {
     let cancel = CancelToken::new();
     let builders = make_message_builders();
 
-    let result = run_turn(
-        RunTurnConfig::new("turn-1"),
-        &FixedLlmResolver::new(Arc::new(llm)),
-        &hooks,
-        &tools,
-        &mut validators,
-        memory.clone(),
-        &cancel,
-        &builders,
-        None,
-        None,
-        None,
-    )
+    let result = run_turn(mirri_core::loop_engine::run_turn::RunTurnInputs {
+        config: RunTurnConfig::new("turn-1"),
+        llm_resolver: &FixedLlmResolver::new(Arc::new(llm)),
+        hooks: &hooks,
+        tools: &tools,
+        validators: &mut validators,
+        memory: memory.clone(),
+        cancel: &cancel,
+        message_builders: &builders,
+        live_callback: None,
+        record_step_usage: None,
+        wire_recorder: None,
+    })
     .await
     .expect("turn should succeed");
 
@@ -3982,19 +3988,19 @@ async fn should_fail_turn_when_text_is_empty_and_no_retry_service_is_wired() {
     let builders = make_message_builders();
 
     // When the turn runs
-    let result = run_turn(
-        RunTurnConfig::new("turn-1"),
-        &FixedLlmResolver::new(Arc::new(llm)),
-        &hooks,
-        &tools,
-        &mut validators,
-        memory.clone(),
-        &cancel,
-        &builders,
-        None,
-        None,
-        None,
-    )
+    let result = run_turn(mirri_core::loop_engine::run_turn::RunTurnInputs {
+        config: RunTurnConfig::new("turn-1"),
+        llm_resolver: &FixedLlmResolver::new(Arc::new(llm)),
+        hooks: &hooks,
+        tools: &tools,
+        validators: &mut validators,
+        memory: memory.clone(),
+        cancel: &cancel,
+        message_builders: &builders,
+        live_callback: None,
+        record_step_usage: None,
+        wire_recorder: None,
+    })
     .await;
 
     // Then the turn fails explicitly with the dedicated error — an empty
@@ -4033,19 +4039,19 @@ async fn should_retry_step_when_llm_returns_empty_response_with_unknown_stop_rea
     config.step_retry = Some(Arc::new(StepRetryService::with_defaults()));
 
     // When the turn runs
-    let result = run_turn(
+    let result = run_turn(mirri_core::loop_engine::run_turn::RunTurnInputs {
         config,
-        &FixedLlmResolver::new(Arc::new(llm)),
-        &hooks,
-        &tools,
-        &mut validators,
-        memory.clone(),
-        &cancel,
-        &builders,
-        Some(&callback),
-        None,
-        None,
-    )
+        llm_resolver: &FixedLlmResolver::new(Arc::new(llm)),
+        hooks: &hooks,
+        tools: &tools,
+        validators: &mut validators,
+        memory: memory.clone(),
+        cancel: &cancel,
+        message_builders: &builders,
+        live_callback: Some(&callback),
+        record_step_usage: None,
+        wire_recorder: None,
+    })
     .await
     .expect("the turn should succeed after the empty response was retried");
 
@@ -4074,19 +4080,19 @@ async fn should_fail_turn_when_empty_response_stops_truncated_without_retry_serv
     let builders = make_message_builders();
 
     // When the turn runs
-    let result = run_turn(
-        RunTurnConfig::new("turn-1"),
-        &FixedLlmResolver::new(Arc::new(llm)),
-        &hooks,
-        &tools,
-        &mut validators,
-        memory.clone(),
-        &cancel,
-        &builders,
-        None,
-        None,
-        None,
-    )
+    let result = run_turn(mirri_core::loop_engine::run_turn::RunTurnInputs {
+        config: RunTurnConfig::new("turn-1"),
+        llm_resolver: &FixedLlmResolver::new(Arc::new(llm)),
+        hooks: &hooks,
+        tools: &tools,
+        validators: &mut validators,
+        memory: memory.clone(),
+        cancel: &cancel,
+        message_builders: &builders,
+        live_callback: None,
+        record_step_usage: None,
+        wire_recorder: None,
+    })
     .await;
 
     // Then the turn fails explicitly — a MaxTokens stop also renders as
@@ -4124,19 +4130,19 @@ async fn should_settle_aborted_without_step_retry_when_empty_stream_is_interrupt
     config.step_retry = Some(Arc::new(StepRetryService::with_defaults()));
 
     // When the turn runs
-    let result = run_turn(
+    let result = run_turn(mirri_core::loop_engine::run_turn::RunTurnInputs {
         config,
-        &FixedLlmResolver::new(Arc::new(llm)),
-        &hooks,
-        &tools,
-        &mut validators,
-        memory.clone(),
-        &cancel,
-        &builders,
-        Some(&callback),
-        None,
-        None,
-    )
+        llm_resolver: &FixedLlmResolver::new(Arc::new(llm)),
+        hooks: &hooks,
+        tools: &tools,
+        validators: &mut validators,
+        memory: memory.clone(),
+        cancel: &cancel,
+        message_builders: &builders,
+        live_callback: Some(&callback),
+        record_step_usage: None,
+        wire_recorder: None,
+    })
     .await
     .expect("the cancelled turn should settle through the abort path");
 
@@ -4300,19 +4306,19 @@ async fn should_abort_with_interrupted_anchor_when_stream_cancelled_mid_flight()
     let builders = memory_backed_builders(memory.clone());
 
     // When the turn runs, it aborts (cancelled mid-stream)
-    let result = run_turn(
-        RunTurnConfig::new("turn-1"),
-        &FixedLlmResolver::new(Arc::clone(&llm) as Arc<dyn Llm>),
-        &hooks,
-        &tools,
-        &mut validators,
-        memory.clone(),
-        &cancel,
-        &builders,
-        None,
-        None,
-        None,
-    )
+    let result = run_turn(mirri_core::loop_engine::run_turn::RunTurnInputs {
+        config: RunTurnConfig::new("turn-1"),
+        llm_resolver: &FixedLlmResolver::new(Arc::clone(&llm) as Arc<dyn Llm>),
+        hooks: &hooks,
+        tools: &tools,
+        validators: &mut validators,
+        memory: memory.clone(),
+        cancel: &cancel,
+        message_builders: &builders,
+        live_callback: None,
+        record_step_usage: None,
+        wire_recorder: None,
+    })
     .await
     .expect("turn should return, not error");
 
@@ -4350,19 +4356,19 @@ async fn should_abort_with_interrupted_anchor_when_stream_cancelled_mid_flight()
     // And the NEXT request (fresh turn, same memory) contains the delivered
     // prefix — the model sees what the user saw.
     let cancel2 = CancelToken::new();
-    run_turn(
-        RunTurnConfig::new("turn-2"),
-        &FixedLlmResolver::new(Arc::clone(&llm) as Arc<dyn Llm>),
-        &hooks,
-        &tools,
-        &mut validators,
-        memory.clone(),
-        &cancel2,
-        &builders,
-        None,
-        None,
-        None,
-    )
+    run_turn(mirri_core::loop_engine::run_turn::RunTurnInputs {
+        config: RunTurnConfig::new("turn-2"),
+        llm_resolver: &FixedLlmResolver::new(Arc::clone(&llm) as Arc<dyn Llm>),
+        hooks: &hooks,
+        tools: &tools,
+        validators: &mut validators,
+        memory: memory.clone(),
+        cancel: &cancel2,
+        message_builders: &builders,
+        live_callback: None,
+        record_step_usage: None,
+        wire_recorder: None,
+    })
     .await
     .expect("second turn should succeed");
 
@@ -4403,19 +4409,19 @@ async fn should_record_interrupted_closure_events_to_wire_when_recorder_installe
     let recorder = CollectingWireRecorder(Arc::clone(&recorded));
 
     // When the turn aborts
-    let result = run_turn(
-        RunTurnConfig::new("turn-1"),
-        &FixedLlmResolver::new(Arc::new(llm)),
-        &hooks,
-        &tools,
-        &mut validators,
-        memory.clone(),
-        &cancel,
-        &builders,
-        None,
-        None,
-        Some(&recorder as &dyn WireOpRecorder),
-    )
+    let result = run_turn(mirri_core::loop_engine::run_turn::RunTurnInputs {
+        config: RunTurnConfig::new("turn-1"),
+        llm_resolver: &FixedLlmResolver::new(Arc::new(llm)),
+        hooks: &hooks,
+        tools: &tools,
+        validators: &mut validators,
+        memory: memory.clone(),
+        cancel: &cancel,
+        message_builders: &builders,
+        live_callback: None,
+        record_step_usage: None,
+        wire_recorder: Some(&recorder as &dyn WireOpRecorder),
+    })
     .await
     .expect("turn should return, not error");
     assert_eq!(result.stop_reason, TurnStopReason::Aborted);
@@ -4494,19 +4500,19 @@ async fn should_use_the_switched_llm_for_the_next_step_when_the_resolver_changes
     let builders = make_message_builders();
 
     // When the turn runs with the echo tool registered
-    let result = run_turn(
-        RunTurnConfig::new("turn-1"),
-        &resolver,
-        &hooks,
-        &tools,
-        &mut validators,
-        memory.clone(),
-        &cancel,
-        &builders,
-        None,
-        None,
-        None,
-    )
+    let result = run_turn(mirri_core::loop_engine::run_turn::RunTurnInputs {
+        config: RunTurnConfig::new("turn-1"),
+        llm_resolver: &resolver,
+        hooks: &hooks,
+        tools: &tools,
+        validators: &mut validators,
+        memory: memory.clone(),
+        cancel: &cancel,
+        message_builders: &builders,
+        live_callback: None,
+        record_step_usage: None,
+        wire_recorder: None,
+    })
     .await
     .expect("turn should succeed");
 
@@ -4549,19 +4555,19 @@ async fn should_record_request_header_changed_when_media_fallback_switches_proje
     let recorder = CollectingWireRecorder(Arc::clone(&recorded));
 
     // When the turn runs and the fallback projection kicks in
-    let result = run_turn(
-        RunTurnConfig::new("turn-1"),
-        &FixedLlmResolver::new(Arc::new(llm)),
-        &hooks,
-        &tools,
-        &mut validators,
-        memory.clone(),
-        &cancel,
-        &builders,
-        None,
-        None,
-        Some(&recorder as &dyn WireOpRecorder),
-    )
+    let result = run_turn(mirri_core::loop_engine::run_turn::RunTurnInputs {
+        config: RunTurnConfig::new("turn-1"),
+        llm_resolver: &FixedLlmResolver::new(Arc::new(llm)),
+        hooks: &hooks,
+        tools: &tools,
+        validators: &mut validators,
+        memory: memory.clone(),
+        cancel: &cancel,
+        message_builders: &builders,
+        live_callback: None,
+        record_step_usage: None,
+        wire_recorder: Some(&recorder as &dyn WireOpRecorder),
+    })
     .await
     .expect("turn should succeed with the fallback");
     assert_eq!(result.stop_reason, TurnStopReason::EndTurn);
@@ -5047,18 +5053,18 @@ async fn should_kill_the_real_process_when_a_background_bash_task_is_stopped() {
 
     let process = Arc::new(mirri_os::LocalProcess::new());
     let tasks = Arc::new(TaskManager::new());
-    let started = start_background_command(
-        process.clone(),
-        "sleep 60".into(),
-        None,
-        None,
-        false,
-        "orphan check".into(),
-        Arc::clone(&tasks),
-        "session-1".into(),
-        "agent-main".into(),
-        Vec::new(),
-    )
+    let started = start_background_command(mirri_core::tools::bash::StartBackgroundCommandInputs {
+        process: process.clone(),
+        command: "sleep 60".into(),
+        cwd: None,
+        timeout_secs: None,
+        lifetime_exempt: false,
+        description: "orphan check".into(),
+        tasks: Arc::clone(&tasks),
+        session_id: "session-1".into(),
+        dispatcher: "agent-main".into(),
+        env_allowlist: Vec::new(),
+    })
     .await;
     let started_text = match &started.output {
         mirri_core::tool::ToolOutput::Text(text) => text.clone(),

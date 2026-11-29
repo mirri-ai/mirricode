@@ -77,7 +77,7 @@ impl EngineBridge {
     ///
     /// The home roots the engine's config.toml / profiles / plugins / MCP
     /// discovery and the session persistence root (see
-    /// [`EmbeddedServer::for_workspace_root`]); `None` keeps the env-based
+    /// `EmbeddedServer::for_workspace_root`); `None` keeps the env-based
     /// resolution. The NAPI `createEngine(homeDir, skillDirs)` path threads
     /// the TS harness's isolated `homeDir` and the SDK's `skillDirs` through
     /// here: non-empty `skill_dirs` replace the engine's default user/project

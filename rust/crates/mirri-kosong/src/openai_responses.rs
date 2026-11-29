@@ -119,7 +119,7 @@ struct PendingResponseToolCall {
 /// SSE dispatcher for OpenAI Responses API streaming responses.
 ///
 /// The Responses API uses typed SSE events (`event: response.xxx`), but the
-/// [`SseLineReader`] only surfaces the `data:` payload. Each `data:` JSON
+/// [`SseLineReader`](crate::streaming::SseLineReader) only surfaces the `data:` payload. Each `data:` JSON
 /// object carries a `type` field that identifies the event, so routing is
 /// performed on the JSON `type` rather than the SSE `event:` line.
 ///

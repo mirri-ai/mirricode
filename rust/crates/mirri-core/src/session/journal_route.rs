@@ -1,6 +1,6 @@
 //! Per-subagent journal routing (B4 T7, D-55 — SDR-B4-02).
 //!
-//! A spawned child's [`TurnFlow`] records through a
+//! A spawned child's [`TurnFlow`](crate::turn_flow::TurnFlow) records through a
 //! [`RoutedWireRecorder`]: child-domain ops (the child's own context,
 //! turn, usage, llm, and turn-time event ops) land in the child's own
 //! `agents/<agent_id>/wire.jsonl` journal, while session-domain ops
@@ -22,7 +22,7 @@
 //!
 //! The full classification table (every `WireOp` variant) is recorded in
 //! SDR-B4-02 and pinned by
-//! [`should_classify_every_wire_op_variant_without_a_default_arm`].
+//! `should_classify_every_wire_op_variant_without_a_default_arm`.
 
 use std::future::Future;
 use std::pin::Pin;

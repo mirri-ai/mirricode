@@ -2421,6 +2421,10 @@ async fn handle_mock_connection(
     stream.shutdown().await
 }
 
+// 8 arguments is deliberate: this is the thin adapter over the request
+// handler's eight request fields, and the single call site passes its
+// same-named locals straight through — a parameter object would mirror
+// them 1:1 with no clarity gain (B4 evaluation, plan 2026-11-28).
 #[allow(clippy::too_many_arguments)]
 fn mock_route(
     base_url: &str,

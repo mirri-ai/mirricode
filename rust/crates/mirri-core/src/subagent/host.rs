@@ -30,6 +30,16 @@
 //! → SessionScope`). The weak ref is upgraded inside the completion future,
 //! which always runs while the session is alive.
 
+// clippy::await_holding_lock is allowed module-wide per SDR-B4-01: the
+// subagent host deliberately spans parking_lot read guards across `.await`
+// (the turn-long read-lock shape, same as the main agent's dispatch).
+// parking_lot's `send_guard` makes the guard `Send`, so the completion
+// future stays a plain async tree with no `block_on` — the ruling that a
+// read guard held across `.await` is sound here.
+#![allow(clippy::await_holding_lock)]
+
+use crate::session::agent_status::AgentStatusPublisherParts;
+use crate::turn_flow::RunOneTurnInputs;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
@@ -357,6 +367,18 @@ fn parse_thinking_effort(effort: &str) -> Option<ThinkingEffort> {
     serde_json::from_value(serde_json::Value::String(effort.to_string())).ok()
 }
 
+/// Parameter object for `new` — one argument instead of 8.
+pub struct SessionSubagentHostParts {
+    pub session: Weak<SessionScope>,
+    pub profile_manager: Arc<ProfileManager>,
+    pub parent_agent_id: AgentId,
+    pub parent_config: AgentScopeConfig,
+    pub llm_factory: Arc<dyn SubagentLlmFactory>,
+    pub turn_flow_config: TurnFlowConfig,
+    pub model_catalog: Option<Arc<dyn ModelCatalog>>,
+    pub event_bus: Option<Arc<EventBus>>,
+}
+
 impl SessionSubagentHost {
     /// Build a production subagent host.
     ///
@@ -367,17 +389,8 @@ impl SessionSubagentHost {
     /// present) validates `model` overrides in [`SubagentHost::spawn`] and
     /// populates real capabilities in [`SubagentHost::available_profiles`].
     /// `event_bus` (when present) receives the subagent lifecycle events.
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        session: Weak<SessionScope>,
-        profile_manager: Arc<ProfileManager>,
-        parent_agent_id: AgentId,
-        parent_config: AgentScopeConfig,
-        llm_factory: Arc<dyn SubagentLlmFactory>,
-        turn_flow_config: TurnFlowConfig,
-        model_catalog: Option<Arc<dyn ModelCatalog>>,
-        event_bus: Option<Arc<EventBus>>,
-    ) -> Self {
+        pub fn new(inputs: SessionSubagentHostParts) -> Self {
+            let SessionSubagentHostParts { session, profile_manager, parent_agent_id, parent_config, llm_factory, turn_flow_config, model_catalog, event_bus } = inputs;
         Self {
             session,
             profile_manager,
@@ -400,7 +413,7 @@ impl SessionSubagentHost {
     }
 
     /// Bind the spawning turn's asked-ops ledger (V15 / D.2 m3 — see
-    /// [`Self::asked_ops`]): the Agent / AgentSwarm tool face passes the
+    /// `Self::asked_ops`): the Agent / AgentSwarm tool face passes the
     /// executing turn's ledger handle so child flows record their
     /// permission outcomes into the same trace the cron run spawner
     /// drains; nested hosts inherit the parent host's handle.
@@ -412,7 +425,7 @@ impl SessionSubagentHost {
         self
     }
 
-    /// Bind the session's turn-id allocator (see [`Self::turn_id_source`])
+    /// Bind the session's turn-id allocator (see `Self::turn_id_source`)
     /// — the handle `SessionArtifacts::turn_id_counter` hands out. The
     /// create/resume assembly wires it right after resolving the session's
     /// artifacts; nested hosts inherit the parent host's handle so the
@@ -423,7 +436,7 @@ impl SessionSubagentHost {
     }
 
     /// Bind the server-injected home for oversized tool-result
-    /// persistence (see [`Self::tool_result_home`]) — the embedded
+    /// persistence (see `Self::tool_result_home`) — the embedded
     /// server's create/resume/fork paths pass the injected home so child
     /// flows persist under the same root as the main agent's flow;
     /// unbound hosts fall back to the env-based brand home.
@@ -581,7 +594,7 @@ impl SessionSubagentHost {
     }
 
     /// Set the calling agent's profile name — the R3-4 subagent-allowlist
-    /// seam (see [`Self::caller_profile_name`]). Production callers leave
+    /// seam (see `Self::caller_profile_name`). Production callers leave
     /// the host unbound (the session's main agent runs as the default
     /// profile); a future profile-bind channel and the enforcement tests
     /// use this to exercise the named-caller arm.
@@ -610,7 +623,7 @@ impl SessionSubagentHost {
     /// most once (later calls are ignored): the binding point is a fixed
     /// point in the parent's lifetime, never a moving one.
     ///
-    /// The handle is stored WEAKLY (see [`Self::parent_config_shared`]): the
+    /// The handle is stored WEAKLY (see `Self::parent_config_shared`): the
     /// parent config's `subagent_host` points strongly back at this host, so
     /// a strong binding would leak the session's whole subagent tree.
     pub fn set_parent_config_shared(&self, shared: Arc<RwLock<AgentScopeConfig>>) {
@@ -767,16 +780,16 @@ impl SubagentHost for SessionSubagentHost {
         // reference stays weak).
         let child_config_for_nested_host = config.clone();
         let nested_host = Arc::new(
-            SessionSubagentHost::new(
-                Weak::clone(&self.session),
-                Arc::clone(&self.profile_manager),
-                AgentId::new(&agent_id),
-                child_config_for_nested_host,
-                Arc::clone(&self.llm_factory),
-                self.turn_flow_config.clone(),
-                self.model_catalog.clone(),
-                self.event_bus.clone(),
-            )
+            SessionSubagentHost::new(SessionSubagentHostParts {
+        session: Weak::clone(&self.session),
+        profile_manager: Arc::clone(&self.profile_manager),
+        parent_agent_id: AgentId::new(&agent_id),
+        parent_config: child_config_for_nested_host,
+        llm_factory: Arc::clone(&self.llm_factory),
+        turn_flow_config: self.turn_flow_config.clone(),
+        model_catalog: self.model_catalog.clone(),
+        event_bus: self.event_bus.clone(),
+    })
             .with_nesting_limits(self.nesting_depth + 1, self.max_nesting_depth)
             .with_turn_id_source(self.turn_id_source.clone())
             .with_tool_result_home(self.tool_result_home.clone())
@@ -948,7 +961,6 @@ impl SubagentHost for SessionSubagentHost {
             // run + distill phase (SDR-B4-01 risk table — the same
             // turn-long read-lock shape as the main agent's dispatch, made
             // Send through parking_lot's send_guard).
-            #[allow(clippy::await_holding_lock)]
             async move {
                 let running_guard = running_guard;
                 let session = match session_weak.upgrade() {
@@ -1276,16 +1288,16 @@ impl SubagentHost for SessionSubagentHost {
                         if let Some(ref bus) = event_bus_for_flow {
                             let compaction_handle = turn_flow.compaction_handle();
                             turn_flow.set_status_publisher(Some(Arc::new(
-                                crate::session::agent_status::AgentStatusPublisher::new(
-                                    Arc::clone(bus),
-                                    child_agent_id.clone(),
-                                    agent.context_memory(),
-                                    compaction_handle,
-                                    agent.usage_service(),
-                                    agent.config(),
-                                    agent.plan(),
-                                    agent.swarm_mode(),
-                                ),
+                                crate::session::agent_status::AgentStatusPublisher::new(AgentStatusPublisherParts {
+        bus: Arc::clone(bus),
+        agent_id: child_agent_id.clone(),
+        context_memory: agent.context_memory(),
+        compaction: compaction_handle,
+        usage: agent.usage_service(),
+        config: agent.config(),
+        plan: agent.plan(),
+        swarm_mode: agent.swarm_mode(),
+    }),
                             )));
                         }
                         turn_flow.set_wire_turn_id(Some(wire_turn_id));
@@ -1389,23 +1401,17 @@ impl SubagentHost for SessionSubagentHost {
                         let mut validators = ValidatorCache::new();
 
                         turn_flow
-                            .run_one_turn(
-                                prompt_parts,
-                                PromptOrigin::SystemTrigger,
-                                Arc::clone(&memory),
-                                &tools,
-                                // The child's provider is fixed at spawn
-                                // time — the subagent host builds one LLM
-                                // per child turn (no dynamic model).
-                                Arc::new(FixedLlmResolver::new(llm)),
-                                &cancel,
-                                &mut validators,
-                                live_callback,
-                                // Subagent prompts never carry the admission
-                                // stamp (ADR-006 — inline skill references
-                                // resolve on the main session's send path).
-                                None,
-                            )
+                            .run_one_turn(RunOneTurnInputs {
+        prompt: prompt_parts,
+        origin: PromptOrigin::SystemTrigger,
+        memory: Arc::clone(&memory),
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(llm)), // fixed provider at spawn: one LLM per child turn (no dynamic model)
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback,
+        with_skills: None, // subagent prompts never carry the admission stamp (ADR-006)
+    })
                             .await
                     };
                     // Panic isolation parity: the old spawn_blocking surface
@@ -1525,18 +1531,18 @@ impl SubagentHost for SessionSubagentHost {
                         // of escaping to the tool scheduler and surfacing as
                         // a misleading drop-guard "cancelled".
                         match futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(
-                            distill_summary(
-                                &mut turn_flow,
-                                &agent,
-                                policy,
-                                &memory,
-                                &tools,
-                                &llm_for_distill,
-                                &cancel,
-                                &mut ValidatorCache::new(),
-                                &live_callback_for_distill,
-                                &routed_recorder,
-                            ),
+                            distill_summary(DistillSummaryInputs {
+        turn_flow: &mut turn_flow,
+        agent: &agent,
+        policy,
+        memory: &memory,
+        tools: &tools,
+        llm: &llm_for_distill,
+        cancel: &cancel,
+        validators: &mut ValidatorCache::new(),
+        live_callback: &live_callback_for_distill,
+        recorder: &routed_recorder,
+    }),
                         ))
                         .await
                         {
@@ -1791,7 +1797,6 @@ impl SubagentHost for SessionSubagentHost {
             // run + distill phase (SDR-B4-01 risk table — the same
             // turn-long read-lock shape as the main agent's dispatch, made
             // Send through parking_lot's send_guard).
-            #[allow(clippy::await_holding_lock)]
             async move {
                 let running_guard = running_guard;
                 let session = match session_weak.upgrade() {
@@ -1991,16 +1996,16 @@ impl SubagentHost for SessionSubagentHost {
                         if let Some(ref bus) = event_bus_for_flow {
                             let compaction_handle = turn_flow.compaction_handle();
                             turn_flow.set_status_publisher(Some(Arc::new(
-                                crate::session::agent_status::AgentStatusPublisher::new(
-                                    Arc::clone(bus),
-                                    child_agent_id.clone(),
-                                    agent.context_memory(),
-                                    compaction_handle,
-                                    agent.usage_service(),
-                                    agent.config(),
-                                    agent.plan(),
-                                    agent.swarm_mode(),
-                                ),
+                                crate::session::agent_status::AgentStatusPublisher::new(AgentStatusPublisherParts {
+        bus: Arc::clone(bus),
+        agent_id: child_agent_id.clone(),
+        context_memory: agent.context_memory(),
+        compaction: compaction_handle,
+        usage: agent.usage_service(),
+        config: agent.config(),
+        plan: agent.plan(),
+        swarm_mode: agent.swarm_mode(),
+    }),
                             )));
                         }
                         turn_flow.set_wire_turn_id(Some(wire_turn_id));
@@ -2086,21 +2091,17 @@ impl SubagentHost for SessionSubagentHost {
                         match prompt_parts {
                             Some(parts) => {
                                 turn_flow
-                                    .run_one_turn(
-                                        parts,
-                                        PromptOrigin::SystemTrigger,
-                                        Arc::clone(&memory),
-                                        &tools,
-                                        // Fixed provider — see the spawn
-                                        // face's comment.
-                                        Arc::new(FixedLlmResolver::new(llm)),
-                                        &cancel,
-                                        &mut validators,
-                                        live_callback,
-                                        // No admission stamp on subagent
-                                        // prompts (ADR-006).
-                                        None,
-                                    )
+                                    .run_one_turn(RunOneTurnInputs {
+        prompt: parts,
+        origin: PromptOrigin::SystemTrigger,
+        memory: Arc::clone(&memory),
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(llm)), // fixed provider — see the spawn face's comment
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback,
+        with_skills: None, // no admission stamp on subagent prompts (ADR-006)
+    })
                                     .await
                             }
                             None => {
@@ -2223,18 +2224,18 @@ impl SubagentHost for SessionSubagentHost {
                         // of escaping to the tool scheduler and surfacing as
                         // a misleading drop-guard "cancelled".
                         match futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(
-                            distill_summary(
-                                &mut turn_flow,
-                                &agent,
-                                policy,
-                                &memory,
-                                &tools,
-                                &llm_for_distill,
-                                &cancel,
-                                &mut ValidatorCache::new(),
-                                &live_callback_for_distill,
-                                &routed_recorder,
-                            ),
+                            distill_summary(DistillSummaryInputs {
+        turn_flow: &mut turn_flow,
+        agent: &agent,
+        policy,
+        memory: &memory,
+        tools: &tools,
+        llm: &llm_for_distill,
+        cancel: &cancel,
+        validators: &mut ValidatorCache::new(),
+        live_callback: &live_callback_for_distill,
+        recorder: &routed_recorder,
+    }),
                         ))
                         .await
                         {
@@ -2445,6 +2446,20 @@ enum DistillError {
     MaxTokens,
 }
 
+/// Parameter object for `distill_summary` — one argument instead of 10.
+struct DistillSummaryInputs<'a, 'b> {
+    pub turn_flow: &'a mut tokio::sync::MutexGuard<'b, TurnFlow>,
+    pub agent: &'a AgentScope,
+    pub policy: &'a ProfileSummaryPolicy,
+    pub memory: &'a Arc<Mutex<crate::context_memory::ContextMemory>>,
+    pub tools: &'a crate::tool_registry::ToolManager,
+    pub llm: &'a Arc<dyn Llm>,
+    pub cancel: &'a crate::CancelToken,
+    pub validators: &'a mut ValidatorCache,
+    pub live_callback: &'a Option<crate::loop_engine::LiveEventCallback>,
+    pub recorder: &'a Arc<dyn crate::loop_engine::WireOpRecorder>,
+}
+
 /// Distill the child's final summary against the profile's
 /// [`ProfileSummaryPolicy`] (B4 T6, D-61 — TS `runAgentTurn.ts:126-159`):
 ///
@@ -2458,19 +2473,8 @@ enum DistillError {
 /// Shared by the spawn and resume faces (the G17 run-face principle): both
 /// hold the turn-flow mutex and the tools read guard for the whole
 /// run-plus-distill phase.
-#[allow(clippy::too_many_arguments)]
-async fn distill_summary(
-    turn_flow: &mut tokio::sync::MutexGuard<'_, TurnFlow>,
-    agent: &AgentScope,
-    policy: &ProfileSummaryPolicy,
-    memory: &Arc<Mutex<crate::context_memory::ContextMemory>>,
-    tools: &crate::tool_registry::ToolManager,
-    llm: &Arc<dyn Llm>,
-    cancel: &crate::CancelToken,
-    validators: &mut ValidatorCache,
-    live_callback: &Option<crate::loop_engine::LiveEventCallback>,
-    recorder: &Arc<dyn crate::loop_engine::WireOpRecorder>,
-) -> Result<String, DistillError> {
+async fn distill_summary(inputs: DistillSummaryInputs<'_, '_>) -> Result<String, DistillError> {
+    let DistillSummaryInputs { turn_flow, agent, policy, memory, tools, llm, cancel, validators, live_callback, recorder } = inputs;
     let mut summary = extract_last_assistant_text(agent);
     if summary.trim().len() >= policy.min_chars {
         return Ok(summary);
@@ -2482,21 +2486,17 @@ async fn distill_summary(
         // continuation prompt.
         record_subagent_turn_prompt(recorder, &policy.continuation_prompt).await;
         let result = turn_flow
-            .run_one_turn(
-                vec![ContentPart::Text {
-                    text: policy.continuation_prompt.clone(),
-                }],
-                PromptOrigin::SystemTrigger,
-                Arc::clone(memory),
-                tools,
-                Arc::new(FixedLlmResolver::new(Arc::clone(llm))),
-                cancel,
-                validators,
-                live_callback.clone(),
-                // Distill continuations are engine-internal system turns —
-                // no admission stamp (ADR-006).
-                None,
-            )
+            .run_one_turn(RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: policy.continuation_prompt.clone(), }],
+        origin: PromptOrigin::SystemTrigger,
+        memory: Arc::clone(memory),
+        tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::clone(llm))),
+        cancel,
+        validators,
+        live_callback: live_callback.clone(),
+        with_skills: None, // distill continuations are engine-internal system turns — no admission stamp (ADR-006)
+    })
             .await
             .map_err(DistillError::Turn)?;
         record_subagent_turn_ended(recorder, &result).await;
@@ -3024,16 +3024,16 @@ mod tests {
         // Verify that SessionSubagentHost can be constructed.
         let profile_manager = Arc::new(ProfileManager::new());
         let config = AgentScopeConfig::default();
-        let host = SessionSubagentHost::new(
-            Weak::new(), // no session — won't be used in this test
-            profile_manager,
-            AgentId::new("main"),
-            config,
-            Arc::new(FailingLlmFactory),
-            TurnFlowConfig::default(),
-            None,
-            None,
-        );
+        let host = SessionSubagentHost::new(SessionSubagentHostParts {
+        session: Weak::new(),
+        profile_manager,
+        parent_agent_id: AgentId::new("main"),
+        parent_config: config,
+        llm_factory: Arc::new(FailingLlmFactory),
+        turn_flow_config: TurnFlowConfig::default(),
+        model_catalog: None,
+        event_bus: None,
+    });
         // The host should have an empty children map.
         let children = host.children.lock().unwrap();
         assert!(children.is_empty());
@@ -3044,16 +3044,16 @@ mod tests {
     fn should_return_error_when_resuming_unknown_agent() {
         let profile_manager = Arc::new(ProfileManager::new());
         let config = AgentScopeConfig::default();
-        let host = SessionSubagentHost::new(
-            Weak::new(),
-            profile_manager,
-            AgentId::new("main"),
-            config,
-            Arc::new(FailingLlmFactory),
-            TurnFlowConfig::default(),
-            None,
-            None,
-        );
+        let host = SessionSubagentHost::new(SessionSubagentHostParts {
+        session: Weak::new(),
+        profile_manager,
+        parent_agent_id: AgentId::new("main"),
+        parent_config: config,
+        llm_factory: Arc::new(FailingLlmFactory),
+        turn_flow_config: TurnFlowConfig::default(),
+        model_catalog: None,
+        event_bus: None,
+    });
 
         let result = host.resume(ResumeRequest {
             agent_id: "nonexistent".to_string(),
@@ -3077,16 +3077,16 @@ mod tests {
         let log_path = tmp.path().join("hooks.log");
         let session = make_session(SessionScopeConfig::default());
         register_hook_recorders(&session, &log_path);
-        let host = SessionSubagentHost::new(
-            Arc::downgrade(&session),
-            make_profile_manager(),
-            AgentId::new("main"),
-            AgentScopeConfig::default(),
-            Arc::new(FailingLlmFactory),
-            TurnFlowConfig::default(),
-            None,
-            None,
-        );
+        let host = SessionSubagentHost::new(SessionSubagentHostParts {
+        session: Arc::downgrade(&session),
+        profile_manager: make_profile_manager(),
+        parent_agent_id: AgentId::new("main"),
+        parent_config: AgentScopeConfig::default(),
+        llm_factory: Arc::new(FailingLlmFactory),
+        turn_flow_config: TurnFlowConfig::default(),
+        model_catalog: None,
+        event_bus: None,
+    });
 
         // When the subagent is spawned (LLM construction fails, so SubagentStop
         // fires on that exit path too)
@@ -3125,16 +3125,16 @@ mod tests {
         let log_path = tmp.path().join("hooks.log");
         let session = make_session(SessionScopeConfig::default());
         register_hook_recorders(&session, &log_path);
-        let host = SessionSubagentHost::new(
-            Arc::downgrade(&session),
-            make_profile_manager(),
-            AgentId::new("main"),
-            AgentScopeConfig::default(),
-            Arc::new(StaticLlmFactory),
-            TurnFlowConfig::default(),
-            None,
-            None,
-        );
+        let host = SessionSubagentHost::new(SessionSubagentHostParts {
+        session: Arc::downgrade(&session),
+        profile_manager: make_profile_manager(),
+        parent_agent_id: AgentId::new("main"),
+        parent_config: AgentScopeConfig::default(),
+        llm_factory: Arc::new(StaticLlmFactory),
+        turn_flow_config: TurnFlowConfig::default(),
+        model_catalog: None,
+        event_bus: None,
+    });
 
         // When the subagent runs a full turn to completion
         let mut handle = spawn_with_host(&host, CancelToken::new());
@@ -3165,16 +3165,16 @@ mod tests {
         let log_path = tmp.path().join("hooks.log");
         let session = make_session(SessionScopeConfig::default());
         register_hook_recorders(&session, &log_path);
-        let host = SessionSubagentHost::new(
-            Arc::downgrade(&session),
-            make_profile_manager(),
-            AgentId::new("main"),
-            AgentScopeConfig::default(),
-            Arc::new(StaticLlmFactory),
-            TurnFlowConfig::default(),
-            None,
-            None,
-        );
+        let host = SessionSubagentHost::new(SessionSubagentHostParts {
+        session: Arc::downgrade(&session),
+        profile_manager: make_profile_manager(),
+        parent_agent_id: AgentId::new("main"),
+        parent_config: AgentScopeConfig::default(),
+        llm_factory: Arc::new(StaticLlmFactory),
+        turn_flow_config: TurnFlowConfig::default(),
+        model_catalog: None,
+        event_bus: None,
+    });
         let cancel = CancelToken::new();
         cancel.cancel();
 
@@ -3220,19 +3220,16 @@ mod tests {
         // bounded here so the test fails instead of hanging); on the fix
         // the natural stop is honored and the cap never engages.
         let factory = Arc::new(CountingLlmFactory::new());
-        let host = SessionSubagentHost::new(
-            Arc::downgrade(&session),
-            make_profile_manager(),
-            AgentId::new("main"),
-            AgentScopeConfig::default(),
-            factory.clone(),
-            TurnFlowConfig {
-                max_steps: Some(3),
-                ..TurnFlowConfig::default()
-            },
-            None,
-            None,
-        );
+        let host = SessionSubagentHost::new(SessionSubagentHostParts {
+        session: Arc::downgrade(&session),
+        profile_manager: make_profile_manager(),
+        parent_agent_id: AgentId::new("main"),
+        parent_config: AgentScopeConfig::default(),
+        llm_factory: factory.clone(),
+        turn_flow_config: TurnFlowConfig { max_steps: Some(3), ..TurnFlowConfig::default() },
+        model_catalog: None,
+        event_bus: None,
+    });
 
         // When the subagent runs a full turn to its natural completion
         let mut handle = spawn_with_host(&host, CancelToken::new());
@@ -3305,19 +3302,16 @@ mod tests {
         // Given a host whose catalog contains the "sonnet" alias
         let profile_manager = make_profile_manager();
         let config = AgentScopeConfig::default();
-        let host = SessionSubagentHost::new(
-            Weak::new(),
-            profile_manager,
-            AgentId::new("main"),
-            config,
-            Arc::new(FailingLlmFactory),
-            TurnFlowConfig::default(),
-            Some(Arc::new(TestCatalog::new(vec![entry(
-                "sonnet",
-                "claude-sonnet-4",
-            )]))),
-            None,
-        );
+        let host = SessionSubagentHost::new(SessionSubagentHostParts {
+        session: Weak::new(),
+        profile_manager,
+        parent_agent_id: AgentId::new("main"),
+        parent_config: config,
+        llm_factory: Arc::new(FailingLlmFactory),
+        turn_flow_config: TurnFlowConfig::default(),
+        model_catalog: Some(Arc::new(TestCatalog::new(vec![entry( "sonnet", "claude-sonnet-4", )]))),
+        event_bus: None,
+    });
 
         // When spawning with a model override that matches the catalog
         let result = host.spawn(SpawnRequest {
@@ -3345,20 +3339,16 @@ mod tests {
         // Given a host whose catalog exposes "sonnet", "opus", and "haiku"
         let profile_manager = make_profile_manager();
         let config = AgentScopeConfig::default();
-        let host = SessionSubagentHost::new(
-            Weak::new(),
-            profile_manager,
-            AgentId::new("main"),
-            config,
-            Arc::new(FailingLlmFactory),
-            TurnFlowConfig::default(),
-            Some(Arc::new(TestCatalog::new(vec![
-                entry("sonnet", "claude-sonnet-4"),
-                entry("opus", "claude-opus-4"),
-                entry("haiku", "claude-haiku-4"),
-            ]))),
-            None,
-        );
+        let host = SessionSubagentHost::new(SessionSubagentHostParts {
+        session: Weak::new(),
+        profile_manager,
+        parent_agent_id: AgentId::new("main"),
+        parent_config: config,
+        llm_factory: Arc::new(FailingLlmFactory),
+        turn_flow_config: TurnFlowConfig::default(),
+        model_catalog: Some(Arc::new(TestCatalog::new(vec![ entry("sonnet", "claude-sonnet-4"), entry("opus", "claude-opus-4"), entry("haiku", "claude-haiku-4"), ]))),
+        event_bus: None,
+    });
 
         // When spawning with an unknown model alias
         let result = host.spawn(SpawnRequest {
@@ -3400,16 +3390,16 @@ mod tests {
         sonnet.capabilities = vec!["vision".to_string(), "tool-use".to_string()];
         let mut opus = entry("opus", "claude-opus-4");
         opus.description = Some("Heavy lifting".to_string());
-        let host = SessionSubagentHost::new(
-            Weak::new(),
-            make_profile_manager(),
-            AgentId::new("main"),
-            AgentScopeConfig::default(),
-            Arc::new(FailingLlmFactory),
-            TurnFlowConfig::default(),
-            Some(Arc::new(TestCatalog::new(vec![sonnet, opus]))),
-            None,
-        );
+        let host = SessionSubagentHost::new(SessionSubagentHostParts {
+        session: Weak::new(),
+        profile_manager: make_profile_manager(),
+        parent_agent_id: AgentId::new("main"),
+        parent_config: AgentScopeConfig::default(),
+        llm_factory: Arc::new(FailingLlmFactory),
+        turn_flow_config: TurnFlowConfig::default(),
+        model_catalog: Some(Arc::new(TestCatalog::new(vec![sonnet, opus]))),
+        event_bus: None,
+    });
 
         // When spawning with a model alias that was not configured
         let result = host.spawn(SpawnRequest {
@@ -3456,16 +3446,16 @@ mod tests {
                 e
             })
             .collect();
-        let host = SessionSubagentHost::new(
-            Weak::new(),
-            make_profile_manager(),
-            AgentId::new("main"),
-            AgentScopeConfig::default(),
-            Arc::new(FailingLlmFactory),
-            TurnFlowConfig::default(),
-            Some(Arc::new(TestCatalog::new(entries))),
-            None,
-        );
+        let host = SessionSubagentHost::new(SessionSubagentHostParts {
+        session: Weak::new(),
+        profile_manager: make_profile_manager(),
+        parent_agent_id: AgentId::new("main"),
+        parent_config: AgentScopeConfig::default(),
+        llm_factory: Arc::new(FailingLlmFactory),
+        turn_flow_config: TurnFlowConfig::default(),
+        model_catalog: Some(Arc::new(TestCatalog::new(entries))),
+        event_bus: None,
+    });
 
         // When spawning with an unknown alias
         let err = host
@@ -3512,16 +3502,16 @@ mod tests {
         // Given a host with a catalog that configures no models
         let profile_manager = make_profile_manager();
         let config = AgentScopeConfig::default();
-        let host = SessionSubagentHost::new(
-            Weak::new(),
-            profile_manager,
-            AgentId::new("main"),
-            config,
-            Arc::new(FailingLlmFactory),
-            TurnFlowConfig::default(),
-            Some(Arc::new(TestCatalog::new(vec![]))),
-            None,
-        );
+        let host = SessionSubagentHost::new(SessionSubagentHostParts {
+        session: Weak::new(),
+        profile_manager,
+        parent_agent_id: AgentId::new("main"),
+        parent_config: config,
+        llm_factory: Arc::new(FailingLlmFactory),
+        turn_flow_config: TurnFlowConfig::default(),
+        model_catalog: Some(Arc::new(TestCatalog::new(vec![]))),
+        event_bus: None,
+    });
 
         // When spawning with any model override
         let result = host.spawn(SpawnRequest {
@@ -3558,19 +3548,16 @@ mod tests {
             .unwrap();
         let mut vision_entry = entry("gpt-4o", "gpt-4o");
         vision_entry.capabilities = vec!["vision".to_string(), "tool-use".to_string()];
-        let host = SessionSubagentHost::new(
-            Weak::new(),
-            profile_manager,
-            AgentId::new("main"),
-            AgentScopeConfig::default(),
-            Arc::new(FailingLlmFactory),
-            TurnFlowConfig::default(),
-            Some(Arc::new(TestCatalog::new(vec![
-                vision_entry,
-                entry("sonnet", "claude-sonnet-4"),
-            ]))),
-            None,
-        );
+        let host = SessionSubagentHost::new(SessionSubagentHostParts {
+        session: Weak::new(),
+        profile_manager,
+        parent_agent_id: AgentId::new("main"),
+        parent_config: AgentScopeConfig::default(),
+        llm_factory: Arc::new(FailingLlmFactory),
+        turn_flow_config: TurnFlowConfig::default(),
+        model_catalog: Some(Arc::new(TestCatalog::new(vec![ vision_entry, entry("sonnet", "claude-sonnet-4"), ]))),
+        event_bus: None,
+    });
 
         // When listing available profiles
         let infos = host.available_profiles();
@@ -3597,19 +3584,16 @@ mod tests {
         profile_manager: Arc<ProfileManager>,
         caller_profile_name: Option<&str>,
     ) -> SessionSubagentHost {
-        SessionSubagentHost::new(
-            Weak::new(), // the completion futures are never awaited here
-            profile_manager,
-            AgentId::new("main"),
-            AgentScopeConfig {
-                model_id: "test-model".to_string(),
-                ..AgentScopeConfig::default()
-            },
-            Arc::new(FailingLlmFactory),
-            TurnFlowConfig::default(),
-            None,
-            None,
-        )
+        SessionSubagentHost::new(SessionSubagentHostParts {
+        session: Weak::new(),
+        profile_manager,
+        parent_agent_id: AgentId::new("main"),
+        parent_config: AgentScopeConfig { model_id: "test-model".to_string(), ..AgentScopeConfig::default() },
+        llm_factory: Arc::new(FailingLlmFactory),
+        turn_flow_config: TurnFlowConfig::default(),
+        model_catalog: None,
+        event_bus: None,
+    })
         .with_caller_profile(caller_profile_name.map(str::to_string))
     }
 
@@ -4102,16 +4086,16 @@ mod tests {
     /// event bus the test can observe.
     fn make_running_host(session: &Arc<SessionScope>) -> (SessionSubagentHost, Arc<EventBus>) {
         let bus = Arc::new(EventBus::new(64));
-        let host = SessionSubagentHost::new(
-            Arc::downgrade(session),
-            make_profile_manager(),
-            AgentId::new("main"),
-            AgentScopeConfig::default(),
-            Arc::new(StaticLlmFactory),
-            TurnFlowConfig::default(),
-            None,
-            Some(Arc::clone(&bus)),
-        );
+        let host = SessionSubagentHost::new(SessionSubagentHostParts {
+        session: Arc::downgrade(session),
+        profile_manager: make_profile_manager(),
+        parent_agent_id: AgentId::new("main"),
+        parent_config: AgentScopeConfig::default(),
+        llm_factory: Arc::new(StaticLlmFactory),
+        turn_flow_config: TurnFlowConfig::default(),
+        model_catalog: None,
+        event_bus: Some(Arc::clone(&bus)),
+    });
         (host, bus)
     }
 
@@ -4171,18 +4155,16 @@ mod tests {
         let bus = Arc::new(EventBus::new(64));
         let mut receiver = bus.subscribe();
         let child_cancel = CancelToken::new();
-        let host = SessionSubagentHost::new(
-            Arc::downgrade(&session),
-            make_profile_manager(),
-            AgentId::new("main"),
-            AgentScopeConfig::default(),
-            Arc::new(ParkingLlmFactory {
-                cancel: child_cancel.clone(),
-            }),
-            TurnFlowConfig::default(),
-            None,
-            Some(Arc::clone(&bus)),
-        );
+        let host = SessionSubagentHost::new(SessionSubagentHostParts {
+        session: Arc::downgrade(&session),
+        profile_manager: make_profile_manager(),
+        parent_agent_id: AgentId::new("main"),
+        parent_config: AgentScopeConfig::default(),
+        llm_factory: Arc::new(ParkingLlmFactory { cancel: child_cancel.clone(), }),
+        turn_flow_config: TurnFlowConfig::default(),
+        model_catalog: None,
+        event_bus: Some(Arc::clone(&bus)),
+    });
         let handle = spawn_with_host(&host, child_cancel.clone());
         let agent_id = handle.agent_id.clone();
         let runner = tokio::spawn(async move {
@@ -4372,17 +4354,16 @@ mod tests {
     async fn should_publish_failed_when_a_resume_encounters_an_error() {
         let session = make_session(SessionScopeConfig::default());
         let bus = Arc::new(EventBus::new(64));
-        let host = SessionSubagentHost::new(
-            Arc::downgrade(&session),
-            make_profile_manager(),
-            AgentId::new("main"),
-            AgentScopeConfig::default(),
-            // Every LLM construction fails — both the spawn and the resume.
-            Arc::new(FailingLlmFactory),
-            TurnFlowConfig::default(),
-            None,
-            Some(Arc::clone(&bus)),
-        );
+        let host = SessionSubagentHost::new(SessionSubagentHostParts {
+        session: Arc::downgrade(&session),
+        profile_manager: make_profile_manager(),
+        parent_agent_id: AgentId::new("main"),
+        parent_config: AgentScopeConfig::default(),
+        llm_factory: Arc::new(FailingLlmFactory),
+        turn_flow_config: TurnFlowConfig::default(),
+        model_catalog: None,
+        event_bus: Some(Arc::clone(&bus)),
+    });
         let mut receiver = bus.subscribe();
         let mut handle = spawn_with_host(&host, CancelToken::new());
         let agent_id = handle.agent_id.clone();
@@ -4485,16 +4466,16 @@ mod tests {
     async fn should_publish_subagent_suspended_when_the_host_is_notified() {
         let bus = Arc::new(EventBus::new(16));
         let mut rx = bus.subscribe();
-        let host = SessionSubagentHost::new(
-            Weak::new(),
-            make_profile_manager(),
-            AgentId::new("main"),
-            AgentScopeConfig::default(),
-            Arc::new(FailingLlmFactory),
-            TurnFlowConfig::default(),
-            None,
-            Some(Arc::clone(&bus)),
-        );
+        let host = SessionSubagentHost::new(SessionSubagentHostParts {
+        session: Weak::new(),
+        profile_manager: make_profile_manager(),
+        parent_agent_id: AgentId::new("main"),
+        parent_config: AgentScopeConfig::default(),
+        llm_factory: Arc::new(FailingLlmFactory),
+        turn_flow_config: TurnFlowConfig::default(),
+        model_catalog: None,
+        event_bus: Some(Arc::clone(&bus)),
+    });
         host.notify_suspended("agent-1", &SuspendCause::RateLimit);
         match rx.try_recv() {
             Ok(SessionEvent::SubagentSuspended {
@@ -4622,16 +4603,16 @@ mod tests {
         let bus = Arc::new(EventBus::new(16));
         let mut rx = bus.subscribe();
         let session = make_session(SessionScopeConfig::default());
-        let host = SessionSubagentHost::new(
-            Arc::downgrade(&session),
-            make_profile_manager(),
-            AgentId::new("main"),
-            AgentScopeConfig::default(),
-            Arc::new(SharedRateLimitFactory(Arc::clone(&llm))),
-            TurnFlowConfig::default(),
-            None,
-            Some(Arc::clone(&bus)),
-        );
+        let host = SessionSubagentHost::new(SessionSubagentHostParts {
+        session: Arc::downgrade(&session),
+        profile_manager: make_profile_manager(),
+        parent_agent_id: AgentId::new("main"),
+        parent_config: AgentScopeConfig::default(),
+        llm_factory: Arc::new(SharedRateLimitFactory(Arc::clone(&llm))),
+        turn_flow_config: TurnFlowConfig::default(),
+        model_catalog: None,
+        event_bus: Some(Arc::clone(&bus)),
+    });
         let mut handle = host
             .spawn(SpawnRequest {
                 profile_name: "coder".to_string(),
@@ -4683,16 +4664,16 @@ mod tests {
         let bus = Arc::new(EventBus::new(16));
         let mut rx = bus.subscribe();
         let session = make_session(SessionScopeConfig::default());
-        let host = SessionSubagentHost::new(
-            Arc::downgrade(&session),
-            make_profile_manager(),
-            AgentId::new("main"),
-            AgentScopeConfig::default(),
-            Arc::new(SharedRateLimitFactory(Arc::clone(&llm))),
-            TurnFlowConfig::default(),
-            None,
-            Some(Arc::clone(&bus)),
-        );
+        let host = SessionSubagentHost::new(SessionSubagentHostParts {
+        session: Arc::downgrade(&session),
+        profile_manager: make_profile_manager(),
+        parent_agent_id: AgentId::new("main"),
+        parent_config: AgentScopeConfig::default(),
+        llm_factory: Arc::new(SharedRateLimitFactory(Arc::clone(&llm))),
+        turn_flow_config: TurnFlowConfig::default(),
+        model_catalog: None,
+        event_bus: Some(Arc::clone(&bus)),
+    });
         let mut handle = host
             .spawn(SpawnRequest {
                 profile_name: "coder".to_string(),
@@ -4731,16 +4712,16 @@ mod tests {
     async fn should_retry_the_failed_turn_on_the_same_identity_without_a_new_prompt() {
         let llm = RateLimitRecoveryLlm::new();
         let session = make_session(SessionScopeConfig::default());
-        let host = SessionSubagentHost::new(
-            Arc::downgrade(&session),
-            make_profile_manager(),
-            AgentId::new("main"),
-            AgentScopeConfig::default(),
-            Arc::new(SharedRateLimitFactory(Arc::clone(&llm))),
-            TurnFlowConfig::default(),
-            None,
-            None,
-        );
+        let host = SessionSubagentHost::new(SessionSubagentHostParts {
+        session: Arc::downgrade(&session),
+        profile_manager: make_profile_manager(),
+        parent_agent_id: AgentId::new("main"),
+        parent_config: AgentScopeConfig::default(),
+        llm_factory: Arc::new(SharedRateLimitFactory(Arc::clone(&llm))),
+        turn_flow_config: TurnFlowConfig::default(),
+        model_catalog: None,
+        event_bus: None,
+    });
         let cancel = CancelToken::new();
         let mut handle = host
             .spawn(SpawnRequest {
@@ -4839,16 +4820,16 @@ mod tests {
         let bus = Arc::new(EventBus::new(16));
         let mut rx = bus.subscribe();
         let session = make_session(SessionScopeConfig::default());
-        let host = SessionSubagentHost::new(
-            Arc::downgrade(&session),
-            make_profile_manager(),
-            AgentId::new("main"),
-            AgentScopeConfig::default(),
-            Arc::new(StaticLlmFactory),
-            TurnFlowConfig::default(),
-            None,
-            Some(Arc::clone(&bus)),
-        );
+        let host = SessionSubagentHost::new(SessionSubagentHostParts {
+        session: Arc::downgrade(&session),
+        profile_manager: make_profile_manager(),
+        parent_agent_id: AgentId::new("main"),
+        parent_config: AgentScopeConfig::default(),
+        llm_factory: Arc::new(StaticLlmFactory),
+        turn_flow_config: TurnFlowConfig::default(),
+        model_catalog: None,
+        event_bus: Some(Arc::clone(&bus)),
+    });
         let handle = spawn_with_host(&host, CancelToken::new());
         let agent_id = handle.agent_id.clone();
         // When the future is dropped before its first poll (the buffered
@@ -4978,16 +4959,16 @@ mod tests {
     #[tokio::test]
     async fn should_complete_a_turn_on_a_current_thread_runtime_without_panic() {
         let session = make_session(SessionScopeConfig::default());
-        let host = SessionSubagentHost::new(
-            Arc::downgrade(&session),
-            make_profile_manager(),
-            AgentId::new("main"),
-            AgentScopeConfig::default(),
-            Arc::new(StaticLlmFactory),
-            TurnFlowConfig::default(),
-            None,
-            None,
-        );
+        let host = SessionSubagentHost::new(SessionSubagentHostParts {
+        session: Arc::downgrade(&session),
+        profile_manager: make_profile_manager(),
+        parent_agent_id: AgentId::new("main"),
+        parent_config: AgentScopeConfig::default(),
+        llm_factory: Arc::new(StaticLlmFactory),
+        turn_flow_config: TurnFlowConfig::default(),
+        model_catalog: None,
+        event_bus: None,
+    });
 
         let mut handle = spawn_with_host(&host, CancelToken::new());
         let result = (&mut handle.completion).await;
@@ -5015,18 +4996,16 @@ mod tests {
         runtime.block_on(async {
             let reached_llm = Arc::new(tokio::sync::Notify::new());
             let session = make_session(SessionScopeConfig::default());
-            let host = SessionSubagentHost::new(
-                Arc::downgrade(&session),
-                make_profile_manager(),
-                AgentId::new("main"),
-                AgentScopeConfig::default(),
-                Arc::new(HangingLlmFactory {
-                    reached_llm: Arc::clone(&reached_llm),
-                }),
-                TurnFlowConfig::default(),
-                None,
-                None,
-            );
+            let host = SessionSubagentHost::new(SessionSubagentHostParts {
+        session: Arc::downgrade(&session),
+        profile_manager: make_profile_manager(),
+        parent_agent_id: AgentId::new("main"),
+        parent_config: AgentScopeConfig::default(),
+        llm_factory: Arc::new(HangingLlmFactory { reached_llm: Arc::clone(&reached_llm), }),
+        turn_flow_config: TurnFlowConfig::default(),
+        model_catalog: None,
+        event_bus: None,
+    });
 
             // Drive the completion future on the runtime...
             let mut handle = spawn_with_host(&host, CancelToken::new());
@@ -5071,19 +5050,16 @@ mod tests {
         let mode = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let chat_calls = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let session = make_session(SessionScopeConfig::default());
-        let host = SessionSubagentHost::new(
-            Arc::downgrade(&session),
-            make_profile_manager(),
-            AgentId::new("main"),
-            AgentScopeConfig::default(),
-            Arc::new(FlippingLlmFactory {
-                mode: Arc::clone(&mode),
-                chat_calls: Arc::clone(&chat_calls),
-            }),
-            TurnFlowConfig::default(),
-            None,
-            None,
-        );
+        let host = SessionSubagentHost::new(SessionSubagentHostParts {
+        session: Arc::downgrade(&session),
+        profile_manager: make_profile_manager(),
+        parent_agent_id: AgentId::new("main"),
+        parent_config: AgentScopeConfig::default(),
+        llm_factory: Arc::new(FlippingLlmFactory { mode: Arc::clone(&mode), chat_calls: Arc::clone(&chat_calls), }),
+        turn_flow_config: TurnFlowConfig::default(),
+        model_catalog: None,
+        event_bus: None,
+    });
 
         // Given a spawned child whose turn parks on the LLM stream
         let mut handle = spawn_with_host(&host, CancelToken::new());
@@ -5382,24 +5358,16 @@ mod tests {
             .await
             .expect("main agent registered");
         let models = Arc::new(Mutex::new(Vec::new()));
-        let host = SessionSubagentHost::new(
-            Arc::downgrade(&session),
-            profile_manager_with(AgentProfile {
-                name: "coder-nomodel".to_string(),
-                ..AgentProfile::default()
-            }),
-            AgentId::new("main"),
-            AgentScopeConfig {
-                model_id: "model-a".to_string(),
-                ..AgentScopeConfig::default()
-            },
-            Arc::new(ModelRecordingLlmFactory {
-                models: Arc::clone(&models),
-            }),
-            TurnFlowConfig::default(),
-            None,
-            None,
-        );
+        let host = SessionSubagentHost::new(SessionSubagentHostParts {
+        session: Arc::downgrade(&session),
+        profile_manager: profile_manager_with(AgentProfile { name: "coder-nomodel".to_string(), ..AgentProfile::default() }),
+        parent_agent_id: AgentId::new("main"),
+        parent_config: AgentScopeConfig { model_id: "model-a".to_string(), ..AgentScopeConfig::default() },
+        llm_factory: Arc::new(ModelRecordingLlmFactory { models: Arc::clone(&models), }),
+        turn_flow_config: TurnFlowConfig::default(),
+        model_catalog: None,
+        event_bus: None,
+    });
         host.set_parent_config_shared(main.config());
 
         // When the parent switches models to "model-b" and a child is
@@ -5472,25 +5440,16 @@ mod tests {
             .await
             .expect("main agent registered");
         let models = Arc::new(Mutex::new(Vec::new()));
-        let host = SessionSubagentHost::new(
-            Arc::downgrade(&session),
-            profile_manager_with(AgentProfile {
-                name: "coder-default-model".to_string(),
-                default_model: Some("profile-default-model".to_string()),
-                ..AgentProfile::default()
-            }),
-            AgentId::new("main"),
-            AgentScopeConfig {
-                model_id: "model-a".to_string(),
-                ..AgentScopeConfig::default()
-            },
-            Arc::new(ModelRecordingLlmFactory {
-                models: Arc::clone(&models),
-            }),
-            TurnFlowConfig::default(),
-            None,
-            None,
-        );
+        let host = SessionSubagentHost::new(SessionSubagentHostParts {
+        session: Arc::downgrade(&session),
+        profile_manager: profile_manager_with(AgentProfile { name: "coder-default-model".to_string(), default_model: Some("profile-default-model".to_string()), ..AgentProfile::default() }),
+        parent_agent_id: AgentId::new("main"),
+        parent_config: AgentScopeConfig { model_id: "model-a".to_string(), ..AgentScopeConfig::default() },
+        llm_factory: Arc::new(ModelRecordingLlmFactory { models: Arc::clone(&models), }),
+        turn_flow_config: TurnFlowConfig::default(),
+        model_catalog: None,
+        event_bus: None,
+    });
         host.set_parent_config_shared(main.config());
 
         // When the child is spawned without a model
@@ -5548,24 +5507,16 @@ mod tests {
         // whose parent live handle carries an empty model and whose catalog
         // exposes two aliases
         let shared = Arc::new(RwLock::new(AgentScopeConfig::default()));
-        let host = SessionSubagentHost::new(
-            Weak::new(),
-            profile_manager_with(AgentProfile {
-                name: "coder-nomodel".to_string(),
-                ..AgentProfile::default()
-            }),
-            AgentId::new("main"),
-            AgentScopeConfig::default(),
-            Arc::new(ModelRecordingLlmFactory {
-                models: Arc::new(Mutex::new(Vec::new())),
-            }),
-            TurnFlowConfig::default(),
-            Some(Arc::new(TestCatalog::new(vec![
-                entry("sonnet", "claude-sonnet-4"),
-                entry("opus", "claude-opus-4"),
-            ]))),
-            None,
-        );
+        let host = SessionSubagentHost::new(SessionSubagentHostParts {
+        session: Weak::new(),
+        profile_manager: profile_manager_with(AgentProfile { name: "coder-nomodel".to_string(), ..AgentProfile::default() }),
+        parent_agent_id: AgentId::new("main"),
+        parent_config: AgentScopeConfig::default(),
+        llm_factory: Arc::new(ModelRecordingLlmFactory { models: Arc::new(Mutex::new(Vec::new())), }),
+        turn_flow_config: TurnFlowConfig::default(),
+        model_catalog: Some(Arc::new(TestCatalog::new(vec![ entry("sonnet", "claude-sonnet-4"), entry("opus", "claude-opus-4"), ]))),
+        event_bus: None,
+    });
         host.set_parent_config_shared(shared);
 
         // When the child is spawned without a model
@@ -5793,20 +5744,16 @@ mod tests {
             ],
             dispatching_model: "scripted-model",
         };
-        let host = SessionSubagentHost::new(
-            Arc::downgrade(&session),
-            profile_manager,
-            AgentId::new("main"),
-            // Yolo so the child's Agent tool call is not permission-gated.
-            AgentScopeConfig {
-                permission_mode: PermissionMode::Yolo,
-                ..AgentScopeConfig::default()
-            },
-            Arc::new(factory),
-            TurnFlowConfig::default(),
-            None,
-            None,
-        );
+        let host = SessionSubagentHost::new(SessionSubagentHostParts {
+        session: Arc::downgrade(&session),
+        profile_manager,
+        parent_agent_id: AgentId::new("main"),
+        parent_config: AgentScopeConfig { permission_mode: PermissionMode::Yolo, ..AgentScopeConfig::default() },
+        llm_factory: Arc::new(factory),
+        turn_flow_config: TurnFlowConfig::default(),
+        model_catalog: None,
+        event_bus: None,
+    });
 
         let mut handle = spawn_with_host(&host, CancelToken::new());
         let result =
@@ -5854,19 +5801,16 @@ mod tests {
         // The parent's mode flipped at runtime after creation.
         parent.permission_manager().set_mode(PermissionMode::Auto);
 
-        let host = SessionSubagentHost::new(
-            Arc::downgrade(&session),
-            make_profile_manager(),
-            AgentId::new("main"),
-            AgentScopeConfig {
-                permission_mode: PermissionMode::Yolo,
-                ..AgentScopeConfig::default()
-            },
-            Arc::new(StaticLlmFactory),
-            TurnFlowConfig::default(),
-            None,
-            None,
-        );
+        let host = SessionSubagentHost::new(SessionSubagentHostParts {
+        session: Arc::downgrade(&session),
+        profile_manager: make_profile_manager(),
+        parent_agent_id: AgentId::new("main"),
+        parent_config: AgentScopeConfig { permission_mode: PermissionMode::Yolo, ..AgentScopeConfig::default() },
+        llm_factory: Arc::new(StaticLlmFactory),
+        turn_flow_config: TurnFlowConfig::default(),
+        model_catalog: None,
+        event_bus: None,
+    });
 
         let mut handle = spawn_with_host(&host, CancelToken::new());
         let _ = (&mut handle.completion).await.expect("child completes");
@@ -5898,16 +5842,16 @@ mod tests {
             tools.register_user_tool(Arc::new(UpperTool));
         }
 
-        let host = SessionSubagentHost::new(
-            Arc::downgrade(&session),
-            make_profile_manager(),
-            AgentId::new("main"),
-            AgentScopeConfig::default(),
-            Arc::new(StaticLlmFactory),
-            TurnFlowConfig::default(),
-            None,
-            None,
-        );
+        let host = SessionSubagentHost::new(SessionSubagentHostParts {
+        session: Arc::downgrade(&session),
+        profile_manager: make_profile_manager(),
+        parent_agent_id: AgentId::new("main"),
+        parent_config: AgentScopeConfig::default(),
+        llm_factory: Arc::new(StaticLlmFactory),
+        turn_flow_config: TurnFlowConfig::default(),
+        model_catalog: None,
+        event_bus: None,
+    });
 
         let mut handle = spawn_with_host(&host, CancelToken::new());
         let _ = (&mut handle.completion).await.expect("child completes");
@@ -5945,16 +5889,16 @@ mod tests {
             tools.register_mcp_tool("mcp-atlassian".to_string(), Arc::new(UpperTool));
         }
 
-        let host = SessionSubagentHost::new(
-            Arc::downgrade(&session),
-            make_profile_manager(),
-            AgentId::new("main"),
-            AgentScopeConfig::default(),
-            Arc::new(StaticLlmFactory),
-            TurnFlowConfig::default(),
-            None,
-            None,
-        );
+        let host = SessionSubagentHost::new(SessionSubagentHostParts {
+        session: Arc::downgrade(&session),
+        profile_manager: make_profile_manager(),
+        parent_agent_id: AgentId::new("main"),
+        parent_config: AgentScopeConfig::default(),
+        llm_factory: Arc::new(StaticLlmFactory),
+        turn_flow_config: TurnFlowConfig::default(),
+        model_catalog: None,
+        event_bus: None,
+    });
 
         let mut handle = spawn_with_host(&host, CancelToken::new());
         let _ = (&mut handle.completion).await.expect("child completes");
@@ -6008,16 +5952,16 @@ mod tests {
             })
             .unwrap();
 
-        let host = SessionSubagentHost::new(
-            Arc::downgrade(&session),
-            manager,
-            AgentId::new("main"),
-            AgentScopeConfig::default(),
-            Arc::new(StaticLlmFactory),
-            TurnFlowConfig::default(),
-            None,
-            None,
-        );
+        let host = SessionSubagentHost::new(SessionSubagentHostParts {
+        session: Arc::downgrade(&session),
+        profile_manager: manager,
+        parent_agent_id: AgentId::new("main"),
+        parent_config: AgentScopeConfig::default(),
+        llm_factory: Arc::new(StaticLlmFactory),
+        turn_flow_config: TurnFlowConfig::default(),
+        model_catalog: None,
+        event_bus: None,
+    });
 
         let mut handle = host
             .spawn(SpawnRequest {
@@ -6069,16 +6013,16 @@ mod tests {
             script: vec![text_response("ok")],
             dispatching_model: "test-model",
         };
-        let host = SessionSubagentHost::new(
-            Arc::downgrade(&session),
-            profile_manager,
-            AgentId::new("main"),
-            AgentScopeConfig::default(),
-            Arc::new(factory),
-            TurnFlowConfig::default(),
-            None,
-            None,
-        );
+        let host = SessionSubagentHost::new(SessionSubagentHostParts {
+        session: Arc::downgrade(&session),
+        profile_manager,
+        parent_agent_id: AgentId::new("main"),
+        parent_config: AgentScopeConfig::default(),
+        llm_factory: Arc::new(factory),
+        turn_flow_config: TurnFlowConfig::default(),
+        model_catalog: None,
+        event_bus: None,
+    });
 
         let mut handle = spawn_with_host(&host, CancelToken::new());
         let _ = (&mut handle.completion).await.expect("child completes");
@@ -6147,19 +6091,16 @@ mod tests {
             ],
             dispatching_model: "scripted-model",
         };
-        let host = SessionSubagentHost::new(
-            Arc::downgrade(&session),
-            profile_manager,
-            AgentId::new("main"),
-            AgentScopeConfig {
-                permission_mode: PermissionMode::Yolo,
-                ..AgentScopeConfig::default()
-            },
-            Arc::new(factory),
-            TurnFlowConfig::default(),
-            None,
-            None,
-        );
+        let host = SessionSubagentHost::new(SessionSubagentHostParts {
+        session: Arc::downgrade(&session),
+        profile_manager,
+        parent_agent_id: AgentId::new("main"),
+        parent_config: AgentScopeConfig { permission_mode: PermissionMode::Yolo, ..AgentScopeConfig::default() },
+        llm_factory: Arc::new(factory),
+        turn_flow_config: TurnFlowConfig::default(),
+        model_catalog: None,
+        event_bus: None,
+    });
 
         let mut handle = spawn_with_host(&host, CancelToken::new());
         let result =
@@ -6189,16 +6130,16 @@ mod tests {
     #[test]
     fn should_refuse_dispatch_beyond_the_configured_nesting_depth() {
         let profile_manager = make_profile_manager();
-        let host = SessionSubagentHost::new(
-            Weak::new(),
-            profile_manager,
-            AgentId::new("main"),
-            AgentScopeConfig::default(),
-            Arc::new(FailingLlmFactory),
-            TurnFlowConfig::default(),
-            None,
-            None,
-        )
+        let host = SessionSubagentHost::new(SessionSubagentHostParts {
+        session: Weak::new(),
+        profile_manager,
+        parent_agent_id: AgentId::new("main"),
+        parent_config: AgentScopeConfig::default(),
+        llm_factory: Arc::new(FailingLlmFactory),
+        turn_flow_config: TurnFlowConfig::default(),
+        model_catalog: None,
+        event_bus: None,
+    })
         .with_nesting_limits(5, 5);
 
         let error = host
@@ -6220,16 +6161,16 @@ mod tests {
         }
 
         // And one level inside the limit still dispatches.
-        let host = SessionSubagentHost::new(
-            Weak::new(),
-            make_profile_manager(),
-            AgentId::new("main"),
-            AgentScopeConfig::default(),
-            Arc::new(FailingLlmFactory),
-            TurnFlowConfig::default(),
-            None,
-            None,
-        )
+        let host = SessionSubagentHost::new(SessionSubagentHostParts {
+        session: Weak::new(),
+        profile_manager: make_profile_manager(),
+        parent_agent_id: AgentId::new("main"),
+        parent_config: AgentScopeConfig::default(),
+        llm_factory: Arc::new(FailingLlmFactory),
+        turn_flow_config: TurnFlowConfig::default(),
+        model_catalog: None,
+        event_bus: None,
+    })
         .with_nesting_limits(4, 5);
         assert!(
             host.spawn(spawn_request("coder")).is_ok(),
@@ -6241,16 +6182,16 @@ mod tests {
     /// deep host dispatches, Then the depth guard does not apply.
     #[test]
     fn should_allow_dispatch_beyond_the_default_depth_when_max_nesting_depth_is_zero() {
-        let host = SessionSubagentHost::new(
-            Weak::new(),
-            make_profile_manager(),
-            AgentId::new("main"),
-            AgentScopeConfig::default(),
-            Arc::new(FailingLlmFactory),
-            TurnFlowConfig::default(),
-            None,
-            None,
-        )
+        let host = SessionSubagentHost::new(SessionSubagentHostParts {
+        session: Weak::new(),
+        profile_manager: make_profile_manager(),
+        parent_agent_id: AgentId::new("main"),
+        parent_config: AgentScopeConfig::default(),
+        llm_factory: Arc::new(FailingLlmFactory),
+        turn_flow_config: TurnFlowConfig::default(),
+        model_catalog: None,
+        event_bus: None,
+    })
         .with_nesting_limits(50, 0);
 
         assert!(
@@ -6281,23 +6222,16 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn should_return_the_summary_unchanged_when_it_meets_min_chars() {
         let session = make_session(SessionScopeConfig::default());
-        let host = SessionSubagentHost::new(
-            Arc::downgrade(&session),
-            make_distill_profile_manager(Some(ProfileSummaryPolicy {
-                min_chars: 5,
-                continuation_prompt: "expand the summary".to_string(),
-                retries: 3,
-            })),
-            AgentId::new("main"),
-            AgentScopeConfig::default(),
-            Arc::new(ScriptedLlmFactory {
-                script: vec![text_response("mock reply")],
-                dispatching_model: "scripted-model",
-            }),
-            TurnFlowConfig::default(),
-            None,
-            None,
-        );
+        let host = SessionSubagentHost::new(SessionSubagentHostParts {
+        session: Arc::downgrade(&session),
+        profile_manager: make_distill_profile_manager(Some(ProfileSummaryPolicy { min_chars: 5, continuation_prompt: "expand the summary".to_string(), retries: 3, })),
+        parent_agent_id: AgentId::new("main"),
+        parent_config: AgentScopeConfig::default(),
+        llm_factory: Arc::new(ScriptedLlmFactory { script: vec![text_response("mock reply")], dispatching_model: "scripted-model", }),
+        turn_flow_config: TurnFlowConfig::default(),
+        model_catalog: None,
+        event_bus: None,
+    });
 
         let mut handle = spawn_with_host(&host, CancelToken::new());
         let completion = (&mut handle.completion).await.expect("completes");
@@ -6311,27 +6245,16 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn should_continue_the_turn_with_the_continuation_prompt_when_summary_is_short() {
         let session = make_session(SessionScopeConfig::default());
-        let host = SessionSubagentHost::new(
-            Arc::downgrade(&session),
-            make_distill_profile_manager(Some(ProfileSummaryPolicy {
-                min_chars: 40,
-                continuation_prompt: "expand the summary".to_string(),
-                retries: 3,
-            })),
-            AgentId::new("main"),
-            AgentScopeConfig::default(),
-            Arc::new(ScriptedLlmFactory {
-                // Back-to-front: first "a short reply", then the adequate one.
-                script: vec![
-                    text_response("the expanded final summary is definitely long enough now"),
-                    text_response("a short reply"),
-                ],
-                dispatching_model: "scripted-model",
-            }),
-            TurnFlowConfig::default(),
-            None,
-            None,
-        );
+        let host = SessionSubagentHost::new(SessionSubagentHostParts {
+        session: Arc::downgrade(&session),
+        profile_manager: make_distill_profile_manager(Some(ProfileSummaryPolicy { min_chars: 40, continuation_prompt: "expand the summary".to_string(), retries: 3, })),
+        parent_agent_id: AgentId::new("main"),
+        parent_config: AgentScopeConfig::default(),
+        llm_factory: Arc::new(ScriptedLlmFactory { script: vec![ text_response("the expanded final summary is definitely long enough now"), text_response("a short reply"), ], dispatching_model: "scripted-model", }),
+        turn_flow_config: TurnFlowConfig::default(),
+        model_catalog: None,
+        event_bus: None,
+    });
 
         let mut handle = spawn_with_host(&host, CancelToken::new());
         let completion = (&mut handle.completion).await.expect("completes");
@@ -6348,28 +6271,16 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn should_stop_after_policy_retries_when_summary_stays_short() {
         let session = make_session(SessionScopeConfig::default());
-        let host = SessionSubagentHost::new(
-            Arc::downgrade(&session),
-            make_distill_profile_manager(Some(ProfileSummaryPolicy {
-                min_chars: 100,
-                continuation_prompt: "expand the summary".to_string(),
-                retries: 2,
-            })),
-            AgentId::new("main"),
-            AgentScopeConfig::default(),
-            Arc::new(ScriptedLlmFactory {
-                // Back-to-front: first, two continuations, third is last.
-                script: vec![
-                    text_response("third short"),
-                    text_response("second short"),
-                    text_response("first short"),
-                ],
-                dispatching_model: "scripted-model",
-            }),
-            TurnFlowConfig::default(),
-            None,
-            None,
-        );
+        let host = SessionSubagentHost::new(SessionSubagentHostParts {
+        session: Arc::downgrade(&session),
+        profile_manager: make_distill_profile_manager(Some(ProfileSummaryPolicy { min_chars: 100, continuation_prompt: "expand the summary".to_string(), retries: 2, })),
+        parent_agent_id: AgentId::new("main"),
+        parent_config: AgentScopeConfig::default(),
+        llm_factory: Arc::new(ScriptedLlmFactory { script: vec![ text_response("third short"), text_response("second short"), text_response("first short"), ], dispatching_model: "scripted-model", }),
+        turn_flow_config: TurnFlowConfig::default(),
+        model_catalog: None,
+        event_bus: None,
+    });
 
         let mut handle = spawn_with_host(&host, CancelToken::new());
         let completion = (&mut handle.completion).await.expect("completes");
@@ -6386,30 +6297,16 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn should_fail_with_max_tokens_message_when_a_turn_is_truncated() {
         let session = make_session(SessionScopeConfig::default());
-        let host = SessionSubagentHost::new(
-            Arc::downgrade(&session),
-            make_distill_profile_manager(Some(ProfileSummaryPolicy {
-                min_chars: 100,
-                continuation_prompt: "expand the summary".to_string(),
-                retries: 2,
-            })),
-            AgentId::new("main"),
-            AgentScopeConfig::default(),
-            Arc::new(ScriptedLlmFactory {
-                script: vec![vec![
-                    LlmEvent::TextPart {
-                        text: "trunca".to_string(),
-                    },
-                    LlmEvent::Done {
-                        stop_reason: "truncated".to_string(),
-                    },
-                ]],
-                dispatching_model: "scripted-model",
-            }),
-            TurnFlowConfig::default(),
-            None,
-            None,
-        );
+        let host = SessionSubagentHost::new(SessionSubagentHostParts {
+        session: Arc::downgrade(&session),
+        profile_manager: make_distill_profile_manager(Some(ProfileSummaryPolicy { min_chars: 100, continuation_prompt: "expand the summary".to_string(), retries: 2, })),
+        parent_agent_id: AgentId::new("main"),
+        parent_config: AgentScopeConfig::default(),
+        llm_factory: Arc::new(ScriptedLlmFactory { script: vec![vec![ LlmEvent::TextPart { text: "trunca".to_string(), }, LlmEvent::Done { stop_reason: "truncated".to_string(), }, ]], dispatching_model: "scripted-model", }),
+        turn_flow_config: TurnFlowConfig::default(),
+        model_catalog: None,
+        event_bus: None,
+    });
 
         let mut handle = spawn_with_host(&host, CancelToken::new());
         let error = (&mut handle.completion)
@@ -6453,16 +6350,16 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let session = make_session(SessionScopeConfig::default());
         let main_path = install_session_wire_log(&session, tmp.path()).await;
-        let host = SessionSubagentHost::new(
-            Arc::downgrade(&session),
-            make_profile_manager(),
-            AgentId::new("main"),
-            AgentScopeConfig::default(),
-            Arc::new(StaticLlmFactory),
-            TurnFlowConfig::default(),
-            None,
-            None,
-        );
+        let host = SessionSubagentHost::new(SessionSubagentHostParts {
+        session: Arc::downgrade(&session),
+        profile_manager: make_profile_manager(),
+        parent_agent_id: AgentId::new("main"),
+        parent_config: AgentScopeConfig::default(),
+        llm_factory: Arc::new(StaticLlmFactory),
+        turn_flow_config: TurnFlowConfig::default(),
+        model_catalog: None,
+        event_bus: None,
+    });
 
         let mut handle = spawn_with_host(&host, CancelToken::new());
         let completion = (&mut handle.completion).await.expect("child completes");
@@ -6526,37 +6423,16 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let session = make_session(SessionScopeConfig::default());
         let main_path = install_session_wire_log(&session, tmp.path()).await;
-        let host = SessionSubagentHost::new(
-            Arc::downgrade(&session),
-            make_profile_manager(),
-            AgentId::new("main"),
-            AgentScopeConfig {
-                permission_mode: PermissionMode::Yolo,
-                ..AgentScopeConfig::default()
-            },
-            Arc::new(ScriptedLlmFactory {
-                script: vec![
-                    text_response("goal created"),
-                    vec![
-                        LlmEvent::ToolCall {
-                            tool: "SetTimer".to_string(),
-                            args: serde_json::json!({
-                                "delay_minutes": 10,
-                                "message": "check the build"
-                            }),
-                            call_id: "call-1".to_string(),
-                        },
-                        LlmEvent::Done {
-                            stop_reason: "tool_calls".to_string(),
-                        },
-                    ],
-                ],
-                dispatching_model: "test-model",
-            }),
-            TurnFlowConfig::default(),
-            None,
-            None,
-        );
+        let host = SessionSubagentHost::new(SessionSubagentHostParts {
+        session: Arc::downgrade(&session),
+        profile_manager: make_profile_manager(),
+        parent_agent_id: AgentId::new("main"),
+        parent_config: AgentScopeConfig { permission_mode: PermissionMode::Yolo, ..AgentScopeConfig::default() },
+        llm_factory: Arc::new(ScriptedLlmFactory { script: vec![ text_response("goal created"), vec![ LlmEvent::ToolCall { tool: "SetTimer".to_string(), args: serde_json::json!({ "delay_minutes": 10, "message": "check the build" }), call_id: "call-1".to_string(), }, LlmEvent::Done { stop_reason: "tool_calls".to_string(), }, ], ], dispatching_model: "test-model", }),
+        turn_flow_config: TurnFlowConfig::default(),
+        model_catalog: None,
+        event_bus: None,
+    });
 
         let mut handle = spawn_with_host(&host, CancelToken::new());
         let completion = (&mut handle.completion).await.expect("child completes");
@@ -6589,16 +6465,16 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let session = make_session(SessionScopeConfig::default());
         session.defer_wire_log().await;
-        let host = SessionSubagentHost::new(
-            Arc::downgrade(&session),
-            make_profile_manager(),
-            AgentId::new("main"),
-            AgentScopeConfig::default(),
-            Arc::new(StaticLlmFactory),
-            TurnFlowConfig::default(),
-            None,
-            None,
-        );
+        let host = SessionSubagentHost::new(SessionSubagentHostParts {
+        session: Arc::downgrade(&session),
+        profile_manager: make_profile_manager(),
+        parent_agent_id: AgentId::new("main"),
+        parent_config: AgentScopeConfig::default(),
+        llm_factory: Arc::new(StaticLlmFactory),
+        turn_flow_config: TurnFlowConfig::default(),
+        model_catalog: None,
+        event_bus: None,
+    });
 
         // The child's turn runs to completion while the session is still
         // deferred — no journal files exist yet.
@@ -6678,16 +6554,16 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn should_exclude_a_notification_turn_claim_from_a_host_resume() {
         let session = make_session(SessionScopeConfig::default());
-        let host = SessionSubagentHost::new(
-            Arc::downgrade(&session),
-            make_profile_manager(),
-            AgentId::new("main"),
-            AgentScopeConfig::default(),
-            Arc::new(StaticLlmFactory),
-            TurnFlowConfig::default(),
-            None,
-            None,
-        );
+        let host = SessionSubagentHost::new(SessionSubagentHostParts {
+        session: Arc::downgrade(&session),
+        profile_manager: make_profile_manager(),
+        parent_agent_id: AgentId::new("main"),
+        parent_config: AgentScopeConfig::default(),
+        llm_factory: Arc::new(StaticLlmFactory),
+        turn_flow_config: TurnFlowConfig::default(),
+        model_catalog: None,
+        event_bus: None,
+    });
 
         let mut handle = spawn_with_host(&host, CancelToken::new());
         let _ = (&mut handle.completion).await.expect("child completes");
@@ -6860,16 +6736,16 @@ mod tests {
         // and let it complete a turn.
         {
             let session = manager.get_session(&session_id).await.unwrap();
-            let host = SessionSubagentHost::new(
-                Arc::downgrade(&session),
-                make_profile_manager(),
-                AgentId::new("main"),
-                AgentScopeConfig::default(),
-                Arc::new(StaticLlmFactory),
-                TurnFlowConfig::default(),
-                None,
-                None,
-            );
+            let host = SessionSubagentHost::new(SessionSubagentHostParts {
+        session: Arc::downgrade(&session),
+        profile_manager: make_profile_manager(),
+        parent_agent_id: AgentId::new("main"),
+        parent_config: AgentScopeConfig::default(),
+        llm_factory: Arc::new(StaticLlmFactory),
+        turn_flow_config: TurnFlowConfig::default(),
+        model_catalog: None,
+        event_bus: None,
+    });
             let mut handle = spawn_with_host(&host, CancelToken::new());
             let completion = (&mut handle.completion).await.expect("child completes");
             assert_eq!(completion.result, "mock reply");
@@ -6953,18 +6829,16 @@ mod tests {
         // And a fresh host adopts the restored child, so `Agent(resume=...)`
         // answers from the old context (the LLM sees the first round).
         let seen = Arc::new(Mutex::new(Vec::new()));
-        let host = SessionSubagentHost::new(
-            Arc::downgrade(&resumed),
-            make_profile_manager(),
-            AgentId::new("main"),
-            AgentScopeConfig::default(),
-            Arc::new(RecordingLlmFactory {
-                seen: Arc::clone(&seen),
-            }),
-            TurnFlowConfig::default(),
-            None,
-            None,
-        );
+        let host = SessionSubagentHost::new(SessionSubagentHostParts {
+        session: Arc::downgrade(&resumed),
+        profile_manager: make_profile_manager(),
+        parent_agent_id: AgentId::new("main"),
+        parent_config: AgentScopeConfig::default(),
+        llm_factory: Arc::new(RecordingLlmFactory { seen: Arc::clone(&seen), }),
+        turn_flow_config: TurnFlowConfig::default(),
+        model_catalog: None,
+        event_bus: None,
+    });
         host.adopt_session_agents().await;
         let mut resume = host
             .resume(ResumeRequest {
@@ -7058,16 +6932,16 @@ mod tests {
         // Round 1: one child with a swarm label.
         {
             let session = manager.get_session(&session_id).await.unwrap();
-            let host = SessionSubagentHost::new(
-                Arc::downgrade(&session),
-                make_profile_manager(),
-                AgentId::new("main"),
-                AgentScopeConfig::default(),
-                Arc::new(StaticLlmFactory),
-                TurnFlowConfig::default(),
-                None,
-                None,
-            );
+            let host = SessionSubagentHost::new(SessionSubagentHostParts {
+        session: Arc::downgrade(&session),
+        profile_manager: make_profile_manager(),
+        parent_agent_id: AgentId::new("main"),
+        parent_config: AgentScopeConfig::default(),
+        llm_factory: Arc::new(StaticLlmFactory),
+        turn_flow_config: TurnFlowConfig::default(),
+        model_catalog: None,
+        event_bus: None,
+    });
             let mut request = spawn_request("coder");
             request.swarm_item = Some("batch-1".to_string());
             let mut handle = host.spawn(request).unwrap();

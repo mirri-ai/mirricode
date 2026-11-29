@@ -6,7 +6,7 @@
 //! the turn ID is recorded as *pending*. A model-visible reminder text is
 //! built via [`InterruptionReminder::build_reminder_text`] so the host can
 //! inject it as a system-reminder before the next turn. Once the reminder has
-//! been delivered to the conversation, [`record_delivered`](Self::record_delivered)
+//! been delivered to the conversation, `record_delivered`
 //! clears the pending entry.
 //!
 //! The pending set is kept sorted and deduplicated to match the TS wire model

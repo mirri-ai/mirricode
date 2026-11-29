@@ -28,7 +28,7 @@ pub fn is_untitled_title(title: &str) -> bool {
 /// Derive a session title from a user prompt (TS `titleFromPromptMetadataText`
 /// over the sanitized prompt text): redact credential-looking substrings,
 /// collapse control characters and whitespace, trim, and truncate to
-/// [`MAX_TITLE_LENGTH`] characters. Returns `None` when nothing displayable
+/// `MAX_TITLE_LENGTH` characters. Returns `None` when nothing displayable
 /// remains (e.g. an image-only prompt).
 pub fn title_from_prompt_text(text: &str) -> Option<String> {
     let sanitized = sanitize(text);

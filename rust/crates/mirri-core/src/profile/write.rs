@@ -4,7 +4,7 @@
 //! [`ProfileManager::upsert_profile`](super::ProfileManager::upsert_profile)
 //! persists profiles as `.md` files under the user agents root. Rewriting an
 //! existing file through the map-level
-//! [`serialize_frontmatter`](super::agent_md::serialize_frontmatter) would
+//! `serialize_frontmatter` would
 //! lose everything the parser does not model — comments, blank lines,
 //! unknown keys, the file's own quoting style, its inline-list spellings.
 //! This module instead rewrites **only the line span of each modified key**
@@ -14,7 +14,7 @@
 //! # How a key's line span is found (the surgical boundary)
 //!
 //! A key line is a column-0 `key:` line with a bare `[A-Za-z0-9_-]` key (the
-//! same shape [`parse_frontmatter`](super::agent_md::parse_frontmatter)
+//! same shape `parse_frontmatter`
 //! accepts). Its span is the key line plus the block-list items bound to it
 //! — list-item lines plus the blank/comment lines interleaved between them
 //! — minus any **trailing** blank/comment lines, which belong to the next
@@ -23,7 +23,7 @@
 //! part of that field's block); a comment above or below the block is kept
 //! byte-for-byte.
 //!
-//! New values are serialized with [`dump_entry`](super::agent_md::dump_entry)
+//! New values are serialized with `dump_entry`
 //! — exactly what a full [`serialize_agent_file`] emission produces — using
 //! the file's own line ending (`\r\n` when the first line carries it), so a
 //! rewritten key cannot introduce mixed endings.

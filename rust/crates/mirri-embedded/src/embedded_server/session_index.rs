@@ -151,7 +151,6 @@ impl EmbeddedServer {
     /// scope-layer metadata plus the retention-domain stamps (§3.1 /
     /// ADR-006) — `archived_at` / `compressed` / `compressed_at` ride along
     /// the same row shape.
-    #[allow(clippy::too_many_arguments)]
     /// Register (or touch) the bound workspace in the index — preserving an
     /// existing registration's `created_at` and `sort_order` so a restart
     /// does not reset either.

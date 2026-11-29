@@ -120,7 +120,7 @@ fn image_notice_in_text(text: &str) -> bool {
 /// `llm::ModelCapability` is what concrete [`Llm`](crate::llm::Llm) adapters
 /// report (it carries the modality flags plus `dynamically_loaded_tools` but
 /// not yet `tool_use`/`thinking`). Convert between them with
-/// [`From<&LlmModelCapability>`](Self:From), which maps the modality flags and
+/// `From<&LlmModelCapability>`, which maps the modality flags and
 /// conservatively leaves the flags the LLM type does not yet carry at `false`.
 /// A full unification of the two types is deferred to a later phase.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

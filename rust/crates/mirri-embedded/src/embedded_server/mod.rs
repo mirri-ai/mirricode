@@ -62,7 +62,7 @@
 //! per-session `seq` and the instance `epoch` on durable events) — covering
 //! **all** sessions; each notification carries the emitting session's id.
 //! Engine turns additionally surface
-//! [`SessionEvent::AgentMessageChunk`] events for every incremental
+//! `SessionEvent::AgentMessageChunk` events for every incremental
 //! assistant `TextDelta`, so UIs can stream replies token-by-token.
 //!
 //! Server-scoped lifecycle events ride the same subscriber stream without a
@@ -72,6 +72,7 @@
 //! exposed pre-framed through [`EngineAdapter::subscribe_server_events`], so a
 //! wire host can forward them to every connection.
 
+use mirri_core::session::agent_status::AgentStatusPublisherParts;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -1212,16 +1213,16 @@ pub(super) fn wire_agent_status_publisher(
 ) {
     let mut flow = flow_handle.lock().unwrap_or_else(|e| e.into_inner());
     let compaction_handle = flow.compaction_handle();
-    flow.set_status_publisher(Some(Arc::new(AgentStatusPublisher::new(
-        Arc::clone(event_bus),
-        agent.id().as_str().to_string(),
-        agent.context_memory(),
-        compaction_handle,
-        agent.usage_service(),
-        agent.config(),
-        agent.plan(),
-        agent.swarm_mode(),
-    ))));
+    flow.set_status_publisher(Some(Arc::new(AgentStatusPublisher::new(AgentStatusPublisherParts {
+        bus: Arc::clone(event_bus),
+        agent_id: agent.id().as_str().to_string(),
+        context_memory: agent.context_memory(),
+        compaction: compaction_handle,
+        usage: agent.usage_service(),
+        config: agent.config(),
+        plan: agent.plan(),
+        swarm_mode: agent.swarm_mode(),
+    }))));
 }
 
 /// Coerce a turn's end result to `Aborted` when its cancel token fired —
@@ -2148,7 +2149,7 @@ impl EmbeddedServer {
     /// Shrink the cron scheduler's tick interval (tests inject
     /// sub-second values so a due cron task fires without a multi-second
     /// wait; the production default lives at
-    /// [`CRON_SCHEDULER_TICK_SECS`]). Builder style: consumes and
+    /// `CRON_SCHEDULER_TICK_SECS`). Builder style: consumes and
     /// returns the server.
     pub fn with_cron_tick(mut self, tick: std::time::Duration) -> Self {
         self.cron_tick = tick;
@@ -2167,7 +2168,7 @@ impl EmbeddedServer {
     /// Shrink the session-consistency follow driver's tick interval (tests
     /// inject sub-second values so a foreign append is absorbed without a
     /// multi-second wait; the production default lives at
-    /// [`FOREGROUND_FOLLOW_TICK_SECS`]). Builder style: consumes and returns
+    /// `FOREGROUND_FOLLOW_TICK_SECS`). Builder style: consumes and returns
     /// the server.
     pub fn with_follow_tick(mut self, tick: std::time::Duration) -> Self {
         self.follow_tick = tick;
@@ -2180,7 +2181,7 @@ impl EmbeddedServer {
     /// Shrink the task-lifecycle sweeper's tick interval (tests inject
     /// sub-second values so an expired task terminates without a
     /// multi-second wait; the production default lives at
-    /// [`TASK_SWEEP_TICK_SECS`]). Builder style: consumes and returns the
+    /// `TASK_SWEEP_TICK_SECS`). Builder style: consumes and returns the
     /// server.
     pub fn with_task_sweep_tick(mut self, tick: std::time::Duration) -> Self {
         self.task_sweep_tick = tick;
@@ -2207,7 +2208,7 @@ impl EmbeddedServer {
     /// `message.send` runs each turn under (tests inject sub-second values
     /// to exercise the stalled-turn cascade deterministically; production
     /// callers keep the default at
-    /// [`ENGINE_TURN_STALL_TIMEOUT`](message_handlers::ENGINE_TURN_STALL_TIMEOUT)).
+    /// `ENGINE_TURN_STALL_TIMEOUT`).
     /// Builder style: consumes and returns the server.
     pub fn with_turn_stall_timeout(mut self, timeout: std::time::Duration) -> Self {
         self.turn_stall_timeout = timeout;
@@ -2217,7 +2218,7 @@ impl EmbeddedServer {
     /// Shrink the ADR-006 long backstop window (tests inject sub-second
     /// values so the Degraded-tier cascade runs deterministically; the
     /// production default lives at
-    /// [`ENGINE_TURN_BACKSTOP_TIMEOUT`](message_handlers::ENGINE_TURN_BACKSTOP_TIMEOUT)).
+    /// `ENGINE_TURN_BACKSTOP_TIMEOUT`).
     /// A separate seam from `with_turn_stall_timeout` BY DESIGN: the two
     /// windows have different semantics (the classic window is the
     /// per-kind / engine-silence window; the backstop is the framework-
@@ -2230,10 +2231,10 @@ impl EmbeddedServer {
 
     /// Shrink the settle gate's wait (tests inject sub-millisecond values to
     /// exercise the forced-closure path deterministically; production keeps
-    /// [`SETTLE_DEADLINE_MS`](message_handlers::SETTLE_DEADLINE_MS)). The
+    /// `SETTLE_DEADLINE_MS`). The
     /// gate is the bounded wait a cancelled fire turn's task gets to settle
     /// itself before the cancel side forces the turn's closure — see
-    /// [`SETTLE_DEADLINE_MS`](message_handlers::SETTLE_DEADLINE_MS) for why
+    /// `SETTLE_DEADLINE_MS` for why
     /// the production value starts loose. Builder style: consumes and
     /// returns the server.
     pub fn with_settle_deadline(mut self, deadline: std::time::Duration) -> Self {
@@ -2243,7 +2244,7 @@ impl EmbeddedServer {
 
     /// Shrink the latch wait a forced settle gives the cancelled body before
     /// cutting the shell (see
-    /// [`BODY_APPEND_WAIT_CAP`](message_handlers::BODY_APPEND_WAIT_CAP)).
+    /// `BODY_APPEND_WAIT_CAP`).
     /// Test-only in effect: production never calls it, and the shipped value
     /// stays the constant.
     pub fn with_body_append_wait_cap(mut self, cap: std::time::Duration) -> Self {
@@ -2255,7 +2256,7 @@ impl EmbeddedServer {
     /// (the stall watchdog window). Read-only access for contract pins and
     /// diagnostics — the value is set at construction (from
     /// `[loop_control] turnStallTimeoutMs` via [`Self::from_parts`], or the
-    /// [`ENGINE_TURN_STALL_TIMEOUT`](message_handlers::ENGINE_TURN_STALL_TIMEOUT)
+    /// `ENGINE_TURN_STALL_TIMEOUT`
     /// default when the config omits the key) and never mutated afterwards.
     pub fn turn_stall_timeout(&self) -> std::time::Duration {
         self.turn_stall_timeout
@@ -2371,7 +2372,7 @@ impl EmbeddedServer {
         server
     }
 
-    /// Attach an [`McpConnectionManager`] to the server. When present, MCP
+    /// Attach an [`McpConnectionManager`](mirri_mcp::connection::McpConnectionManager) to the server. When present, MCP
     /// tools from connected servers are registered into each agent at session
     /// creation/resume, and `mcp.*` RPC methods return real data.
     pub fn with_mcp_manager(mut self, manager: Arc<mirri_mcp::McpConnectionManager>) -> Self {
@@ -2473,7 +2474,7 @@ impl EmbeddedServer {
         }
     }
 
-    /// Attach a [`PluginManager`] to the server. When present, `plugin.*`
+    /// Attach a [`PluginManager`](mirri_plugin_host::manager::PluginManager) to the server. When present, `plugin.*`
     /// RPC methods return real data, and plugin-provided MCP servers, hooks,
     /// skills, and commands are wired into the engine.
     pub fn with_plugin_manager(mut self, manager: Arc<mirri_plugin_host::PluginManager>) -> Self {
@@ -2668,7 +2669,7 @@ impl EmbeddedServer {
     ///
     /// RPC handlers that resolve home-relative paths at call time
     /// (`session.export`) prefer it over the env-based resolution. The NAPI
-    /// mock factories ([`mirri_node`]'s `createEngineWithMockLlm` /
+    /// mock factories (`mirri_node`'s `createEngineWithMockLlm` /
     /// `createEngineWithScriptedMockLlm`) thread the TS harness's isolated
     /// `homeDir` through here so mock engines never persist into the real
     /// home or the process working directory.
@@ -2693,7 +2694,7 @@ impl EmbeddedServer {
     /// uploads and the `message.send` entry resolution share. Without it
     /// the root resolves at call time from the injected Mirri home (or the
     /// ambient `MIRRICODE_HOME` / `$HOME/.mirri-code`, the same resolution
-    /// [`Self::home_root`] uses) plus `files/`.
+    /// `Self::home_root` uses) plus `files/`.
     pub fn with_files_dir(mut self, files_dir: PathBuf) -> Self {
         self.files_dir = Some(files_dir);
         self
@@ -6348,7 +6349,7 @@ impl EngineAdapter for EmbeddedServer {
     }
 
     /// The running-session snapshot for the graceful-exit record (spec §5,
-    /// the [`EmbeddedServer::snapshot_running_sessions_now`] face — see
+    /// the `EmbeddedServer::snapshot_running_sessions_now` face — see
     /// there for the enumeration and predicate).
     async fn snapshot_running_sessions(&self) -> Vec<RunningSessionSnapshot> {
         self.snapshot_running_sessions_now().await

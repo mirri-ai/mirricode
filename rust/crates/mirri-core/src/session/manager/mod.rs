@@ -7,13 +7,13 @@
 //! - Automatic session ID generation (UUID v4).
 //! - Session persistence integration (wire log path computation, state
 //!   save/load via [`SessionPersistence`]).
-//! - Session lifecycle hooks (firing [`SessionLifecycleHooks`] on create
+//! - Session lifecycle hooks (firing [`SessionLifecycleHooks`](crate::hook_engine::lifecycle::SessionLifecycleHooks) on create
 //!   and close).
 //! - Fork support (creating a new session from an existing agent's context).
 //! - Resume support (framework for replaying `wire.jsonl` to reconstruct
 //!   session state).
-//! - Event plumbing: each session owns its own [`EventBus`] broadcast channel
-//!   plus [`ApprovalGate`] / [`QuestionGate`] sets, bundled as
+//! - Event plumbing: each session owns its own [`EventBus`](crate::session::events::EventBus) broadcast channel
+//!   plus [`ApprovalGate`](crate::session::gates::ApprovalGate) / [`QuestionGate`](crate::session::gates::QuestionGate) sets, bundled as
 //!   [`SessionArtifacts`] — fresh on create/resume, drained on close through
 //!   [`SessionShutdown`]. No event or gate request ever crosses a session
 //!   boundary.
@@ -27,7 +27,7 @@
 //! `wire.jsonl` record after the `snapshot.json` checkpoint (if one exists)
 //! through the [`mirri_proto::reduce_with_limits`] reducer, rebuilds the main
 //! agent's
-//! [`ContextMemory`] from the resulting [`mirri_proto::AgentState`], and
+//! [`ContextMemory`](crate::context_memory::ContextMemory) from the resulting [`mirri_proto::AgentState`], and
 //! registers a fresh [`SessionScope`] in the workspace. A snapshot written
 //! at session close lets resume skip the already-folded prefix of the log.
 
@@ -178,11 +178,6 @@ pub struct SessionInfo {
     /// the `state.json` value; **closed index rows are always `None`** (the
     /// SQLite index has no such column) — readers fall back to `updated_at`.
     pub last_used_at: Option<chrono::DateTime<Utc>>,
-}
-
-#[allow(dead_code)]
-fn default_session_status() -> SessionStatus {
-    SessionStatus::Running
 }
 
 /// The agent ID given to the single main agent recreated on resume.
@@ -458,6 +453,16 @@ pub fn session_scope_config_from(server_config: &ServerConfig) -> SessionScopeCo
             .unwrap_or_default(),
         ..SessionScopeConfig::default()
     }
+}
+
+/// Parameter object for `create_session_inner` — one argument instead of 6.
+struct CreateSessionInputs<'a> {
+    pub session_id: SessionId,
+    pub metadata: SessionMetadata,
+    pub config: SessionScopeConfig,
+    pub session_start_source: Option<&'a str>,
+    pub lazy: bool,
+    pub workspace_root_override: Option<PathBuf>,
 }
 
 impl SessionManager {
@@ -843,7 +848,14 @@ impl SessionManager {
         config: SessionScopeConfig,
     ) -> SessionResult<Arc<SessionScope>> {
         let session_id = SessionId::new(format!("session-{}", Uuid::new_v4()));
-        self.create_session_inner(session_id, metadata, config, Some("startup"), false, None)
+        self.create_session_inner(CreateSessionInputs {
+        session_id,
+        metadata,
+        config,
+        session_start_source: Some("startup"),
+        lazy: false,
+        workspace_root_override: None,
+    })
             .await
     }
 
@@ -865,7 +877,14 @@ impl SessionManager {
         config: SessionScopeConfig,
     ) -> SessionResult<Arc<SessionScope>> {
         let session_id = SessionId::new(format!("session-{}", Uuid::new_v4()));
-        self.create_session_inner(session_id, metadata, config, Some("startup"), true, None)
+        self.create_session_inner(CreateSessionInputs {
+        session_id,
+        metadata,
+        config,
+        session_start_source: Some("startup"),
+        lazy: true,
+        workspace_root_override: None,
+    })
             .await
     }
 
@@ -880,14 +899,14 @@ impl SessionManager {
         workspace_root: Option<PathBuf>,
     ) -> SessionResult<Arc<SessionScope>> {
         let session_id = SessionId::new(format!("session-{}", Uuid::new_v4()));
-        self.create_session_inner(
-            session_id,
-            metadata,
-            config,
-            Some("startup"),
-            true,
-            workspace_root,
-        )
+        self.create_session_inner(CreateSessionInputs {
+        session_id,
+        metadata,
+        config,
+        session_start_source: Some("startup"),
+        lazy: true,
+        workspace_root_override: workspace_root,
+    })
         .await
     }
 
@@ -907,14 +926,14 @@ impl SessionManager {
         workspace_root: Option<PathBuf>,
     ) -> SessionResult<Arc<SessionScope>> {
         let session_id = SessionId::new(format!("session-{}", Uuid::new_v4()));
-        self.create_session_inner(
-            session_id,
-            metadata,
-            config,
-            Some("startup"),
-            false,
-            workspace_root,
-        )
+        self.create_session_inner(CreateSessionInputs {
+        session_id,
+        metadata,
+        config,
+        session_start_source: Some("startup"),
+        lazy: false,
+        workspace_root_override: workspace_root,
+    })
         .await
     }
 
@@ -929,7 +948,14 @@ impl SessionManager {
         metadata: SessionMetadata,
         config: SessionScopeConfig,
     ) -> SessionResult<Arc<SessionScope>> {
-        self.create_session_inner(session_id, metadata, config, Some("startup"), false, None)
+        self.create_session_inner(CreateSessionInputs {
+        session_id,
+        metadata,
+        config,
+        session_start_source: Some("startup"),
+        lazy: false,
+        workspace_root_override: None,
+    })
             .await
     }
 
@@ -949,16 +975,8 @@ impl SessionManager {
     /// explicit directory instead of the workspace cwd (the cron run
     /// spawner's task-workdir face, ADR-019 / VU14 review Major 3); the
     /// caller owns validating it stays inside the workspace root.
-    #[allow(clippy::too_many_arguments)]
-    async fn create_session_inner(
-        &self,
-        session_id: SessionId,
-        mut metadata: SessionMetadata,
-        config: SessionScopeConfig,
-        session_start_source: Option<&str>,
-        lazy: bool,
-        workspace_root_override: Option<PathBuf>,
-    ) -> SessionResult<Arc<SessionScope>> {
+    async fn create_session_inner(&self, inputs: CreateSessionInputs<'_>) -> SessionResult<Arc<SessionScope>> {
+        let CreateSessionInputs { session_id, mut metadata, config, session_start_source, lazy, workspace_root_override } = inputs;
         // Creating (or re-creating under a fixed id) clears any close
         // record for this session — it is live again.
         self.closed_ids
@@ -1103,6 +1121,15 @@ impl SessionManager {
 
         Ok(session)
     }
+}
+
+/// Parameter object for `land_fork_pipeline` — one argument instead of 5.
+struct LandForkPipelineInputs<'a> {
+    pub source_session: Arc<SessionScope>,
+    pub source_agent: Arc<AgentScope>,
+    pub forked_ops: &'a [WireOp],
+    pub new_metadata: SessionMetadata,
+    pub fork_scope_config: SessionScopeConfig,
 }
 
 impl SessionManager {
@@ -1315,13 +1342,13 @@ impl SessionManager {
         // deleted, leaving zero residue. The guard disarms itself right
         // before the success return.
         match self
-            .land_fork_pipeline(
-                source_session,
-                source_agent,
-                &forked_ops,
-                new_metadata,
-                fork_scope_config,
-            )
+            .land_fork_pipeline(LandForkPipelineInputs {
+        source_session,
+        source_agent,
+        forked_ops: &forked_ops,
+        new_metadata,
+        fork_scope_config,
+    })
             .await
         {
             Ok((new_session, appended_ops)) => {
@@ -1353,24 +1380,17 @@ impl SessionManager {
     /// caller wraps it in the atomic-landing rollback, so any error here
     /// tears the target down to zero residue (see
     /// [`Self::rollback_failed_fork`]).
-    #[allow(clippy::too_many_arguments)]
-    async fn land_fork_pipeline(
-        &self,
-        source_session: Arc<SessionScope>,
-        source_agent: Arc<AgentScope>,
-        forked_ops: &[WireOp],
-        new_metadata: SessionMetadata,
-        fork_scope_config: SessionScopeConfig,
-    ) -> SessionResult<(Arc<SessionScope>, usize)> {
+    async fn land_fork_pipeline(&self, inputs: LandForkPipelineInputs<'_>) -> SessionResult<(Arc<SessionScope>, usize)> {
+        let LandForkPipelineInputs { source_session, source_agent, forked_ops, new_metadata, fork_scope_config } = inputs;
         let new_session = self
-            .create_session_inner(
-                SessionId::new(format!("session-{}", Uuid::new_v4())),
-                new_metadata,
-                fork_scope_config,
-                None,
-                false,
-                None,
-            )
+            .create_session_inner(CreateSessionInputs {
+        session_id: SessionId::new(format!("session-{}", Uuid::new_v4())),
+        metadata: new_metadata,
+        config: fork_scope_config,
+        session_start_source: None,
+        lazy: false,
+        workspace_root_override: None,
+    })
             .await?;
 
         // From here on, every failure must roll the target back. The guard

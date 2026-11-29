@@ -1,4 +1,11 @@
 // layer: T3
+// clippy::await_holding_lock is allowed file-wide: every hit here is the
+// workspace env lock (std Mutex) deliberately spanning the test's awaited
+// body — the env gate must stay held for the whole test; each `#[tokio::test]`
+// runs on its own current-thread runtime thread, so a waiter blocks its own
+// thread while the holder finishes: bounded serialization, no deadlock
+// (suite precedent).
+#![allow(clippy::await_holding_lock)]
 //! Real LLM end-to-end tests for the embedded engine.
 //!
 //! These tests exercise the full agent loop against a live LLM provider.
@@ -41,7 +48,6 @@ fn make_server() -> EmbeddedServer {
 
 #[tokio::test]
 #[ignore]
-#[allow(clippy::await_holding_lock)] // the workspace env lock serializes env-var access across the whole test
 async fn should_get_text_response_when_sending_simple_message_to_real_llm() {
     let api_key = match require_api_key() {
         Some(k) => k,
@@ -115,7 +121,6 @@ async fn should_get_text_response_when_sending_simple_message_to_real_llm() {
 
 #[tokio::test]
 #[ignore]
-#[allow(clippy::await_holding_lock)] // the workspace env lock serializes env-var access across the whole test
 async fn should_stream_events_when_using_fire_mode_with_real_llm() {
     let api_key = match require_api_key() {
         Some(k) => k,

@@ -97,8 +97,9 @@ mod join_url_tests {
 pub enum StreamEvent {
     /// Stream started; the model that is serving the request is available.
     ///
-    /// Note: this is currently folded into the first `Usage` event emitted from
-    /// `message_start` for token accounting; kept for API completeness.
+    /// Emitted by the SSE parser for stream completeness (streaming.rs
+    /// `message_start`); no consumer reads `model` yet — the model is folded
+    /// into the first `Usage` event for token accounting today.
     #[allow(dead_code)]
     MessageStart { model: String },
 

@@ -1,7 +1,7 @@
 //! Workspace-local additional-dir plumbing for the embedded server: the
 //! `local.toml` read/write helpers (shared by `session.addAdditionalDir` and
-//! the plan-D3 directory-grant sink) and the [`LocalAdditionalDirGrantSink`]
-//! implementation of the core's [`AdditionalDirGrantSink`] trait.
+//! the plan-D3 directory-grant sink) and the `LocalAdditionalDirGrantSink`
+//! implementation of the core's `AdditionalDirGrantSink` trait.
 //!
 //! The core defines the trait; this composition-root module implements the
 //! zero-IO boundary: applying a grant widens the session's shared
@@ -63,7 +63,7 @@ impl mirri_core::AdditionalDirGrantSink for LocalAdditionalDirGrantSink {
 }
 
 /// Build the session's directory-grant sink (plan D3): a
-/// [`LocalAdditionalDirGrantSink`] over the session's shared sandbox and its
+/// `LocalAdditionalDirGrantSink` over the session's shared sandbox and its
 /// project root. `None` when the session has no workspace sandbox (legacy
 /// sessions) — a session/persist grant decision then degrades to a one-off
 /// approval exactly like an unwired sink.

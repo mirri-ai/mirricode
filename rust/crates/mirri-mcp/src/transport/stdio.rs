@@ -16,7 +16,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -90,9 +90,6 @@ pub struct StdioTransport {
     /// stdin writer; guarded by a mutex so requests are serialized.
     stdin: Arc<Mutex<tokio::process::ChildStdin>>,
     state: Arc<SharedState>,
-    /// Monotonic request id counter.
-    #[allow(dead_code)]
-    next_id: AtomicU64,
 }
 
 impl StdioTransport {
@@ -174,14 +171,7 @@ impl StdioTransport {
             child,
             stdin: Arc::new(Mutex::new(stdin)),
             state,
-            next_id: AtomicU64::new(1),
         })
-    }
-
-    /// Allocate the next request id.
-    #[allow(dead_code)]
-    pub(crate) fn next_request_id(&self) -> JsonRpcId {
-        JsonRpcId::Num(self.next_id.fetch_add(1, Ordering::Relaxed))
     }
 }
 

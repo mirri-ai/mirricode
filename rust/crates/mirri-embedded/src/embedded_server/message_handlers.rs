@@ -1,6 +1,7 @@
 //! `message.send` / `message.abort` / `message.steer` handlers and the
 //! engine turn execution (`run_engine_turn`) they share.
 
+use mirri_core::turn_flow::RunOneTurnInputs;
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -279,6 +280,35 @@ fn turn_abort_guard_for(
     }))
 }
 
+/// Parameter object for `run_engine_turn` — one argument instead of 25.
+pub(super) struct RunEngineTurnInputs {
+    pub flow_handle: Arc<std::sync::Mutex<TurnFlow>>,
+    pub turn_origin: Option<mirri_core::permission::TurnOriginContext>,
+    pub agent_hook_engine: Arc<HookEngine>,
+    pub external_hook_env: HashMap<String, String>,
+    pub flag_registry: Arc<mirri_core::FlagRegistry>,
+    pub agent_tools: Arc<parking_lot::RwLock<mirri_core::ToolManager>>,
+    pub memory: Arc<std::sync::Mutex<ContextMemory>>,
+    pub llm_resolver: Arc<dyn LlmResolver>,
+    pub prompt: Vec<ContentPart>,
+    pub origin: mirri_core::PromptOrigin,
+    pub with_skills: Option<Vec<mirri_core::WithSkillsEntry>>,
+    pub live_callback: Option<LiveEventCallback>,
+    pub wire_turn_id: String,
+    pub wire_recorder: Option<Arc<dyn WireOpRecorder>>,
+    pub permission_manager: Arc<PermissionManager>,
+    pub reverse_rpc_callback: Option<Arc<dyn ReverseRpcCallback>>,
+    pub task_manager: Arc<mirri_core::TaskManager>,
+    pub todo_list: Arc<mirri_core::TodoList>,
+    pub interaction_kernel: Option<Arc<InteractionKernel>>,
+    pub cancel: CancelToken,
+    pub stall_timeout: Duration,
+    pub backstop_timeout: Duration,
+    pub turn_abort_guard: Option<mirri_core::loop_engine::TurnAbortGuard>,
+    pub session_halted: Option<mirri_core::loop_engine::TurnAbortGuard>,
+    pub stall_log_ids: (String, String),
+}
+
 /// Run one engine turn on the blocking pool, under the
 /// [`ENGINE_TURN_STALL_TIMEOUT`] inactivity deadline. Shared by the wait
 /// path (which propagates failures as engine errors) and the fire path
@@ -296,34 +326,8 @@ fn turn_abort_guard_for(
 ///
 /// `#[allow(clippy::too_many_arguments)]` matches the codebase convention
 /// for the engine-loop plumbing (see `TurnFlow::run_one_turn`).
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn run_engine_turn(
-    flow_handle: Arc<std::sync::Mutex<TurnFlow>>,
-    turn_origin: Option<mirri_core::permission::TurnOriginContext>,
-    agent_hook_engine: Arc<HookEngine>,
-    external_hook_env: HashMap<String, String>,
-    flag_registry: Arc<mirri_core::FlagRegistry>,
-    agent_tools: Arc<parking_lot::RwLock<mirri_core::ToolManager>>,
-    memory: Arc<std::sync::Mutex<ContextMemory>>,
-    llm_resolver: Arc<dyn LlmResolver>,
-    prompt: Vec<ContentPart>,
-    origin: mirri_core::PromptOrigin,
-    with_skills: Option<Vec<mirri_core::WithSkillsEntry>>,
-    live_callback: Option<LiveEventCallback>,
-    wire_turn_id: String,
-    wire_recorder: Option<Arc<dyn WireOpRecorder>>,
-    permission_manager: Arc<PermissionManager>,
-    reverse_rpc_callback: Option<Arc<dyn ReverseRpcCallback>>,
-    task_manager: Arc<mirri_core::TaskManager>,
-    todo_list: Arc<mirri_core::TodoList>,
-    interaction_kernel: Option<Arc<InteractionKernel>>,
-    cancel: CancelToken,
-    stall_timeout: Duration,
-    backstop_timeout: Duration,
-    turn_abort_guard: Option<mirri_core::loop_engine::TurnAbortGuard>,
-    session_halted: Option<mirri_core::loop_engine::TurnAbortGuard>,
-    stall_log_ids: (String, String),
-) -> Result<TurnEndResult, EngineTurnError> {
+pub(super) async fn run_engine_turn(inputs: RunEngineTurnInputs) -> Result<TurnEndResult, EngineTurnError> {
+    let RunEngineTurnInputs { flow_handle, turn_origin, agent_hook_engine, external_hook_env, flag_registry, agent_tools, memory, llm_resolver, prompt, origin, with_skills, live_callback, wire_turn_id, wire_recorder, permission_manager, reverse_rpc_callback, task_manager, todo_list, interaction_kernel, cancel, stall_timeout, backstop_timeout, turn_abort_guard, session_halted, stall_log_ids } = inputs;
     // The ADR-006 pull-model registry: fetch the turn's wait registry from
     // ADR-006: the registry handle is NOT taken here — the turn mints a
     // fresh registry per turn (run_one_turn_inner), so an up-front handle
@@ -458,34 +462,34 @@ pub(super) async fn run_engine_turn(
         // subagents (spawned by AgentSwarm) call spawn_blocking + block_on
         // inside this turn — without it, nested block_on deadlocks.
         tokio::task::block_in_place(|| {
-            let result = tokio::runtime::Handle::current().block_on(run_turn_with_stall_deadline(
-                turn_flow.run_one_turn(
+            let result = tokio::runtime::Handle::current().block_on(run_turn_with_stall_deadline(RunTurnWithStallDeadlineInputs {
+                turn: turn_flow.run_one_turn(RunOneTurnInputs {
                     prompt,
                     origin,
                     // The closure keeps its own Arc so the hard-drop
                     // settle below can still lock the memory and apply
                     // `close_interrupted` after the turn future is gone.
-                    Arc::clone(&memory),
-                    &tools,
+                    memory: Arc::clone(&memory),
+                    tools: &tools,
                     llm_resolver,
-                    &cancel,
-                    &mut ValidatorCache::new(),
+                    cancel: &cancel,
+                    validators: &mut ValidatorCache::new(),
                     live_callback,
                     // The ADR-006 admission stamp rides the body message
                     // into live memory (None for every other launch).
                     with_skills,
-                ),
-                progress_rx,
+                }),
+                progress: progress_rx,
                 stall_timeout,
                 backstop_timeout,
                 wait_registry,
-                cancel.clone(),
-                StallTurnKey {
+                cancel: cancel.clone(),
+                turn_key: StallTurnKey {
                     session_id: &stall_key_ids.0,
                     agent_id: &stall_key_ids.1,
                     wire_turn_id: &stall_wire_turn_id,
                 },
-            ));
+            }));
             if result.is_none() {
                 // The hard drop: the turn ignored its own cancellation.
                 // The closure still holds the flow guard and the memory
@@ -580,6 +584,20 @@ struct StallTurnKey<'a> {
     wire_turn_id: &'a str,
 }
 
+/// Parameter object for `run_turn_with_stall_deadline` — one argument instead of 7.
+struct RunTurnWithStallDeadlineInputs<'a, T, F>
+where
+    F: Future<Output = T>,
+{
+    pub turn: F,
+    pub progress: tokio::sync::watch::Receiver<()>,
+    pub stall_timeout: Duration,
+    pub backstop_timeout: Duration,
+    pub wait_registry: Arc<mirri_core::WaitRegistry>,
+    pub cancel: CancelToken,
+    pub turn_key: StallTurnKey<'a>,
+}
+
 /// Run `turn` under the inactivity deadline (see
 /// [`ENGINE_TURN_STALL_TIMEOUT`]): every progress tick on `progress` pushes
 /// the deadline out again, so the bound measures silence, not total turn
@@ -597,16 +615,11 @@ struct StallTurnKey<'a> {
 /// turn is attributable from the server log alone (US5.4) — the cooperative
 /// cancel names the turn (session/agent/wire turn id); the hard drop adds
 /// that the turn ignored its own cancellation.
-#[allow(clippy::too_many_arguments)]
-async fn run_turn_with_stall_deadline<T>(
-    turn: impl Future<Output = T>,
-    mut progress: tokio::sync::watch::Receiver<()>,
-    stall_timeout: Duration,
-    backstop_timeout: Duration,
-    wait_registry: Arc<mirri_core::WaitRegistry>,
-    cancel: CancelToken,
-    turn_key: StallTurnKey<'_>,
-) -> Option<T> {
+async fn run_turn_with_stall_deadline<T, F>(inputs: RunTurnWithStallDeadlineInputs<'_, T, F>) -> Option<T>
+where
+    F: Future<Output = T>,
+{
+    let RunTurnWithStallDeadlineInputs { turn, mut progress, stall_timeout, backstop_timeout, wait_registry, cancel, turn_key } = inputs;
     let mut turn = std::pin::pin!(turn);
     let stall = tokio::time::sleep(stall_timeout);
     tokio::pin!(stall);
@@ -1772,43 +1785,33 @@ impl EmbeddedServer {
                     session_id: params.session_id.clone(),
                     turn_id: turn_id.clone(),
                 });
-                let turn_end = run_engine_turn(
-                    flow_handle,
-                    // The dispatch stamped any origin onto the flow itself
-                    // before the call (message.send's own critical section).
-                    None,
-                    agent_hook_engine,
-                    external_hook_env,
-                    Arc::clone(self.flag_registry()),
-                    agent_tools,
-                    memory,
-                    // The switch-aware resolver re-reads the agent's live
-                    // config per loop step, so a mid-turn model switch takes
-                    // effect on the next LLM call (the dispatch-time
-                    // fail-fast check above already validates the config).
-                    llm_resolver,
-                    prompt,
-                    origin.clone(),
-                    // The admission stamp resolved above rides the body
-                    // into live memory (ADR-006) — None for steers.
-                    Some(admission_with_skills),
-                    Some(chunk_callback),
-                    turn_id.clone(),
-                    wire_recorder,
-                    permission_manager,
-                    reverse_rpc_callback,
-                    session.tasks(),
-                    session.todo_list(),
-                    interaction_kernel,
-                    cancel_token.clone(),
-                    self.turn_stall_timeout,
-                    self.turn_backstop_timeout,
-                    turn_abort_guard,
-                    // User turn: the send already revived the session, so
-                    // the inner halt gate does not apply.
-                    None,
-                    (params.session_id.clone(), agent_id.clone()),
-                )
+                let turn_end = run_engine_turn(RunEngineTurnInputs {
+        flow_handle,
+        turn_origin: None,
+        agent_hook_engine,
+        external_hook_env,
+        flag_registry: Arc::clone(self.flag_registry()),
+        agent_tools,
+        memory,
+        llm_resolver,
+        prompt,
+        origin: origin.clone(),
+        with_skills: Some(admission_with_skills),
+        live_callback: Some(chunk_callback),
+        wire_turn_id: turn_id.clone(),
+        wire_recorder,
+        permission_manager,
+        reverse_rpc_callback,
+        task_manager: session.tasks(),
+        todo_list: session.todo_list(),
+        interaction_kernel,
+        cancel: cancel_token.clone(),
+        stall_timeout: self.turn_stall_timeout,
+        backstop_timeout: self.turn_backstop_timeout,
+        turn_abort_guard,
+        session_halted: None,
+        stall_log_ids: (params.session_id.clone(), agent_id.clone()),
+    })
                 .await;
                 let turn_end = match turn_end {
                     Ok(turn_end) => turn_end,
@@ -2070,44 +2073,33 @@ impl EmbeddedServer {
                 let settle_tx_for_task = settle_tx.clone();
 
                 let handle = tokio::spawn(async move {
-                    let outcome = run_engine_turn(
-                        flow_handle,
-                        // The dispatch already stamped the flow (the fire
-                        // arm's own critical section).
-                        None,
-                        agent_hook_engine,
-                        external_hook_env,
-                        turn_flag_registry,
-                        Arc::clone(&agent_tools),
-                        Arc::clone(&memory),
-                        // Switch-aware resolver — see the wait path's comment.
-                        llm_resolver,
-                        prompt,
-                        origin.clone(),
-                        // Same stamp as the wait arm — the fire arm must
-                        // stamp live memory identically (ADR-006).
-                        Some(admission_with_skills),
-                        Some(live_chunk_callback(
-                            &event_bus,
-                            &task_agent_id,
-                            &session_id,
-                            Some(turn_id_for_task.clone()),
-                        )),
-                        turn_id_for_task.clone(),
-                        wire_recorder,
-                        permission_manager,
-                        reverse_rpc_callback,
-                        task_session.tasks(),
-                        task_session.todo_list(),
-                        interaction_kernel,
-                        cancel_token_for_task,
-                        stall_timeout,
-                        backstop_timeout,
-                        turn_abort_guard,
-                        // User turn (send fire arm): revived at entry.
-                        None,
-                        (session_id.clone(), task_agent_id.clone()),
-                    )
+                    let outcome = run_engine_turn(RunEngineTurnInputs {
+        flow_handle,
+        turn_origin: None,
+        agent_hook_engine,
+        external_hook_env,
+        flag_registry: turn_flag_registry,
+        agent_tools: Arc::clone(&agent_tools),
+        memory: Arc::clone(&memory),
+        llm_resolver,
+        prompt,
+        origin: origin.clone(),
+        with_skills: Some(admission_with_skills),
+        live_callback: Some(live_chunk_callback( &event_bus, &task_agent_id, &session_id, Some(turn_id_for_task.clone()), )),
+        wire_turn_id: turn_id_for_task.clone(),
+        wire_recorder,
+        permission_manager,
+        reverse_rpc_callback,
+        task_manager: task_session.tasks(),
+        todo_list: task_session.todo_list(),
+        interaction_kernel,
+        cancel: cancel_token_for_task,
+        stall_timeout,
+        backstop_timeout,
+        turn_abort_guard,
+        session_halted: None,
+        stall_log_ids: (session_id.clone(), task_agent_id.clone()),
+    })
                     .await;
 
                     // The teams are captured before the registry handle
@@ -3237,45 +3229,33 @@ impl EmbeddedServer {
         let settle_tx_for_task = settle_tx.clone();
 
         let handle = tokio::spawn(async move {
-            let outcome = run_engine_turn(
-                flow_handle,
-                // Steers are user turns — the flow's default Interactive
-                // origin already applies.
-                None,
-                agent_hook_engine,
-                external_hook_env,
-                turn_flag_registry,
-                Arc::clone(&agent_tools),
-                Arc::clone(&memory),
-                // Switch-aware: rebuilt on a model change, so a mid-turn
-                // `agent.setModel` applies from the next step's LLM call.
-                llm_resolver,
-                content,
-                PromptOrigin::User,
-                // Steers never carry an admission stamp (ADR-006): the
-                // inline-skill injection runs on `message.send` only.
-                None,
-                Some(live_chunk_callback(
-                    &event_bus,
-                    &task_agent_id,
-                    &session_id,
-                    Some(turn_id_for_task.clone()),
-                )),
-                turn_id_for_task.clone(),
-                wire_recorder,
-                permission_manager,
-                reverse_rpc_callback,
-                task_session.tasks(),
-                task_session.todo_list(),
-                interaction_kernel,
-                cancel_token_for_task,
-                stall_timeout,
-                backstop_timeout,
-                turn_abort_guard,
-                // User turn (steer arm): revived at entry.
-                None,
-                (session_id.clone(), agent_id.clone()),
-            )
+            let outcome = run_engine_turn(RunEngineTurnInputs {
+        flow_handle,
+        turn_origin: None,
+        agent_hook_engine,
+        external_hook_env,
+        flag_registry: turn_flag_registry,
+        agent_tools: Arc::clone(&agent_tools),
+        memory: Arc::clone(&memory),
+        llm_resolver,
+        prompt: content,
+        origin: PromptOrigin::User,
+        with_skills: None,
+        live_callback: Some(live_chunk_callback( &event_bus, &task_agent_id, &session_id, Some(turn_id_for_task.clone()), )),
+        wire_turn_id: turn_id_for_task.clone(),
+        wire_recorder,
+        permission_manager,
+        reverse_rpc_callback,
+        task_manager: task_session.tasks(),
+        todo_list: task_session.todo_list(),
+        interaction_kernel,
+        cancel: cancel_token_for_task,
+        stall_timeout,
+        backstop_timeout,
+        turn_abort_guard,
+        session_halted: None,
+        stall_log_ids: (session_id.clone(), agent_id.clone()),
+    })
             .await;
 
             // The teams are captured before the registry handle moves on
@@ -4234,19 +4214,15 @@ mod tests {
         let (_progress_tx, progress_rx) = watch::channel(());
 
         // When running it under the stall deadline
-        let outcome = run_turn_with_stall_deadline(
-            async { "turn done" },
-            progress_rx,
-            Duration::from_secs(300),
-            Duration::from_secs(1800),
-            Arc::new(mirri_core::WaitRegistry::new()),
-            CancelToken::new(),
-            StallTurnKey {
-                session_id: "session-test",
-                agent_id: "main",
-                wire_turn_id: "turn-test",
-            },
-        )
+        let outcome = run_turn_with_stall_deadline(RunTurnWithStallDeadlineInputs {
+        turn: async { "turn done" },
+        progress: progress_rx,
+        stall_timeout: Duration::from_secs(300),
+        backstop_timeout: Duration::from_secs(1800),
+        wait_registry: Arc::new(mirri_core::WaitRegistry::new()),
+        cancel: CancelToken::new(),
+        turn_key: StallTurnKey { session_id: "session-test", agent_id: "main", wire_turn_id: "turn-test", },
+    })
         .await;
 
         // Then the turn's output passes through untouched
@@ -4260,19 +4236,15 @@ mod tests {
 
         // When running it under the stall deadline
         let started = tokio::time::Instant::now();
-        let outcome = run_turn_with_stall_deadline(
-            pending::<()>(),
-            progress_rx,
-            Duration::from_secs(300),
-            Duration::from_secs(1800),
-            Arc::new(mirri_core::WaitRegistry::new()),
-            CancelToken::new(),
-            StallTurnKey {
-                session_id: "session-test",
-                agent_id: "main",
-                wire_turn_id: "turn-test",
-            },
-        )
+        let outcome = run_turn_with_stall_deadline(RunTurnWithStallDeadlineInputs {
+        turn: pending::<()>(),
+        progress: progress_rx,
+        stall_timeout: Duration::from_secs(300),
+        backstop_timeout: Duration::from_secs(1800),
+        wait_registry: Arc::new(mirri_core::WaitRegistry::new()),
+        cancel: CancelToken::new(),
+        turn_key: StallTurnKey { session_id: "session-test", agent_id: "main", wire_turn_id: "turn-test", },
+    })
         .await;
 
         // Then the turn is dropped only after the full deadline elapsed
@@ -4299,19 +4271,15 @@ mod tests {
 
         // When running it under the stall deadline
         let started = tokio::time::Instant::now();
-        let outcome = run_turn_with_stall_deadline(
-            turn,
-            progress_rx,
-            Duration::from_secs(300),
-            Duration::from_secs(1800),
-            Arc::new(mirri_core::WaitRegistry::new()),
-            CancelToken::new(),
-            StallTurnKey {
-                session_id: "session-test",
-                agent_id: "main",
-                wire_turn_id: "turn-test",
-            },
-        )
+        let outcome = run_turn_with_stall_deadline(RunTurnWithStallDeadlineInputs {
+        turn,
+        progress: progress_rx,
+        stall_timeout: Duration::from_secs(300),
+        backstop_timeout: Duration::from_secs(1800),
+        wait_registry: Arc::new(mirri_core::WaitRegistry::new()),
+        cancel: CancelToken::new(),
+        turn_key: StallTurnKey { session_id: "session-test", agent_id: "main", wire_turn_id: "turn-test", },
+    })
         .await;
 
         // Then the turn survives the full duration and completes
@@ -4334,19 +4302,15 @@ mod tests {
 
         // When running it under the stall deadline
         let started = tokio::time::Instant::now();
-        let outcome = run_turn_with_stall_deadline(
-            turn,
-            progress_rx,
-            Duration::from_secs(300),
-            Duration::from_secs(1800),
-            Arc::new(mirri_core::WaitRegistry::new()),
-            CancelToken::new(),
-            StallTurnKey {
-                session_id: "session-test",
-                agent_id: "main",
-                wire_turn_id: "turn-test",
-            },
-        )
+        let outcome = run_turn_with_stall_deadline(RunTurnWithStallDeadlineInputs {
+        turn,
+        progress: progress_rx,
+        stall_timeout: Duration::from_secs(300),
+        backstop_timeout: Duration::from_secs(1800),
+        wait_registry: Arc::new(mirri_core::WaitRegistry::new()),
+        cancel: CancelToken::new(),
+        turn_key: StallTurnKey { session_id: "session-test", agent_id: "main", wire_turn_id: "turn-test", },
+    })
         .await;
 
         // Then the turn is dropped at the last tick + deadline (500s), not
@@ -4414,19 +4378,15 @@ mod tests {
         };
 
         let started = tokio::time::Instant::now();
-        let outcome = run_turn_with_stall_deadline(
-            turn,
-            progress_rx,
-            Duration::from_secs(300),
-            Duration::from_secs(1800),
-            Arc::new(mirri_core::WaitRegistry::new()),
-            CancelToken::new(),
-            StallTurnKey {
-                session_id: "session-test",
-                agent_id: "main",
-                wire_turn_id: "turn-test",
-            },
-        )
+        let outcome = run_turn_with_stall_deadline(RunTurnWithStallDeadlineInputs {
+        turn,
+        progress: progress_rx,
+        stall_timeout: Duration::from_secs(300),
+        backstop_timeout: Duration::from_secs(1800),
+        wait_registry: Arc::new(mirri_core::WaitRegistry::new()),
+        cancel: CancelToken::new(),
+        turn_key: StallTurnKey { session_id: "session-test", agent_id: "main", wire_turn_id: "turn-test", },
+    })
         .await;
 
         // Then the wait completes (timed out at its own 600s bound after
@@ -4476,19 +4436,15 @@ mod tests {
         let turn = async move { tasks.wait_for_completion(&task_id, 1000).await };
 
         let started = tokio::time::Instant::now();
-        let outcome = run_turn_with_stall_deadline(
-            turn,
-            progress_rx,
-            Duration::from_secs(300),
-            Duration::from_secs(1800),
-            Arc::new(mirri_core::WaitRegistry::new()),
-            CancelToken::new(),
-            StallTurnKey {
-                session_id: "session-test",
-                agent_id: "main",
-                wire_turn_id: "turn-test",
-            },
-        )
+        let outcome = run_turn_with_stall_deadline(RunTurnWithStallDeadlineInputs {
+        turn,
+        progress: progress_rx,
+        stall_timeout: Duration::from_secs(300),
+        backstop_timeout: Duration::from_secs(1800),
+        wait_registry: Arc::new(mirri_core::WaitRegistry::new()),
+        cancel: CancelToken::new(),
+        turn_key: StallTurnKey { session_id: "session-test", agent_id: "main", wire_turn_id: "turn-test", },
+    })
         .await;
 
         // Then the turn is dropped by the watchdog after one silence
@@ -4527,19 +4483,15 @@ mod tests {
             "turn done"
         };
         let started = tokio::time::Instant::now();
-        let outcome = run_turn_with_stall_deadline(
-            turn,
-            progress_rx,
-            Duration::from_secs(300),
-            Duration::from_secs(1800),
-            registry,
-            CancelToken::new(),
-            StallTurnKey {
-                session_id: "session-test",
-                agent_id: "main",
-                wire_turn_id: "turn-test",
-            },
-        )
+        let outcome = run_turn_with_stall_deadline(RunTurnWithStallDeadlineInputs {
+        turn,
+        progress: progress_rx,
+        stall_timeout: Duration::from_secs(300),
+        backstop_timeout: Duration::from_secs(1800),
+        wait_registry: registry,
+        cancel: CancelToken::new(),
+        turn_key: StallTurnKey { session_id: "session-test", agent_id: "main", wire_turn_id: "turn-test", },
+    })
         .await;
 
         // Then the turn completes — the Advancing probe kept resetting
@@ -4582,19 +4534,15 @@ mod tests {
 
         // When running under the stall deadline
         let started = tokio::time::Instant::now();
-        let outcome = run_turn_with_stall_deadline(
-            turn,
-            progress_rx,
-            Duration::from_secs(300),
-            Duration::from_secs(1800),
-            registry,
-            cancel.clone(),
-            StallTurnKey {
-                session_id: "session-test",
-                agent_id: "main",
-                wire_turn_id: "turn-test",
-            },
-        )
+        let outcome = run_turn_with_stall_deadline(RunTurnWithStallDeadlineInputs {
+        turn,
+        progress: progress_rx,
+        stall_timeout: Duration::from_secs(300),
+        backstop_timeout: Duration::from_secs(1800),
+        wait_registry: registry,
+        cancel: cancel.clone(),
+        turn_key: StallTurnKey { session_id: "session-test", agent_id: "main", wire_turn_id: "turn-test", },
+    })
         .await;
 
         // Then the cooperative cancel fires at the CLASSIC window (the
@@ -4644,19 +4592,15 @@ mod tests {
         // backstop (600s — the with_turn_backstop_timeout seam shrinks
         // the same parameter in the full server tests)
         let started = tokio::time::Instant::now();
-        let outcome = run_turn_with_stall_deadline(
-            std::future::pending::<()>(),
-            progress_rx,
-            Duration::from_secs(300),
-            Duration::from_secs(600),
-            registry,
-            CancelToken::new(),
-            StallTurnKey {
-                session_id: "session-test",
-                agent_id: "main",
-                wire_turn_id: "turn-test",
-            },
-        )
+        let outcome = run_turn_with_stall_deadline(RunTurnWithStallDeadlineInputs {
+        turn: std::future::pending::<()>(),
+        progress: progress_rx,
+        stall_timeout: Duration::from_secs(300),
+        backstop_timeout: Duration::from_secs(600),
+        wait_registry: registry,
+        cancel: CancelToken::new(),
+        turn_key: StallTurnKey { session_id: "session-test", agent_id: "main", wire_turn_id: "turn-test", },
+    })
         .await;
 
         // Then the turn survives the classic window (300s) and dies
@@ -4693,19 +4637,15 @@ mod tests {
 
         // When running it under the stall deadline — the watchdog fires
         // the stall-flavored cancel and the turn settles
-        let outcome = run_turn_with_stall_deadline(
-            turn,
-            progress_rx,
-            Duration::from_secs(300),
-            Duration::from_secs(1800),
-            Arc::new(mirri_core::WaitRegistry::new()),
-            cancel.clone(),
-            StallTurnKey {
-                session_id: "session-test",
-                agent_id: "main",
-                wire_turn_id: "turn-test",
-            },
-        )
+        let outcome = run_turn_with_stall_deadline(RunTurnWithStallDeadlineInputs {
+        turn,
+        progress: progress_rx,
+        stall_timeout: Duration::from_secs(300),
+        backstop_timeout: Duration::from_secs(1800),
+        wait_registry: Arc::new(mirri_core::WaitRegistry::new()),
+        cancel: cancel.clone(),
+        turn_key: StallTurnKey { session_id: "session-test", agent_id: "main", wire_turn_id: "turn-test", },
+    })
         .await;
 
         // Then the turn's output passes through (cooperative settle) and

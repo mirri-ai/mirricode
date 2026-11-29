@@ -9,6 +9,7 @@
 //! 6. Runs the `after_step` hook (can force `EndTurn`).
 //! 7. Returns a [`StepResult`].
 
+use crate::loop_engine::tool_call_batch::ExecuteToolCallsInputs;
 use std::sync::{Arc, Mutex};
 
 use mirri_proto::WireOp;
@@ -88,7 +89,7 @@ pub struct TurnStepDeps<'a> {
     pub turn_abort_guard: Option<TurnAbortGuard>,
     /// The fork chain's cache root id (the provider prompt-cache routing
     /// key), threaded from the turn flow. Rides every step's
-    /// [`LlmChatParams`](crate::llm::LlmChatParams) so the provider's
+    /// [`LlmChatParams`] so the provider's
     /// request carries the session's cache lineage. `None` omits it.
     pub cache_root_id: Option<String>,
     /// The turn's ADR-006 wait registry: the step's await points register
@@ -323,20 +324,20 @@ pub async fn execute_loop_step(deps: TurnStepDeps<'_>) -> EngineResult<StepResul
         Ok(result) => result,
         Err(error) => {
             // --- 11. Media fallback chain ---
-            match try_media_fallback(
-                llm,
-                tools,
-                &step_tools,
-                cancel,
-                message_builders,
-                max_retry_attempts,
-                live_callback,
-                turn_id,
-                step,
-                &error,
-                cache_root_id.as_deref(),
-                wait_registry.as_ref(),
-            )
+            match try_media_fallback(MediaFallbackInputs {
+        llm,
+        _tools: tools,
+        step_tools: &step_tools,
+        cancel,
+        message_builders,
+        max_retry_attempts,
+        live_callback,
+        turn_id,
+        step,
+        original_error: &error,
+        cache_root_id: cache_root_id.as_deref(),
+        wait_registry: wait_registry.as_ref(),
+    })
             .await
             {
                 Some((result, degraded, stripped)) => {
@@ -358,25 +359,25 @@ pub async fn execute_loop_step(deps: TurnStepDeps<'_>) -> EngineResult<StepResul
                         }
                     }
                     // Return early with media fallback flags.
-                    return finalize_step(
-                        result,
-                        step_id,
-                        step,
-                        turn_id,
-                        memory.clone(),
-                        cancel,
-                        hooks,
-                        validators,
-                        tools,
-                        live_callback,
-                        record_step_usage,
-                        wire_recorder,
-                        usage_model,
-                        degraded,
-                        stripped,
-                        turn_abort_guard.as_ref(),
-                        wait_registry.as_ref(),
-                    )
+                    return finalize_step(FinalizeStepInputs {
+        chat_result: result,
+        step_id,
+        step,
+        turn_id,
+        memory: memory.clone(),
+        cancel,
+        hooks,
+        validators,
+        tools,
+        live_callback,
+        record_step_usage,
+        wire_recorder,
+        model_name: usage_model,
+        media_degraded_used: degraded,
+        media_stripped_used: stripped,
+        turn_abort_guard: turn_abort_guard.as_ref(),
+        wait_registry: wait_registry.as_ref(),
+    })
                     .await;
                 }
                 None => return Err(error),
@@ -385,7 +386,7 @@ pub async fn execute_loop_step(deps: TurnStepDeps<'_>) -> EngineResult<StepResul
     };
 
     // --- 12-21. Finalize step (no media fallback used) ---
-    finalize_step(
+    finalize_step(FinalizeStepInputs {
         chat_result,
         step_id,
         step,
@@ -398,13 +399,29 @@ pub async fn execute_loop_step(deps: TurnStepDeps<'_>) -> EngineResult<StepResul
         live_callback,
         record_step_usage,
         wire_recorder,
-        usage_model,
-        false,
-        false,
-        turn_abort_guard.as_ref(),
-        wait_registry.as_ref(),
-    )
+        model_name: usage_model,
+        media_degraded_used: false,
+        media_stripped_used: false,
+        turn_abort_guard: turn_abort_guard.as_ref(),
+        wait_registry: wait_registry.as_ref(),
+    })
     .await
+}
+
+/// Parameter object for `try_media_fallback` — one argument instead of 12.
+struct MediaFallbackInputs<'a> {
+    pub llm: &'a dyn Llm,
+    pub _tools: &'a ToolManager,
+    pub step_tools: &'a [crate::tool::ToolDefinition],
+    pub cancel: &'a CancelToken,
+    pub message_builders: &'a MessageBuilders,
+    pub max_retry_attempts: u32,
+    pub live_callback: Option<&'a LiveEventCallback>,
+    pub turn_id: &'a str,
+    pub step: u32,
+    pub original_error: &'a EngineError,
+    pub cache_root_id: Option<&'a str>,
+    pub wait_registry: Option<&'a std::sync::Arc<crate::turn_flow::WaitRegistry>>,
 }
 
 /// Try media fallback projections when `chat_with_retry` fails.
@@ -417,21 +434,8 @@ pub async fn execute_loop_step(deps: TurnStepDeps<'_>) -> EngineResult<StepResul
 ///
 /// Returns `Some((ChatResult, media_degraded_used, media_stripped_used))` if a
 /// fallback succeeded, or `None` if no fallback was applicable.
-#[allow(clippy::too_many_arguments)]
-async fn try_media_fallback(
-    llm: &dyn Llm,
-    _tools: &ToolManager,
-    step_tools: &[crate::tool::ToolDefinition],
-    cancel: &CancelToken,
-    message_builders: &MessageBuilders,
-    max_retry_attempts: u32,
-    live_callback: Option<&LiveEventCallback>,
-    turn_id: &str,
-    step: u32,
-    original_error: &EngineError,
-    cache_root_id: Option<&str>,
-    wait_registry: Option<&std::sync::Arc<crate::turn_flow::WaitRegistry>>,
-) -> Option<(ChatResult, bool, bool)> {
+async fn try_media_fallback(inputs: MediaFallbackInputs<'_>) -> Option<(ChatResult, bool, bool)> {
+    let MediaFallbackInputs { llm, _tools, step_tools, cancel, message_builders, max_retry_attempts, live_callback, turn_id, step, original_error, cache_root_id, wait_registry } = inputs;
     let error_msg = original_error.to_string();
 
     // Determine the fallback sequence based on the error type.
@@ -558,6 +562,27 @@ enum FallbackLevel {
     Strict,
 }
 
+/// Parameter object for `finalize_step` — one argument instead of 17.
+struct FinalizeStepInputs<'a> {
+    pub chat_result: ChatResult,
+    pub step_id: String,
+    pub step: u32,
+    pub turn_id: &'a str,
+    pub memory: Arc<Mutex<ContextMemory>>,
+    pub cancel: &'a CancelToken,
+    pub hooks: &'a dyn LoopHooks,
+    pub validators: &'a mut ValidatorCache,
+    pub tools: &'a ToolManager,
+    pub live_callback: Option<&'a LiveEventCallback>,
+    pub record_step_usage: Option<&'a RecordStepUsageFn>,
+    pub wire_recorder: Option<&'a dyn WireOpRecorder>,
+    pub model_name: &'a str,
+    pub media_degraded_used: bool,
+    pub media_stripped_used: bool,
+    pub turn_abort_guard: Option<&'a TurnAbortGuard>,
+    pub wait_registry: Option<&'a std::sync::Arc<crate::turn_flow::WaitRegistry>>,
+}
+
 /// Finalize the step: record events, execute tools, run hooks, return result.
 ///
 /// This is the shared tail of `execute_loop_step` for both the normal path
@@ -566,26 +591,8 @@ enum FallbackLevel {
 /// Memory is accessed via `Arc<Mutex<ContextMemory>>`. Each access locks the
 /// mutex for a short synchronous critical section, never across `.await`
 /// points.
-#[allow(clippy::too_many_arguments)]
-async fn finalize_step(
-    chat_result: ChatResult,
-    step_id: String,
-    step: u32,
-    turn_id: &str,
-    memory: Arc<Mutex<ContextMemory>>,
-    cancel: &CancelToken,
-    hooks: &dyn LoopHooks,
-    validators: &mut ValidatorCache,
-    tools: &ToolManager,
-    live_callback: Option<&LiveEventCallback>,
-    record_step_usage: Option<&RecordStepUsageFn>,
-    wire_recorder: Option<&dyn WireOpRecorder>,
-    model_name: &str,
-    media_degraded_used: bool,
-    media_stripped_used: bool,
-    turn_abort_guard: Option<&TurnAbortGuard>,
-    wait_registry: Option<&std::sync::Arc<crate::turn_flow::WaitRegistry>>,
-) -> EngineResult<StepResult> {
+async fn finalize_step(inputs: FinalizeStepInputs<'_>) -> EngineResult<StepResult> {
+    let FinalizeStepInputs { chat_result, step_id, step, turn_id, memory, cancel, hooks, validators, tools, live_callback, record_step_usage, wire_recorder, model_name, media_degraded_used, media_stripped_used, turn_abort_guard, wait_registry } = inputs;
     let ChatResult {
         response,
         think_text,
@@ -810,18 +817,18 @@ async fn finalize_step(
         let _tool_wait = wait_registry.as_ref().map(|registry| {
             registry.enter(WaitKind::WaitingTool, WaitSubject::Tool { deadline: None })
         });
-        let tool_results = execute_tool_calls(
-            &response.tool_calls,
-            tools,
-            validators,
-            turn_id,
-            step,
-            cancel,
-            live_callback,
-            hooks,
-            &mut dispatch_tool_call,
-            wait_registry,
-        )
+        let tool_results = execute_tool_calls(ExecuteToolCallsInputs {
+        tool_calls: &response.tool_calls,
+        tools,
+        validators,
+        turn_id,
+        step,
+        cancel,
+        live_callback,
+        hooks,
+        dispatch: &mut dispatch_tool_call,
+        wait_registry,
+    })
         .await;
 
         // Persist the dispatched tool-call events (the memory appends

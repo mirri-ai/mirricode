@@ -1,5 +1,13 @@
 //! Crate-local integration tests for the embedded server.
 
+// clippy::await_holding_lock is allowed module-wide: every hit here is the
+// workspace env lock (std Mutex) held across the awaited body on purpose —
+// the pinned `$HOME` / env gate must survive the RPC that reads it. Each
+// `#[tokio::test]` runs on its own (current-thread) runtime thread, so a
+// waiter blocks its own thread while the holder — on another — finishes:
+// bounded serialization, no deadlock (the documented precedent).
+#![allow(clippy::await_holding_lock)]
+
 mod b1_print_mode_tests;
 mod b1_task_lifecycle_tests;
 mod b2_notification_tests;
@@ -21,6 +29,7 @@ mod t8_mcp_tests;
 mod t9_session_title_tests;
 mod t_session_consistency_tests;
 
+use crate::embedded_server::task_driver::DeliverDueNotificationsInputs;
 use super::mcp_config_handlers::{McpConfigScope, desired_configs_for_scope};
 use super::*;
 use futures::StreamExt;
@@ -61,27 +70,27 @@ async fn drive_notification_tick(server: &EmbeddedServer, session_id: &str) {
         .await
         .expect("session is live");
     let resources = server.goal_chain_resources();
-    super::task_driver::deliver_due_notifications(
-        server.session_index(),
-        &server.registry,
-        &server.turn_flows,
-        &server.activity_trackers,
-        &server.steer_buffers,
-        &server.compaction_handles,
-        &server.usage_model_key_handles,
-        &server.llm_factory,
-        &server.config,
-        server.flag_registry(),
-        server.turn_stall_timeout,
-        server.turn_backstop_timeout,
-        &server.in_flight_turns,
-        &server.goal_chain_states,
-        &resources,
-        &server.provider_auth_failures,
-        server.home_dir().map(ToOwned::to_owned),
-        &session,
+    super::task_driver::deliver_due_notifications(DeliverDueNotificationsInputs {
+        index: server.session_index(),
+        registry: &server.registry,
+        turn_flows: &server.turn_flows,
+        activity_trackers: &server.activity_trackers,
+        steer_buffers: &server.steer_buffers,
+        compaction_handles: &server.compaction_handles,
+        usage_model_key_handles: &server.usage_model_key_handles,
+        llm_factory: &server.llm_factory,
+        server_config: &server.config,
+        flag_registry: server.flag_registry(),
+        turn_stall_timeout: server.turn_stall_timeout,
+        turn_backstop_timeout: server.turn_backstop_timeout,
+        in_flight_turns: &server.in_flight_turns,
+        goal_chain_states: &server.goal_chain_states,
+        goal_chain_resources: &resources,
+        provider_auth_failures: &server.provider_auth_failures,
+        tool_result_home: server.home_dir().map(ToOwned::to_owned),
+        session: &session,
         session_id,
-    )
+    })
     .await;
 }
 
@@ -12412,7 +12421,6 @@ async fn should_keep_the_shell_command_detach_path_when_no_tool_call_id_is_given
 // each `#[tokio::test]` runs on its own (current-thread) runtime thread,
 // so a waiter blocks its own thread while the holder — on another —
 // finishes; no deadlock, only bounded serialization.
-#[allow(clippy::await_holding_lock)]
 async fn should_export_session_to_zip_when_export_session_called() {
     // Given a server under a tempdir workspace, staged under a fake
     // `$HOME` so the exporter writes into the test sandbox
@@ -20406,7 +20414,6 @@ async fn should_not_expand_object_keys_when_mcp_config_test_expands_direct_confi
     // purpose (current-thread `#[tokio::test]` runtime: a waiter parks
     // its own thread; bounded serialization — the documented precedent),
     // and its Drop restores the previous values.
-    #[allow(clippy::await_holding_lock)]
     let mut _env = mirri_test_support::env::EnvGuard::new();
     _env.set("MCP_TEST_DIRECT_CMD", "definitely-not-a-real-command-xyz");
     _env.set("MCP_TEST_KEY_QUOTE", "bad\"key");
@@ -20465,7 +20472,6 @@ async fn should_return_expanded_config_and_undefined_vars_when_preview_is_reques
     // (current-thread `#[tokio::test]` runtime: a waiter parks its own
     // thread; bounded serialization — the documented precedent), and its
     // Drop restores the previous value.
-    #[allow(clippy::await_holding_lock)]
     let mut _env = mirri_test_support::env::EnvGuard::new();
     _env.set("MCP_TEST_PREVIEW_TOKEN", "no-secret");
 
@@ -23065,7 +23071,7 @@ async fn should_reject_remove_but_accept_tool_filter_when_expected_revision_matc
 /// real connect + tool round-trip with zero external binaries. The handle
 /// keeps the accept loop alive; dropping it stops the server.
 struct MockMcpHttpServer {
-    #[allow(dead_code)] // held for lifetime; the loop ends with the runtime
+    /// Keeps the accept loop alive; dropping it ends the loop with the runtime.
     handle: tokio::task::JoinHandle<()>,
     url: String,
     /// Fires once per `tools/call` request the mock receives, before the
@@ -24921,7 +24927,6 @@ impl Drop for ManagedEnvGuard {
 /// `MIRRICODE_BASE_URL` carries the trailing-slash-stripped env value,
 /// alongside `MIRRICODE_HOME` / `MIRRI_PLUGIN_ROOT` and the cwd default.
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
 // The workspace env lock is held across the connect-set await on purpose:
 // the ambient `MIRRICODE_BASE_URL` must survive until the connection layer
 // reads it, and each `#[tokio::test]` runs on its own (current-thread)
@@ -29400,7 +29405,6 @@ async fn should_answer_the_env_override_chain_when_flag_methods_called() {
     // the awaits below — hold the workspace env lock guard for the whole
     // read window (current-thread `#[tokio::test]` runtime: a waiter parks
     // its own thread; bounded serialization, the documented precedent).
-    #[allow(clippy::await_holding_lock)]
     let mut _env = mirri_test_support::env::EnvGuard::new();
     _env.set("MIRRICODE_EXPERIMENTAL_TEST_FEATURE", "1");
     _env.remove("MIRRICODE_EXPERIMENTAL_FLAG");
@@ -30725,7 +30729,6 @@ max_context_size = 128000
     // credential is read inside the call, and every other env-lock holder
     // holds it only briefly without awaiting, so the lock serializes the
     // mutation window without deadlock.
-    #[allow(clippy::await_holding_lock)]
     let result = async {
         let _guard = mirri_test_support::env::lock();
         let prior = std::env::var("MIRRI_API_KEY").ok();
@@ -40076,7 +40079,6 @@ async fn should_normalize_dotdot_segments_when_resolving_an_additional_dir() {
 // and each `#[tokio::test]` runs on its own (current-thread) runtime
 // thread, so a waiter blocks its own thread while the holder — on
 // another — finishes; no deadlock, only bounded serialization.
-#[allow(clippy::await_holding_lock)]
 async fn should_expand_the_home_dir_when_reading_a_persisted_additional_dir() {
     let (_tmp, root) = git_project_workspace();
     let home = tempfile::tempdir().expect("home tempdir must be creatable");
@@ -44518,7 +44520,6 @@ fn write_skill_md(root: &Path, name: &str) {
 /// result reports that workspace with added=1 / removed=0 / updated=0, and
 /// a second reload with no further change reports all-zero buckets (the
 /// idempotent replay over the already-swapped table).
-#[allow(clippy::await_holding_lock)] // the hermetic $HOME pin holds the workspace env lock across the async body
 #[tokio::test]
 async fn should_report_one_added_skill_when_skill_reload_runs_after_a_new_skill_dir() {
     // Given a workspace with one seed skill and a home config.toml that
@@ -44601,7 +44602,6 @@ async fn should_report_one_added_skill_when_skill_reload_runs_after_a_new_skill_
 // runs on its own (current-thread) runtime thread — a waiter blocks its
 // own thread while the holder, on another, finishes; bounded
 // serialization, no deadlock (the pinned_home_guard precedent).
-#[allow(clippy::await_holding_lock)]
 async fn should_report_zero_diffs_when_skill_reload_runs_over_an_unchanged_workspace() {
     let workspace = tempfile::tempdir().expect("workspace tempdir");
     let home = tempfile::tempdir().expect("home tempdir");
@@ -44667,7 +44667,6 @@ async fn should_reject_invalid_params_when_skill_reload_carries_a_payload() {
 /// orchestrator's broadcast schema (workspace_id + name lists + trigger)
 /// — the ADR-010 decision-4 notification surface.
 #[tokio::test]
-#[allow(clippy::await_holding_lock)] // the hermetic $HOME pin holds the workspace env lock across the async body
 async fn should_broadcast_skill_catalog_changed_when_skill_reload_changes_the_catalog() {
     // Given a workspace with one seed skill and a live event subscriber
     let workspace = tempfile::tempdir().expect("workspace tempdir");
@@ -44718,7 +44717,6 @@ async fn should_broadcast_skill_catalog_changed_when_skill_reload_changes_the_ca
 /// `skill.reload` run produces a non-empty diff, then the change also
 /// arrives on that stream as a `skill.catalogChanged` notification with
 /// the camelCase wire payload — the Task 7 TUI consumption face.
-#[allow(clippy::await_holding_lock)] // the hermetic $HOME pin holds the workspace env lock across the async body
 #[tokio::test]
 async fn should_relay_skill_catalog_changed_onto_the_event_stream() {
     // Given a workspace with one seed skill and a live event subscriber
@@ -44899,7 +44897,6 @@ async fn catalog_serves(server: &EmbeddedServer, skill: &str) -> bool {
 /// exactly one system-reminder headed `DISREGARD any earlier skill
 /// listings` listing the new skill — the "file → reminder" full chain of
 /// ADR-010.
-#[allow(clippy::await_holding_lock)]
 // the hermetic $HOME pin holds the workspace env lock across the async body (the pinned_home_guard precedent)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn should_inject_the_refreshed_listing_on_the_next_turn_when_a_skill_file_lands() {
@@ -45008,7 +45005,6 @@ async fn should_inject_the_refreshed_listing_on_the_next_turn_when_a_skill_file_
 /// then the next turn injects NO listing reminder — the gate is the tool
 /// face, and the pending stays parked for a future turn whose face does
 /// carry the tool.
-#[allow(clippy::await_holding_lock)]
 // the hermetic $HOME pin holds the workspace env lock across the async body (the pinned_home_guard precedent)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn should_not_inject_the_listing_when_the_tool_face_lacks_the_skill_tool() {
@@ -45106,7 +45102,6 @@ async fn should_not_inject_the_listing_when_the_tool_face_lacks_the_skill_tool()
 /// resumed, then the replayed history reproduces the reminder exactly
 /// once and produces NO new skill-activation fact (the reminder is an
 /// injected listing, not an activation — m-6's no-activation-replay).
-#[allow(clippy::await_holding_lock)]
 // the hermetic $HOME pin holds the workspace env lock across the async body (the pinned_home_guard precedent)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn should_replay_the_listing_reminder_on_resume_without_producing_activation_facts() {
@@ -46057,7 +46052,6 @@ async fn should_fire_on_the_host_local_calendar_when_no_timezone_is_given() {
     // Held across the cron awaits on purpose (current-thread
     // `#[tokio::test]` runtime: a waiter parks its own thread; bounded
     // serialization — the documented precedent).
-    #[allow(clippy::await_holding_lock)]
     let mut _env = mirri_test_support::env::EnvGuard::new();
     _env.set("TZ", "Asia/Shanghai");
     let honors_tz = mirri_core::cron::CronTimezone::Local.resolve()

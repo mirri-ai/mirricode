@@ -207,14 +207,22 @@ jobs:
         run: cargo test --workspace --locked
 
       - name: Clippy (deny warnings)
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+      # Doc-link gate: `[workspace.lints.rustdoc]` denies broken intra-doc
+      # links, redundant explicit targets, invalid HTML tags and unescaped
+      # backticks, so a bad doc comment fails here rather than surfacing only
+      # to whoever runs `cargo doc` locally. Reuses this job's warm target dir.
+      - name: Rustdoc (deny doc-link warnings)
+        run: cargo doc --workspace --no-deps --all-features --locked
 
   # R 层（真实环境层，设计文档 docs/superpowers/specs/2026-11-06-rust-test-execution-optimization-design.md §3/§6）：
   # 失败判定依赖真实环境的测试（真实时间语义窗口、真实子进程抽样、性能探针）
   # 带 #[ignore]，在此独立 job 运行。PR 上非阻塞（continue-on-error +
   # summary 归因"真实环境层红"），nightly 必过（nightly-rust-real-env.yml）。
   # e2e_real_llm（需真实 LLM 凭证）维持手动触发；should_handle_*_rpc_independently
-  # 是 G-30 的 panic! 占位桩（永不可运行），按测试名排除。
+  # 是 G-30 的 panic! 占位桩（永不可运行），should_wait_for_the_banked_latch_... 是
+  # O-7 溯源床（断言"今日引擎尚不满足的前提"，设计上必红），均按测试名排除。
   # timeout-minutes 按最坏情况估算：单测试挂起 2min×3 超时 + 1 次重试 ≈ 12min，
   # 加上编译与 list，30min 足够兜住并给出明确失败；若多个测试同时挂起（--no-fail-fast
   # 下每个各自计时），由 job 超时兜底——仍是可归因的非阻塞红，不是静默绿。
@@ -241,7 +249,7 @@ jobs:
       - uses: taiki-e/install-action@nextest
 
       - name: List R-layer suite (selection check)
-        run: cargo nextest list --workspace --locked --run-ignored only -E 'not (binary(e2e_real_llm) or test(should_handle_create_rpc_independently) or test(should_handle_plugins_rpc_independently))' --profile real
+        run: cargo nextest list --workspace --locked --run-ignored only -E 'not (binary(e2e_real_llm) or test(should_handle_create_rpc_independently) or test(should_handle_plugins_rpc_independently) or test(should_wait_for_the_banked_latch_before_forcing_the_settlement))' --profile real
 
       # --no-fail-fast: a red run must list ALL failing R-layer tests, not stop
       # at the first — that list is the nightly/owner attribution input.
@@ -255,7 +263,7 @@ jobs:
           cargo nextest run --workspace --locked --run-ignored only \
             --no-fail-fast \
             --no-tests=fail \
-            -E 'not (binary(e2e_real_llm) or test(should_handle_create_rpc_independently) or test(should_handle_plugins_rpc_independently))' --profile real 2>&1 | tee /tmp/nextest-real.log
+            -E 'not (binary(e2e_real_llm) or test(should_handle_create_rpc_independently) or test(should_handle_plugins_rpc_independently) or test(should_wait_for_the_banked_latch_before_forcing_the_settlement))' --profile real 2>&1 | tee /tmp/nextest-real.log
 
       - name: Publish failure summary
         if: always()
@@ -311,6 +319,33 @@ jobs:
       - name: Test hygiene gate (env lock / sleep / layer tags)
         run: node scripts/check-test-hygiene.mjs
 
+  # Dependency-declaration gate: every workspace member must be
+  # `publish = false` (the tree is internal-only) and every external dep must
+  # pin a concrete version. `cargo metadata --no-deps` needs the toolchain but
+  # no compilation and no registry access. This is the stricter replacement for
+  # cargo-deny's `wildcards` flag, which cannot distinguish a path dep to an
+  # unpublished member from a sloppy external `version = "*"`.
+  rust-dep-versions-gate:
+    runs-on: ubuntu-latest
+
+    defaults:
+      run:
+        working-directory: rust
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Dependency declaration gate (publish / version req)
+        run: node scripts/check-dep-versions.mjs
+
+      # Shrink-only ratchet over the duplicate-crate ledger in deny.toml
+      # [bans] skip (B2-2). Pure node — parses Cargo.lock and deny.toml, no
+      # cargo-deny needed.
+      - name: Duplicate-crate ledger ratchet (shrink-only)
+        run: node scripts/check-dup-ledger.mjs
+
   # RustSec advisories + license + source gate for the rust workspace
   # (cargo-deny, config in rust/deny.toml). Runs as its own job because it
   # needs no compilation cache — cargo-deny reads Cargo.lock directly.
@@ -320,13 +355,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # `arguments` must NOT repeat the `check` subcommand: the action's
-      # `command` input already defaults to `check` and prepends it, so
-      # "… check check" would fail with "invalid value 'check'".
+      # No `arguments:` override: `rust/deny.toml` already sets
+      # `[graph] all-features = true`, and cargo-deny 0.22 rejects the
+      # `--all-features` CLI flag, so passing it here would make CI fail
+      # with an argument error that cannot be reproduced locally.
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           manifest-path: rust/Cargo.toml
-          arguments: --all-features
 
   lint:
     runs-on: ubuntu-latest

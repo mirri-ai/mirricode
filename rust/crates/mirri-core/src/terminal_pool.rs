@@ -17,7 +17,7 @@
 //! ## Architecture
 //!
 //! Each terminal runs a dedicated tokio task that consumes [`PtyEvent`]s from
-//! the [`PtyTerminal`], converts them to [`TerminalFrame`]s, appends them to
+//! the [`PtyTerminal`](mirri_os::pty::PtyTerminal), converts them to [`TerminalFrame`]s, appends them to
 //! the bounded buffer, and fans them out to all attached sinks.  The task
 //! exits when the PTY child process exits.
 

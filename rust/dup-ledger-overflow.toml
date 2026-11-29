@@ -1,0 +1,20 @@
+# Duplicate-ledger overflow: lock-level duplicate pairs that `cargo deny`'s
+# graph cannot reach, so they can never live in deny.toml's `[bans]` skip
+# without triggering `unmatched-skip` / `unnecessary-skip` warnings.
+#
+# Why the graph cannot reach them: every entry below hangs off a dependency
+# edge that is present in Cargo.lock (the maximal, feature-independent
+# resolve) but in no buildable configuration — an optional chain nobody
+# activates (reqwest's http3 feature → quinn → quinn-proto → ring). If a
+# future change activates that chain — or a cargo-deny version learns to
+# walk it — `multiple-versions` turns red and these rows move back into
+# deny.toml next to their skip siblings.
+#
+# check-dup-ledger.mjs treats this file as part of the same ledger as
+# deny.toml's `[bans]` skip array: one entry per duplicate (name, version)
+# in Cargo.lock, each with a "revisit by" review date, shrink-only.
+skip = [
+    { name = "getrandom", version = "0.2", reason = "ring 0.17 (unactivated reqwest http3 -> quinn chain); revisit by 2027-06-30" },
+    { name = "windows-sys", version = "0.52", reason = "ring 0.17 chain (unactivated reqwest http3 -> quinn); revisit by 2027-06-30" },
+    { name = "windows-sys", version = "0.61", reason = "mio / errno / notify / mirri-os (pair partner of the 0.52 chain); revisit by 2027-06-30" },
+]

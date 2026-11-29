@@ -312,7 +312,7 @@ impl AcpHandler {
     /// Create a handler driving the given engine adapter.
     ///
     /// Tests inject an [`EmbeddedServer`](mirri_embedded::EmbeddedServer)
-    /// built on a [`MockLlmFactory`](mirri_test_harness::MockLlmFactory) so
+    /// built on a `MockLlmFactory` so
     /// prompts run against scripted LLM responses. No engine factory is
     /// installed: the handler runs in single-engine mode (a `cwd` is
     /// validated but everything dispatches to the given engine).

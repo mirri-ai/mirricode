@@ -376,7 +376,7 @@ pub fn content_signature(content: Option<&Value>) -> Value {
 /// misattributes the rows in between — a bounded, rare, wrong-pill-only
 /// failure. CR13 narrows this class for mid-turn user steers: the busy-path
 /// admission tags them `user_steer`, and the origin component of
-/// [`row_signature`] then distinguishes them from `user`-origin openers
+/// `row_signature` then distinguishes them from `user`-origin openers
 /// byte-identical text included (regression-locked by
 /// `should_not_steal_a_later_opener_when_a_user_steer_row_is_byte_identical_to_it`).
 /// The residual class covers same-origin rows (a legacy `User`-origin

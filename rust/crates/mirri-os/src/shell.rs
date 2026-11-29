@@ -220,12 +220,11 @@ pub fn git_bash_for_bash_tool() -> Result<String, GitBashError> {
     // mid-session env change invalidates.
     static CACHE: Mutex<Option<(String, String)>> = Mutex::new(None); // (env_var_snapshot, path)
     let env_snapshot = env_var_non_blank("MIRRICODE_SHELL_PATH").unwrap_or_default();
-    if let Ok(cache) = CACHE.lock() {
-        if let Some((cached_env, cached_path)) = cache.as_ref() {
-            if *cached_env == env_snapshot {
-                return Ok(cached_path.clone());
-            }
-        }
+    if let Ok(cache) = CACHE.lock()
+        && let Some((cached_env, cached_path)) = cache.as_ref()
+        && *cached_env == env_snapshot
+    {
+        return Ok(cached_path.clone());
     }
     match resolve_git_bash_production() {
         GitBashResolution::Found(path) => {

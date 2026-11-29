@@ -1,9 +1,9 @@
-//! [`OpenAILlm`] — a [`Llm`](mirri_core::Llm) adapter over the OpenAI Chat
+//! [`OpenAILlm`] — a [`Llm`] adapter over the OpenAI Chat
 //! Completions API (legacy streaming).
 //!
 //! The adapter owns the wire-format translation between the engine's
 //! canonical [`Message`]/[`ToolDefinition`] shapes and OpenAI's request JSON;
-//! [`OpenAILegacyProvider`](mirri_kosong::OpenAILegacyProvider) owns the
+//! [`OpenAILegacyProvider`] owns the
 //! transport and SSE parsing.
 
 use std::sync::Arc;

@@ -15,7 +15,7 @@
 //!
 //! 1. server → client, immediately after the upgrade:
 //!    `{"type":"server_hello","serverId":"<id>","version":"<version>"}`
-//! 2. client → server, within [`HANDSHAKE_TIMEOUT`] or the connection is
+//! 2. client → server, within `HANDSHAKE_TIMEOUT` or the connection is
 //!    dropped: `{"type":"client_hello","clientId":"<client-id>"}`
 //!
 //! ## Client → server control frames (after the handshake)

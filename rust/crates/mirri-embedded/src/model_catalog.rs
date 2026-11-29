@@ -1,4 +1,4 @@
-//! [`ModelCatalog`](mirri_core::ModelCatalog) implementation backed by the
+//! [`ModelCatalog`] implementation backed by the
 //! embedded server's `ServerConfig` snapshot.
 //!
 //! The config lives behind an `Arc<RwLock<ServerConfig>>` so the catalog is

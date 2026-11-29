@@ -6,7 +6,8 @@
 //! | method | params | result |
 //! |---|---|---|
 //! | `retention.list` | `{ include: "archived" \| "compressed" }` | the view rows |
-//! | `retention.stats` | *none* | counters + per-tier delete estimates |//! | `retention.compressNow` | `{ session_id }` | `{ ok }` |
+//! | `retention.stats` | *none* | counters + per-tier delete estimates |
+//! | `retention.compressNow` | `{ session_id }` | `{ ok }` |
 //! | `retention.delete` | `{ session_id }` | `{ ok, reclaimed_bytes }` |
 //! | `retention.deleteTiered` | `{ older_than_days }` | the batch outcome |
 //! | `retention.getPolicy` | *none* | the `[retention]` knobs |

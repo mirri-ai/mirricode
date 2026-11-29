@@ -136,7 +136,7 @@ pub enum SkillError {
 /// synchronous; the catalog is cheaply shareable behind an `Arc`.
 ///
 /// All disk access goes through the injected [`SyncFs`] provider (zero-IO
-/// T13b): [`SkillCatalog::new`] uses the engine default ([`LocalSyncFs`],
+/// T13b): [`SkillCatalog::new`] uses the engine default ([`LocalSyncFs`](mirri_os::sync_fs::LocalSyncFs),
 /// adjudication J3), and tests inject an in-memory double via
 /// [`SkillCatalog::with_fs`].
 pub struct SkillCatalog {
@@ -358,7 +358,7 @@ impl SkillCatalog {
 
     /// Clone the whole current skills table (ADR-010 decision 3): the
     /// pre-rescan snapshot a caller hands to
-    /// [`diff_skill_catalogs`](crate::skill::diff_skill_catalogs) to gate
+    /// [`diff_skill_catalogs`] to gate
     /// the change notification.
     pub fn snapshot(&self) -> HashMap<String, SkillDef> {
         self.skills

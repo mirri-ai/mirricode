@@ -4,7 +4,7 @@
 //! `mirri-kosong` owns provider transport and SSE parsing
 //! ([`ChatProvider`](mirri_kosong::ChatProvider)/[`SseStream`](mirri_kosong::SseStream));
 //! the adapters in this module own the wire-format translation between the
-//! engine's canonical [`Message`](mirri_core::Message)/[`ToolDefinition`]
+//! engine's canonical [`Message`](mirri_core::Message)/[`ToolDefinition`](mirri_core::tool::ToolDefinition)
 //! shapes and each provider's native request JSON, plus the conversion from
 //! normalized [`StreamEvent`](mirri_kosong::StreamEvent)s to
 //! [`LlmEvent`](mirri_core::LlmEvent)s.

@@ -1,4 +1,11 @@
 // layer: T2
+// clippy::await_holding_lock is allowed file-wide: every hit here is the
+// workspace env lock (std Mutex) deliberately spanning the test's awaited
+// body — the probe reads `MIRRICODE_HOME` from the process env, so the gate
+// must stay held for the whole test. Each `#[tokio::test]` runs on its own
+// current-thread runtime thread, so a waiter blocks its own thread while the
+// holder finishes: bounded serialization, no deadlock (suite precedent).
+#![allow(clippy::await_holding_lock)]
 //! End-to-end desktop runtime sharing tests (design 14, Task 8): a real
 //! in-process `mirri-server` on an ephemeral port, a temp `MIRRICODE_HOME`
 //! carrying a faked `server/desktop-state.json` + `server.token` (exactly
@@ -591,7 +598,6 @@ async fn live_desktop(fixture: DesktopShareFixture) -> LiveDesktop {
 /// cwd creates the session ON THE SERVER (visible through the server's
 /// own session manager), and the probe's engine is a RemoteAdapter.
 #[tokio::test]
-#[allow(clippy::await_holding_lock)] // the workspace env lock serializes process-env mutation by design
 async fn should_put_the_remote_engine_in_the_slot_when_the_probe_finds_the_server() {
     let _env_lock = acquire_env_lock();
     let env = TestEnv::clean();
@@ -636,7 +642,6 @@ async fn should_put_the_remote_engine_in_the_slot_when_the_probe_finds_the_serve
 /// engine and the assistant's reply streams to the ACP update relay as
 /// official `agent_message_chunk` session/update notifications.
 #[tokio::test]
-#[allow(clippy::await_holding_lock)] // the workspace env lock serializes process-env mutation by design
 async fn should_relay_the_servers_turn_events_to_the_acp_update_stream() {
     let _env_lock = acquire_env_lock();
     let env = TestEnv::clean();
@@ -680,7 +685,6 @@ async fn should_relay_the_servers_turn_events_to_the_acp_update_stream() {
 /// then the request errors with the "not registered" message, and the
 /// server holds no session (no misrouted sandbox was created).
 #[tokio::test]
-#[allow(clippy::await_holding_lock)] // the workspace env lock serializes process-env mutation by design
 async fn should_reject_session_new_when_the_cwd_is_not_a_registered_workspace() {
     let _env_lock = acquire_env_lock();
     let env = TestEnv::clean();
@@ -726,7 +730,6 @@ async fn should_reject_session_new_when_the_cwd_is_not_a_registered_workspace() 
 /// revived (the server's live set stays empty of it) — OwnSessionsOnly
 /// must not resurrect untouched persisted sessions.
 #[tokio::test]
-#[allow(clippy::await_holding_lock)] // the workspace env lock serializes process-env mutation by design
 async fn should_not_revive_untouched_persisted_sessions() {
     let _env_lock = acquire_env_lock();
     let env = TestEnv::clean();
@@ -800,7 +803,6 @@ async fn should_not_revive_untouched_persisted_sessions() {
 /// the server comes BACK the degraded host still does not re-probe (the
 /// degrade is one-way; a session-addressed call answers NotConnected).
 #[tokio::test]
-#[allow(clippy::await_holding_lock)] // the workspace env lock serializes process-env mutation by design
 async fn should_degrade_to_the_embedded_engine_once_when_the_reprobe_fails() {
     let _env_lock = acquire_env_lock();
     let env = TestEnv::clean();
@@ -903,7 +905,6 @@ async fn should_degrade_to_the_embedded_engine_once_when_the_reprobe_fails() {
 /// TCP connection was attempted (the state file is the only anchor; its
 /// absence costs exactly one failed read).
 #[tokio::test]
-#[allow(clippy::await_holding_lock)] // the workspace env lock serializes process-env mutation by design
 async fn should_fall_back_to_embedded_with_zero_probe_side_effects_when_no_desktop_state_exists() {
     let _env_lock = acquire_env_lock();
     let env = TestEnv::clean();
@@ -992,7 +993,6 @@ async fn should_fall_back_to_embedded_with_zero_probe_side_effects_when_no_deskt
 /// touch-to-subscribed on the NEW connection (the shared home's
 /// restore-on-demand serves it).
 #[tokio::test]
-#[allow(clippy::await_holding_lock)] // the workspace env lock serializes process-env mutation by design
 async fn should_touch_to_subscribe_pre_kill_sessions_after_a_successful_reprobe() {
     let _env_lock = acquire_env_lock();
     let env = TestEnv::clean();
@@ -1081,7 +1081,6 @@ async fn should_touch_to_subscribe_pre_kill_sessions_after_a_successful_reprobe(
 /// connect itself must succeed with the AllSessions semantics —
 /// byte-compatible with the pre-design-14 forced remote).
 #[tokio::test]
-#[allow(clippy::await_holding_lock)] // the workspace env lock serializes process-env mutation by design
 async fn should_connect_directly_when_the_explicit_remote_engine_env_is_set() {
     let _env_lock = acquire_env_lock();
     let env = TestEnv::clean();

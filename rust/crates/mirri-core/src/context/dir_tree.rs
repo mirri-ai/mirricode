@@ -5,8 +5,8 @@
 //! box-drawing tree of the working directory with directories first, then
 //! files, each group sorted case-insensitively by name. Width caps keep the
 //! system-prompt token budget bounded:
-//!   - Depth 0 (root): up to [`ROOT_WIDTH`] entries
-//!   - Depth 1 (children of root dirs): up to [`CHILD_WIDTH`] entries
+//!   - Depth 0 (root): up to `ROOT_WIDTH` entries
+//!   - Depth 1 (children of root dirs): up to `CHILD_WIDTH` entries
 //!   - Truncated levels show "... and N more" so the LLM knows more exists.
 //!
 //! Hidden directories (names starting with `.`) are listed as entries at the
@@ -66,7 +66,7 @@ fn collect_entries(
 /// Format: box-drawing chars (`├──`, `└──`, `│`), directories get a trailing
 /// `/`, directories are listed before files (each case-insensitively sorted
 /// by name), hidden directories are listed but not expanded, capped at
-/// [`ROOT_WIDTH`] root entries and [`CHILD_WIDTH`] children per directory.
+/// `ROOT_WIDTH` root entries and `CHILD_WIDTH` children per directory.
 ///
 /// Returns `"[not readable]"` when the directory cannot be read, or
 /// `"(empty directory)"` when it contains no entries.

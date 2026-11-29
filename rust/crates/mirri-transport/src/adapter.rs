@@ -158,7 +158,7 @@ pub trait EngineAdapter: Send + Sync {
 
     /// Cancel the in-flight turns of the given sessions at shutdown — the
     /// engine-side interruption of the graceful-exit path. Called by
-    /// [`crate::state::ServerState::request_shutdown`] AFTER the graceful
+    /// `crate::state::ServerState::request_shutdown` AFTER the graceful
     /// record is written (the snapshot must see the turns still running)
     /// and BEFORE the drain (a cancelled turn settles, instead of burning
     /// the whole drain window while the shell's kill timeout races it).

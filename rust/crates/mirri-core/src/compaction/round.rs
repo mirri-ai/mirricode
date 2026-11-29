@@ -763,7 +763,7 @@ pub fn replace_media_with_markers(history: &[ContextMessage]) -> Vec<ContextMess
 /// Shrink the history to keep only the most recent messages within a token
 /// budget determined by the overflow shrink ratio.
 ///
-/// The ratio is selected from [`COMPACTION_OVERFLOW_SHRINK_RATIOS`] based on
+/// The ratio is selected from `COMPACTION_OVERFLOW_SHRINK_RATIOS` based on
 /// the attempt number (1-indexed):
 /// - Attempt 1: 0.7 (keep 70% of tokens)
 /// - Attempt 2: 0.5 (keep 50%)

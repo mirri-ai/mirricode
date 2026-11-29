@@ -1,6 +1,6 @@
 //! The default-base system prompt template (the TS v2 `system.md` mirror).
 //!
-//! [`SYSTEM_PROMPT_TEMPLATE`] is a verbatim mirror of the TS kernel's base
+//! `SYSTEM_PROMPT_TEMPLATE` is a verbatim mirror of the TS kernel's base
 //! template (`packages/agent-core-v2/src/app/agentProfileCatalog/system.md`)
 //! with the placeholder syntax converted from `${var}` to the rust engine's
 //! `{{var}}` convention. The mirror is documented divergence: the two files
@@ -11,18 +11,18 @@
 //!
 //! Rendering is two-pass, matching the session's prompt lifecycle:
 //!
-//! 1. [`render_fixed_part`] substitutes the creation-time variables (host
+//! 1. `render_fixed_part` substitutes the creation-time variables (host
 //!    identity, role text, OS/shell, `now`, `cwd`). The result is stable for
 //!    an agent's whole life — these are the values the template itself
 //!    describes as captured at session start.
-//! 2. [`apply_workspace_part`] substitutes the workspace-derived variables
+//! 2. `apply_workspace_part` substitutes the workspace-derived variables
 //!    (directory tree, trust-gated `AGENTS.md`). The session's refresh path
 //!    can re-run this pass against a fresh snapshot.
 //!
-//! The skills listing is rendered by [`render_skills_section`] (design 13
-//! §3.5), the additional-dirs section by [`render_additional_dirs_section`]
+//! The skills listing is rendered by `render_skills_section` (design 13
+//! §3.5), the additional-dirs section by `render_additional_dirs_section`
 //! (plan 2026-10-10-sandbox-path-permission D5), and the plugin
-//! contributions by [`render_plugin_sections`]; all are evaluated at prompt
+//! contributions by `render_plugin_sections`; all are evaluated at prompt
 //! assembly — the values a new session's agents capture (existing sessions
 //! keep their assembly-time snapshot, the `refresh_plugin_consumers`
 //! documented difference).

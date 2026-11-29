@@ -2931,18 +2931,18 @@ async fn should_execute_and_return_output_when_single_tool_call_processed() {
         "call-1".to_string(),
     )];
 
-    let results = run_tool_batch(
-        &tool_calls,
-        &tm,
-        &mut validators,
-        "turn-1",
-        1,
-        &cancel,
-        None,
-        &hooks,
-        None,
-        None,
-    )
+    let results = run_tool_batch(mirri_core::tool_registry::execution::RunToolBatchInputs {
+        tool_calls: &tool_calls,
+        tools: &tm,
+        validators: &mut validators,
+        turn_id: "turn-1",
+        step: 1,
+        cancel: &cancel,
+        live_callback: None,
+        hooks: &hooks,
+        dispatch: None,
+        wait_registry: None,
+    })
     .await;
 
     assert_eq!(results.len(), 1);
@@ -2976,18 +2976,18 @@ async fn should_execute_all_and_return_outputs_when_multiple_tool_calls_processe
         ),
     ];
 
-    let results = run_tool_batch(
-        &tool_calls,
-        &tm,
-        &mut validators,
-        "turn-1",
-        1,
-        &cancel,
-        None,
-        &hooks,
-        None,
-        None,
-    )
+    let results = run_tool_batch(mirri_core::tool_registry::execution::RunToolBatchInputs {
+        tool_calls: &tool_calls,
+        tools: &tm,
+        validators: &mut validators,
+        turn_id: "turn-1",
+        step: 1,
+        cancel: &cancel,
+        live_callback: None,
+        hooks: &hooks,
+        dispatch: None,
+        wait_registry: None,
+    })
     .await;
 
     assert_eq!(results.len(), 2);
@@ -3027,18 +3027,18 @@ async fn should_return_error_when_tool_not_found_in_pipeline() {
         "call-1".to_string(),
     )];
 
-    let results = run_tool_batch(
-        &tool_calls,
-        &tm,
-        &mut validators,
-        "turn-1",
-        1,
-        &cancel,
-        None,
-        &hooks,
-        None,
-        None,
-    )
+    let results = run_tool_batch(mirri_core::tool_registry::execution::RunToolBatchInputs {
+        tool_calls: &tool_calls,
+        tools: &tm,
+        validators: &mut validators,
+        turn_id: "turn-1",
+        step: 1,
+        cancel: &cancel,
+        live_callback: None,
+        hooks: &hooks,
+        dispatch: None,
+        wait_registry: None,
+    })
     .await;
 
     assert_eq!(results.len(), 1);
@@ -3059,18 +3059,18 @@ async fn should_return_error_when_args_are_invalid_in_pipeline() {
 
     let tool_calls = vec![("Echo".to_string(), "{}".to_string(), "call-1".to_string())];
 
-    let results = run_tool_batch(
-        &tool_calls,
-        &tm,
-        &mut validators,
-        "turn-1",
-        1,
-        &cancel,
-        None,
-        &hooks,
-        None,
-        None,
-    )
+    let results = run_tool_batch(mirri_core::tool_registry::execution::RunToolBatchInputs {
+        tool_calls: &tool_calls,
+        tools: &tm,
+        validators: &mut validators,
+        turn_id: "turn-1",
+        step: 1,
+        cancel: &cancel,
+        live_callback: None,
+        hooks: &hooks,
+        dispatch: None,
+        wait_registry: None,
+    })
     .await;
 
     assert_eq!(results.len(), 1);
@@ -3091,18 +3091,18 @@ async fn should_return_synthetic_error_when_tool_resolution_errors() {
         "call-1".to_string(),
     )];
 
-    let results = run_tool_batch(
-        &tool_calls,
-        &tm,
-        &mut validators,
-        "turn-1",
-        1,
-        &cancel,
-        None,
-        &hooks,
-        None,
-        None,
-    )
+    let results = run_tool_batch(mirri_core::tool_registry::execution::RunToolBatchInputs {
+        tool_calls: &tool_calls,
+        tools: &tm,
+        validators: &mut validators,
+        turn_id: "turn-1",
+        step: 1,
+        cancel: &cancel,
+        live_callback: None,
+        hooks: &hooks,
+        dispatch: None,
+        wait_registry: None,
+    })
     .await;
 
     assert_eq!(results.len(), 1);
@@ -3128,18 +3128,18 @@ async fn should_convert_arg_aliases_and_succeed_when_pipeline_processes_converte
         "call-1".to_string(),
     )];
 
-    let results = run_tool_batch(
-        &tool_calls,
-        &tm,
-        &mut validators,
-        "turn-1",
-        1,
-        &cancel,
-        None,
-        &hooks,
-        None,
-        None,
-    )
+    let results = run_tool_batch(mirri_core::tool_registry::execution::RunToolBatchInputs {
+        tool_calls: &tool_calls,
+        tools: &tm,
+        validators: &mut validators,
+        turn_id: "turn-1",
+        step: 1,
+        cancel: &cancel,
+        live_callback: None,
+        hooks: &hooks,
+        dispatch: None,
+        wait_registry: None,
+    })
     .await;
 
     assert_eq!(results.len(), 1);
@@ -3167,18 +3167,18 @@ async fn should_return_cancelled_error_when_cancelled_before_execution() {
         "call-1".to_string(),
     )];
 
-    let results = run_tool_batch(
-        &tool_calls,
-        &tm,
-        &mut validators,
-        "turn-1",
-        1,
-        &cancel,
-        None,
-        &hooks,
-        None,
-        None,
-    )
+    let results = run_tool_batch(mirri_core::tool_registry::execution::RunToolBatchInputs {
+        tool_calls: &tool_calls,
+        tools: &tm,
+        validators: &mut validators,
+        turn_id: "turn-1",
+        step: 1,
+        cancel: &cancel,
+        live_callback: None,
+        hooks: &hooks,
+        dispatch: None,
+        wait_registry: None,
+    })
     .await;
 
     assert_eq!(results.len(), 1);
@@ -3223,18 +3223,18 @@ async fn should_return_mixed_results_when_batch_contains_valid_and_invalid_calls
         ("Echo".to_string(), "{}".to_string(), "call-3".to_string()), // missing required
     ];
 
-    let results = run_tool_batch(
-        &tool_calls,
-        &tm,
-        &mut validators,
-        "turn-1",
-        1,
-        &cancel,
-        None,
-        &hooks,
-        None,
-        None,
-    )
+    let results = run_tool_batch(mirri_core::tool_registry::execution::RunToolBatchInputs {
+        tool_calls: &tool_calls,
+        tools: &tm,
+        validators: &mut validators,
+        turn_id: "turn-1",
+        step: 1,
+        cancel: &cancel,
+        live_callback: None,
+        hooks: &hooks,
+        dispatch: None,
+        wait_registry: None,
+    })
     .await;
 
     assert_eq!(results.len(), 3);
@@ -3475,17 +3475,6 @@ impl MockResponse {
         self
     }
 
-    #[allow(dead_code)]
-    fn error(message: &str) -> Self {
-        Self {
-            text: String::new(),
-            think_text: String::new(),
-            tool_calls: Vec::new(),
-            stop_reason: String::new(),
-            usage: LlmUsage::default(),
-            error: Some(message.to_string()),
-        }
-    }
 }
 
 struct MockLlm {
@@ -3503,12 +3492,6 @@ impl MockLlm {
             responses: Arc::new(Mutex::new(responses)),
             retryable: false,
         }
-    }
-
-    #[allow(dead_code)]
-    fn with_retryable(mut self, retryable: bool) -> Self {
-        self.retryable = retryable;
-        self
     }
 }
 
@@ -3786,22 +3769,18 @@ async fn should_record_loop_events_when_appending_tool_results() {
     });
 
     // When: execute the tool call and record the result into memory.
-    let results = run_tool_batch(
-        &[(
-            "Echo".to_string(),
-            r#"{"message":"hello"}"#.to_string(),
-            "call-1".to_string(),
-        )],
-        &tools,
-        &mut validators,
-        "turn-1",
-        1,
-        &cancel,
-        None,
-        &NoopHooks,
-        None,
-        None,
-    )
+    let results = run_tool_batch(mirri_core::tool_registry::execution::RunToolBatchInputs {
+        tool_calls: &[( "Echo".to_string(), r#"{"message":"hello"}"#.to_string(), "call-1".to_string(), )],
+        tools: &tools,
+        validators: &mut validators,
+        turn_id: "turn-1",
+        step: 1,
+        cancel: &cancel,
+        live_callback: None,
+        hooks: &NoopHooks,
+        dispatch: None,
+        wait_registry: None,
+    })
     .await;
 
     assert_eq!(results.len(), 1);
@@ -4209,29 +4188,18 @@ async fn should_block_denied_and_execute_allowed_when_mixed_tool_batch_with_perm
     let hooks = DenyToolHooks::new("ErrorTool");
 
     // When: execute a batch with both an allowed and a denied tool.
-    let results = run_tool_batch(
-        &[
-            (
-                "Echo".to_string(),
-                r#"{"message":"allowed"}"#.to_string(),
-                "call-allowed".to_string(),
-            ),
-            (
-                "ErrorTool".to_string(),
-                "{}".to_string(),
-                "call-denied".to_string(),
-            ),
-        ],
-        &tools,
-        &mut validators,
-        "turn-1",
-        1,
-        &cancel,
-        None,
-        &hooks,
-        None,
-        None,
-    )
+    let results = run_tool_batch(mirri_core::tool_registry::execution::RunToolBatchInputs {
+        tool_calls: &[ ( "Echo".to_string(), r#"{"message":"allowed"}"#.to_string(), "call-allowed".to_string(), ), ( "ErrorTool".to_string(), "{}".to_string(), "call-denied".to_string(), ), ],
+        tools: &tools,
+        validators: &mut validators,
+        turn_id: "turn-1",
+        step: 1,
+        cancel: &cancel,
+        live_callback: None,
+        hooks: &hooks,
+        dispatch: None,
+        wait_registry: None,
+    })
     .await;
 
     // Then: both results returned — allowed executed, denied blocked.
@@ -4296,19 +4264,19 @@ async fn should_update_history_correctly_when_executing_loop_step() {
     let builders = make_message_builders();
 
     // When: run a full turn (user message → tool call → tool result → final response).
-    let result = run_turn(
-        RunTurnConfig::new("turn-1"),
-        &FixedLlmResolver::new(Arc::new(llm)),
-        &hooks,
-        &tools,
-        &mut validators,
-        memory.clone(),
-        &cancel,
-        &builders,
-        None,
-        None,
-        None,
-    )
+    let result = run_turn(mirri_core::loop_engine::run_turn::RunTurnInputs {
+        config: RunTurnConfig::new("turn-1"),
+        llm_resolver: &FixedLlmResolver::new(Arc::new(llm)),
+        hooks: &hooks,
+        tools: &tools,
+        validators: &mut validators,
+        memory: memory.clone(),
+        cancel: &cancel,
+        message_builders: &builders,
+        live_callback: None,
+        record_step_usage: None,
+        wire_recorder: None,
+    })
     .await
     .expect("turn should succeed");
 
@@ -4515,19 +4483,17 @@ async fn should_flush_steer_and_accumulate_usage_when_running_turn() {
 
     // When: run one turn (steer buffer starts empty, hooks flush during steps).
     let result = turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "Hello".to_string(),
-            }],
-            PromptOrigin::User,
-            memory.clone(),
-            &tools,
-            Arc::new(FixedLlmResolver::new(Arc::new(llm))),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "Hello".to_string(), }],
+        origin: PromptOrigin::User,
+        memory: memory.clone(),
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(llm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("turn should succeed");
 
@@ -4594,19 +4560,17 @@ async fn should_detect_duplicates_when_repeated_tool_calls_across_steps() {
     // When: run one turn — the deduplicator should detect the repeated
     // identical tool calls across steps and eventually add reminders.
     let result = turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "Keep calling Echo".to_string(),
-            }],
-            PromptOrigin::User,
-            memory.clone(),
-            &tools,
-            Arc::new(FixedLlmResolver::new(Arc::new(llm))),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "Keep calling Echo".to_string(), }],
+        origin: PromptOrigin::User,
+        memory: memory.clone(),
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(llm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("turn should succeed");
 
@@ -4669,19 +4633,17 @@ async fn should_return_synthetic_result_when_same_step_duplicate_tool_call() {
 
     // When: run the turn.
     let result = turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "Hello".to_string(),
-            }],
-            PromptOrigin::User,
-            memory.clone(),
-            &tools,
-            Arc::new(FixedLlmResolver::new(Arc::new(llm))),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "Hello".to_string(), }],
+        origin: PromptOrigin::User,
+        memory: memory.clone(),
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(llm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("turn should succeed");
 
@@ -4901,19 +4863,17 @@ async fn should_isolate_state_when_multiple_agents_run_concurrent_turns() {
             let mut turn_flow = TurnFlow::new(TurnFlowConfig::default());
 
             turn_flow
-                .run_one_turn(
-                    vec![ContentPart::Text {
-                        text: format!("Hello from agent {}", i),
-                    }],
-                    PromptOrigin::User,
-                    memory.clone(),
-                    &tools,
-                    Arc::new(FixedLlmResolver::new(Arc::new(llm))),
-                    &cancel,
-                    &mut validators,
-                    None,
-                    None,
-                )
+                .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: format!("Hello from agent {}", i), }],
+        origin: PromptOrigin::User,
+        memory: memory.clone(),
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(llm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
                 .await
                 .expect("turn should succeed");
 
@@ -4997,19 +4957,17 @@ async fn should_update_all_state_correctly_when_executing_complete_turn_through_
 
     // When: execute a full turn through the entire pipeline.
     let result = turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "Run the full pipeline".to_string(),
-            }],
-            PromptOrigin::User,
-            memory.clone(),
-            &tools,
-            Arc::new(FixedLlmResolver::new(Arc::new(llm))),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "Run the full pipeline".to_string(), }],
+        origin: PromptOrigin::User,
+        memory: memory.clone(),
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(llm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("full pipeline turn should succeed");
 
@@ -5135,36 +5093,32 @@ async fn should_increment_turn_id_when_second_turn_runs() {
 
     // When: run two consecutive turns.
     let result1 = turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "First".to_string(),
-            }],
-            PromptOrigin::User,
-            memory.clone(),
-            &tools,
-            Arc::new(FixedLlmResolver::new(llm.clone())),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "First".to_string(), }],
+        origin: PromptOrigin::User,
+        memory: memory.clone(),
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(llm.clone())),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("first turn should succeed");
 
     let result2 = turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "Second".to_string(),
-            }],
-            PromptOrigin::User,
-            memory.clone(),
-            &tools,
-            Arc::new(FixedLlmResolver::new(llm.clone())),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "Second".to_string(), }],
+        origin: PromptOrigin::User,
+        memory: memory.clone(),
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(llm.clone())),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("second turn should succeed");
 
@@ -10286,28 +10240,16 @@ async fn should_route_subagent_approval_ask_to_parent_callback() {
     let target_path = tmp.path().join("hello.txt");
     let session = make_session();
     let callback = Arc::new(RecordingApprovalCallback::new());
-    let host = SessionSubagentHost::new(
-        Arc::downgrade(&session),
-        make_profile_manager(),
-        AgentId::new("main"),
-        AgentScopeConfig {
-            permission_mode: PermissionMode::Manual,
-            reverse_rpc_slot: Some(mirri_core::reverse_rpc::ReverseRpcSlot::new(RwLock::new(
-                Some(Arc::clone(&callback) as Arc<dyn ReverseRpcCallback>),
-            ))),
-            ..AgentScopeConfig::default()
-        },
-        Arc::new(ScriptedLlmFactory {
-            script: vec![
-                text_response("write done"),
-                write_tool_response(&target_path),
-            ],
-            dispatching_model: "scripted-model",
-        }),
-        TurnFlowConfig::default(),
-        None,
-        None,
-    );
+    let host = SessionSubagentHost::new(mirri_core::subagent::host::SessionSubagentHostParts {
+        session: Arc::downgrade(&session),
+        profile_manager: make_profile_manager(),
+        parent_agent_id: AgentId::new("main"),
+        parent_config: AgentScopeConfig { permission_mode: PermissionMode::Manual, reverse_rpc_slot: Some(mirri_core::reverse_rpc::ReverseRpcSlot::new(RwLock::new( Some(Arc::clone(&callback) as Arc<dyn ReverseRpcCallback>), ))), ..AgentScopeConfig::default() },
+        llm_factory: Arc::new(ScriptedLlmFactory { script: vec![ text_response("write done"), write_tool_response(&target_path), ], dispatching_model: "scripted-model", }),
+        turn_flow_config: TurnFlowConfig::default(),
+        model_catalog: None,
+        event_bus: None,
+    });
 
     // When the subagent's turn runs (the Write call requires approval)
     let mut handle = spawn_with_host(&host, CancelToken::new());
@@ -10369,26 +10311,16 @@ async fn should_inherit_live_parent_callback_over_the_stale_snapshot_when_spawni
         )
         .await
         .unwrap();
-    let host = SessionSubagentHost::new(
-        Arc::downgrade(&session),
-        make_profile_manager(),
-        AgentId::new("main"),
-        AgentScopeConfig {
-            permission_mode: PermissionMode::Manual,
-            reverse_rpc_slot: None,
-            ..AgentScopeConfig::default()
-        },
-        Arc::new(ScriptedLlmFactory {
-            script: vec![
-                text_response("write done"),
-                write_tool_response(&target_path),
-            ],
-            dispatching_model: "scripted-model",
-        }),
-        TurnFlowConfig::default(),
-        None,
-        None,
-    );
+    let host = SessionSubagentHost::new(mirri_core::subagent::host::SessionSubagentHostParts {
+        session: Arc::downgrade(&session),
+        profile_manager: make_profile_manager(),
+        parent_agent_id: AgentId::new("main"),
+        parent_config: AgentScopeConfig { permission_mode: PermissionMode::Manual, reverse_rpc_slot: None, ..AgentScopeConfig::default() },
+        llm_factory: Arc::new(ScriptedLlmFactory { script: vec![ text_response("write done"), write_tool_response(&target_path), ], dispatching_model: "scripted-model", }),
+        turn_flow_config: TurnFlowConfig::default(),
+        model_catalog: None,
+        event_bus: None,
+    });
 
     // When the subagent's turn runs (the Write call requires approval)
     let mut handle = spawn_with_host(&host, CancelToken::new());
@@ -10515,22 +10447,16 @@ async fn should_inherit_live_parent_model_when_spawned_without_model() {
             ..AgentProfile::default()
         })
         .unwrap();
-    let host = SessionSubagentHost::new(
-        Arc::downgrade(&session),
-        manager,
-        AgentId::new("main"),
-        AgentScopeConfig {
-            model_id: "model-a".to_string(),
-            ..AgentScopeConfig::default()
-        },
-        Arc::new(ScriptedLlmFactory {
-            script: vec![text_response("done in the live parent model")],
-            dispatching_model: "model-b",
-        }),
-        TurnFlowConfig::default(),
-        None,
-        None,
-    );
+    let host = SessionSubagentHost::new(mirri_core::subagent::host::SessionSubagentHostParts {
+        session: Arc::downgrade(&session),
+        profile_manager: manager,
+        parent_agent_id: AgentId::new("main"),
+        parent_config: AgentScopeConfig { model_id: "model-a".to_string(), ..AgentScopeConfig::default() },
+        llm_factory: Arc::new(ScriptedLlmFactory { script: vec![text_response("done in the live parent model")], dispatching_model: "model-b", }),
+        turn_flow_config: TurnFlowConfig::default(),
+        model_catalog: None,
+        event_bus: None,
+    });
     host.set_parent_config_shared(main.config());
 
     // When the parent switches to "model-b" and a child is spawned without
@@ -10599,22 +10525,16 @@ async fn should_use_profile_default_model_over_parent_model() {
             ..AgentProfile::default()
         })
         .unwrap();
-    let host = SessionSubagentHost::new(
-        Arc::downgrade(&session),
-        manager,
-        AgentId::new("main"),
-        AgentScopeConfig {
-            model_id: "model-a".to_string(),
-            ..AgentScopeConfig::default()
-        },
-        Arc::new(ScriptedLlmFactory {
-            script: vec![text_response("done on the profile default model")],
-            dispatching_model: "profile-default-model",
-        }),
-        TurnFlowConfig::default(),
-        None,
-        None,
-    );
+    let host = SessionSubagentHost::new(mirri_core::subagent::host::SessionSubagentHostParts {
+        session: Arc::downgrade(&session),
+        profile_manager: manager,
+        parent_agent_id: AgentId::new("main"),
+        parent_config: AgentScopeConfig { model_id: "model-a".to_string(), ..AgentScopeConfig::default() },
+        llm_factory: Arc::new(ScriptedLlmFactory { script: vec![text_response("done on the profile default model")], dispatching_model: "profile-default-model", }),
+        turn_flow_config: TurnFlowConfig::default(),
+        model_catalog: None,
+        event_bus: None,
+    });
     host.set_parent_config_shared(main.config());
 
     // When the child is spawned without a model
@@ -10665,40 +10585,16 @@ fn should_error_with_available_models_when_all_three_tiers_empty() {
             ..AgentProfile::default()
         })
         .unwrap();
-    let host = SessionSubagentHost::new(
-        std::sync::Weak::new(),
-        manager,
-        AgentId::new("main"),
-        AgentScopeConfig::default(),
-        Arc::new(ScriptedLlmFactory {
-            script: vec![text_response("should never run")],
-            dispatching_model: "unused",
-        }),
-        TurnFlowConfig::default(),
-        Some(Arc::new(StaticModelCatalog {
-            entries: vec![
-                mirri_core::ModelCatalogEntry {
-                    id: "sonnet".to_string(),
-                    model: "claude-sonnet-4".to_string(),
-                    provider: "test".to_string(),
-                    description: None,
-                    max_context_size: None,
-                    capabilities: Vec::new(),
-                    default_effort: None,
-                },
-                mirri_core::ModelCatalogEntry {
-                    id: "opus".to_string(),
-                    model: "claude-opus-4".to_string(),
-                    provider: "test".to_string(),
-                    description: None,
-                    max_context_size: None,
-                    capabilities: Vec::new(),
-                    default_effort: None,
-                },
-            ],
-        })),
-        None,
-    );
+    let host = SessionSubagentHost::new(mirri_core::subagent::host::SessionSubagentHostParts {
+        session: std::sync::Weak::new(),
+        profile_manager: manager,
+        parent_agent_id: AgentId::new("main"),
+        parent_config: AgentScopeConfig::default(),
+        llm_factory: Arc::new(ScriptedLlmFactory { script: vec![text_response("should never run")], dispatching_model: "unused", }),
+        turn_flow_config: TurnFlowConfig::default(),
+        model_catalog: Some(Arc::new(StaticModelCatalog { entries: vec![ mirri_core::ModelCatalogEntry { id: "sonnet".to_string(), model: "claude-sonnet-4".to_string(), provider: "test".to_string(), description: None, max_context_size: None, capabilities: Vec::new(), default_effort: None, }, mirri_core::ModelCatalogEntry { id: "opus".to_string(), model: "claude-opus-4".to_string(), provider: "test".to_string(), description: None, max_context_size: None, capabilities: Vec::new(), default_effort: None, }, ], })),
+        event_bus: None,
+    });
     host.set_parent_config_shared(shared);
 
     // When the child is spawned without a model
@@ -10749,22 +10645,16 @@ async fn should_settle_failed_when_subagent_turn_blocked_by_hook() {
     // tracking it as a task
     let session =
         make_session_with_hooks(vec![HookDef::new(HookEventType::PreLlmRequest, "exit 2")]);
-    let host = SessionSubagentHost::new(
-        Arc::downgrade(&session),
-        make_profile_manager(),
-        AgentId::new("main"),
-        AgentScopeConfig::default(),
-        Arc::new(ScriptedLlmFactory {
-            // The turn is blocked before the first LLM call, so this script
-            // is never consumed; it only guards against a non-blocking
-            // regression silently completing the turn.
-            script: vec![text_response("should never run")],
-            dispatching_model: "scripted-model",
-        }),
-        TurnFlowConfig::default(),
-        None,
-        None,
-    );
+    let host = SessionSubagentHost::new(mirri_core::subagent::host::SessionSubagentHostParts {
+        session: Arc::downgrade(&session),
+        profile_manager: make_profile_manager(),
+        parent_agent_id: AgentId::new("main"),
+        parent_config: AgentScopeConfig::default(),
+        llm_factory: Arc::new(ScriptedLlmFactory { script: vec![text_response("should never run")], dispatching_model: "scripted-model", }),
+        turn_flow_config: TurnFlowConfig::default(),
+        model_catalog: None,
+        event_bus: None,
+    });
     let manager = Arc::new(TaskManager::new());
     let task_id = manager.register(
         TaskKind::Agent {

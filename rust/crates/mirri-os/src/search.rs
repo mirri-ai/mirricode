@@ -22,7 +22,7 @@ use crate::process::new_tokio_command;
 const MAX_OUTPUT_BYTES: usize = 10 * 1024 * 1024;
 
 /// The hard-cap notice the tool layer renders when the search provider hit
-/// [`MAX_OUTPUT_BYTES`] — exposed so both layers quote the same figure.
+/// `MAX_OUTPUT_BYTES` — exposed so both layers quote the same figure.
 pub const MAX_OUTPUT_BYTES_NOTICE: &str = "10485760";
 
 /// Timeout for the ripgrep subprocess.
@@ -482,21 +482,9 @@ enum RgJsonLine {
     Context {
         data: MatchData,
     },
-    #[allow(dead_code)]
-    Begin {
-        #[allow(dead_code)]
-        data: serde_json::Value,
-    },
-    #[allow(dead_code)]
-    End {
-        #[allow(dead_code)]
-        data: serde_json::Value,
-    },
-    #[allow(dead_code)]
-    Summary {
-        #[allow(dead_code)]
-        data: serde_json::Value,
-    },
+    /// Everything else ripgrep emits on `--json` (`begin` / `end` /
+    /// `summary` stream markers and any future type) — parsed and dropped,
+    /// since only `Match` and `Context` lines carry results.
     #[serde(other)]
     Other,
 }
@@ -524,8 +512,6 @@ struct RgLines {
 #[derive(Debug, Deserialize)]
 struct Submatch {
     start: u64,
-    #[allow(dead_code)]
-    end: u64,
 }
 
 /// Compute the rg search paths, subprocess cwd, and resolve roots for a

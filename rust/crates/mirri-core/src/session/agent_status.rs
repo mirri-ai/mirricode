@@ -101,7 +101,7 @@ pub fn phase_from_activity(state: &AgentActivityState) -> AgentPhase {
 }
 
 /// The `event.agent.status.updated` emitter (CR4) — one per agent,
-/// attached to the agent's [`ActivityTracker`] by the host that owns the
+/// attached to the agent's [`ActivityTracker`](crate::turn_flow::activity::ActivityTracker) by the host that owns the
 /// scopes (the embedded message dispatch for the main agent, the
 /// subagent host at spawn/resume for members).
 ///
@@ -127,7 +127,7 @@ pub fn phase_from_activity(state: &AgentActivityState) -> AgentPhase {
 ///
 /// The publisher has no lifecycle of its own; the suppression contract
 /// lives one level up in
-/// [`ActivityTracker::publish_status`](crate::turn_flow::activity::ActivityTracker::publish_status),
+/// `ActivityTracker::publish_status`,
 /// which skips publication entirely for a disposed view (a disposed view
 /// keeps its turn — publishing its phase would report a stale agent).
 pub struct AgentStatusPublisher {
@@ -154,24 +154,23 @@ pub struct AgentStatusPublisher {
     swarm_mode: Arc<Mutex<SwarmModeService>>,
 }
 
+/// Parameter object for `new` — one argument instead of 8.
+pub struct AgentStatusPublisherParts {
+    pub bus: Arc<EventBus>,
+    pub agent_id: String,
+    pub context_memory: Arc<Mutex<ContextMemory>>,
+    pub compaction: Arc<Mutex<FullCompaction>>,
+    pub usage: Arc<Mutex<AgentUsageService>>,
+    pub config: Arc<RwLock<AgentScopeConfig>>,
+    pub plan: Arc<PlanManager>,
+    pub swarm_mode: Arc<Mutex<SwarmModeService>>,
+}
+
 impl AgentStatusPublisher {
     /// Create a publisher reading the given handles and publishing on
     /// `bus` under `agent_id`.
-    // The constructor's parameter list IS the handle set the brief
-    // prescribes (bus + agent id + the read-side Arcs) — each wiring site
-    // (the embedded dispatch, the subagent host's two faces) spells them
-    // out explicitly, so a bundling struct would only rename the list.
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        bus: Arc<EventBus>,
-        agent_id: String,
-        context_memory: Arc<Mutex<ContextMemory>>,
-        compaction: Arc<Mutex<FullCompaction>>,
-        usage: Arc<Mutex<AgentUsageService>>,
-        config: Arc<RwLock<AgentScopeConfig>>,
-        plan: Arc<PlanManager>,
-        swarm_mode: Arc<Mutex<SwarmModeService>>,
-    ) -> Self {
+    pub fn new(inputs: AgentStatusPublisherParts) -> Self {
+        let AgentStatusPublisherParts { bus, agent_id, context_memory, compaction, usage, config, plan, swarm_mode } = inputs;
         Self {
             bus,
             agent_id,
@@ -268,16 +267,16 @@ mod publisher_tests {
         use super::super::events::DEFAULT_EVENT_BUS_CAPACITY;
         let bus = Arc::new(EventBus::new(DEFAULT_EVENT_BUS_CAPACITY));
         let rx = bus.subscribe();
-        let publisher = AgentStatusPublisher::new(
-            Arc::clone(&bus),
-            "main".to_string(),
-            Arc::new(Mutex::new(ContextMemory::new())),
-            compaction,
-            Arc::new(Mutex::new(AgentUsageService::new())),
-            Arc::new(RwLock::new(AgentScopeConfig::default())),
-            Arc::new(PlanManager::new()),
-            Arc::new(Mutex::new(SwarmModeService::new())),
-        );
+        let publisher = AgentStatusPublisher::new(AgentStatusPublisherParts {
+        bus: Arc::clone(&bus),
+        agent_id: "main".to_string(),
+        context_memory: Arc::new(Mutex::new(ContextMemory::new())),
+        compaction,
+        usage: Arc::new(Mutex::new(AgentUsageService::new())),
+        config: Arc::new(RwLock::new(AgentScopeConfig::default())),
+        plan: Arc::new(PlanManager::new()),
+        swarm_mode: Arc::new(Mutex::new(SwarmModeService::new())),
+    });
         (publisher, rx)
     }
 

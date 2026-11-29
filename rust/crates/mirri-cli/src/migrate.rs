@@ -16,7 +16,7 @@
 //!
 //! 1. every session directory is copied verbatim into the sibling
 //!    `v3_sessions` root, re-bucketed by the rust
-//!    [`encode_work_dir_key`](mirri_core::encode_work_dir_key) of the
+//!    [`encode_work_dir_key`] of the
 //!    state.json `workDir` (the source bucket name when no workDir is
 //!    recorded), so routing and disk always agree on the bucket;
 //! 2. a TS layout's `agents/main/wire.jsonl` is additionally promoted to

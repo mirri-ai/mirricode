@@ -2,6 +2,8 @@
 name = "mirri-proto"
 edition.workspace = true
 version.workspace = true
+# 内部 crate：从不发布（check-dep-versions 门禁要求）
+publish = false
 license.workspace = true
 
 [dependencies]
@@ -13,3 +15,6 @@ chrono = { workspace = true }
 [dev-dependencies]
 pretty_assertions = "1"
 proptest = { workspace = true }
+
+[lints]
+workspace = true

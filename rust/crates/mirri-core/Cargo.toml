@@ -2,6 +2,8 @@
 name = "mirri-core"
 edition.workspace = true
 version.workspace = true
+# 内部 crate：从不发布（check-dep-versions 门禁要求）
+publish = false
 license.workspace = true
 
 [dependencies]
@@ -16,7 +18,7 @@ tokio-util = { workspace = true }
 futures = { workspace = true }
 tracing = { workspace = true }
 thiserror = { workspace = true }
-toml = "0.8"
+toml = { workspace = true }
 anyhow = { workspace = true }
 uuid = { workspace = true }
 parking_lot = { workspace = true }
@@ -26,7 +28,7 @@ jsonschema = { workspace = true }
 globset = { workspace = true }
 regex = { workspace = true }
 sha2 = { workspace = true }
-base64 = "0.22"
+base64 = { workspace = true }
 url = "2"
 zip = "9.2"
 async-trait = "0.1"
@@ -53,3 +55,6 @@ flate2 = "1.1"
 # Paused-clock tests (B3 swarm scheduler ramp/backoff pacing) — additive on
 # top of the workspace `full` feature set (mirri-transport precedent).
 tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

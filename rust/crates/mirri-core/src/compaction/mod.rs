@@ -323,9 +323,6 @@ pub struct CompactionResult {
 
 /// State of an in-flight background compaction.
 struct ActiveCompaction {
-    /// Cancel token for the background task.
-    #[allow(dead_code)]
-    cancel: CancelToken,
     /// The background task producing a `CompactionResult`.
     task: tokio::task::JoinHandle<EngineResult<CompactionResult>>,
 }
@@ -696,7 +693,6 @@ impl FullCompaction {
         // was actually replaced.
         let planned_entry_range = replaced_entry_range(&history, cut.tail_start);
 
-        let cancel_for_task = params.cancel.clone();
         let cancel = params.cancel.clone();
         let custom_instruction = params.custom_instruction.clone();
         let llm = params.llm.clone();
@@ -752,10 +748,7 @@ impl FullCompaction {
             })
         });
 
-        self.active = Some(ActiveCompaction {
-            cancel: cancel_for_task,
-            task,
-        });
+        self.active = Some(ActiveCompaction { task });
         // SDR-011: the begin-time history rides with the attempt so the
         // apply seams can run the §5.4 prefix-race check against it.
         self.pending_snapshot = Some(history);

@@ -1,4 +1,4 @@
-//! A config-aware [`LlmFactory`](crate::LlmFactory): resolves model aliases
+//! A config-aware [`LlmFactory`]: resolves model aliases
 //! through the configured `[models.<alias>]` → `[providers.<id>]` chain the
 //! same way `model.generate` does (the `apiKey`/`baseUrl` a real user keeps
 //! in config.toml).
@@ -49,7 +49,7 @@ use serde_json::Value;
 
 use super::{AnthropicFiles, AnthropicLlm, GoogleLlm, KimiLlm, OpenAILlm, OpenAIResponsesLlm};
 
-/// An [`LlmFactory`](crate::LlmFactory) that resolves model aliases
+/// An [`LlmFactory`] that resolves model aliases
 /// through the server's config snapshot — the two M1 forms or a
 /// not-configured error, never a bare-name environment fallback.
 pub struct ConfigAwareLlmFactory {
@@ -607,20 +607,6 @@ pub(crate) fn first_party_default_base_url(provider_id: &str, provider_type: &st
 }
 
 
-/// The type's API-key environment variable, or a clear error naming it —
-/// the same spellings [`ProviderLlmFactory`] reads (its env-driven path;
-/// the config-aware factory raises the explicit-credentials error
-/// instead, #186). `#[allow(dead_code)]`: retained as the shared spelling
-/// reference for the env-driven factory tier.
-#[allow(dead_code)]
-fn env_api_key(provider_type: &str) -> Result<String, String> {
-    match api_key_env_name(provider_type) {
-        Some(name) => std::env::var(name).map_err(|_| format!("{name} not set")),
-        None => Err(format!(
-            "unsupported provider type '{provider_type}' (no apiKey configured)"
-        )),
-    }
-}
 
 /// The explicit-credentials configuration error (#186): the engine only
 /// uses credentials the user explicitly configured (the credential store

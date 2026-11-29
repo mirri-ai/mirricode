@@ -676,7 +676,7 @@ pub enum WireOp {
     /// stage-1 batch-2): `check_due` already advanced the cursor and
     /// published `cron.fired`, but the session was busy — the fire waits
     /// in the task table until an idle tick (or a resume after close).
-    /// The payload is the [`CronFire`] serde shape. Same-task holds merge
+    /// The payload is the `CronFire` serde shape. Same-task holds merge
     /// (coalescedCount adds) at the reducer and the manager.
     ///
     /// New op variant (R1): single-repo same-version releases — a same-log
@@ -726,7 +726,7 @@ pub enum WireOp {
     // ── Collaboration domain ───────────────────────────────────────────
     /// Start a multi-agent collaboration session.
     ///
-    /// `mode` carries the opaque [`CollaborationMode`] JSON (roles + rules)
+    /// `mode` carries the opaque `CollaborationMode` JSON (roles + rules)
     /// and `task` the shared objective. The payloads are kept as
     /// `serde_json::Value` so `mirri-proto` stays independent of the
     /// `mirri-collaboration` crate; the reducer records the op for
@@ -750,7 +750,7 @@ pub enum WireOp {
 
     /// Record a message sent inside a collaboration session.
     ///
-    /// `message` carries the opaque [`AgentMessage`] JSON (see
+    /// `message` carries the opaque `AgentMessage` JSON (see
     /// `mirri-collaboration`), stored verbatim for replay.
     #[serde(rename = "collaboration.message")]
     CollaborationMessage {

@@ -1,6 +1,6 @@
 //! `mirri` — the Mirri Code server binary entry point.
 //!
-//! Parses the command line ([`Cli`](mirri_cli::Cli)) and boots the full
+//! Parses the command line ([`Cli`]) and boots the full
 //! transport stack — HTTP + WebSocket + optional Unix-socket IPC — through
 //! [`mirri_server::serve`] until a graceful shutdown is requested.
 
@@ -47,18 +47,18 @@ async fn run(cli: Cli) -> Result<()> {
             dangerous_bypass_auth,
             web_dir,
         } => {
-            serve(
-                &host,
-                port,
-                ipc_path.map(PathBuf::from),
-                workspace.map(PathBuf::from),
-                &log_level,
-                auth_token,
-                dangerous_bypass_auth,
-                web_dir.map(PathBuf::from),
-                false,
-                false,
-            )
+            serve(ServeInputs {
+        host: &host,
+        port,
+        ipc_path: ipc_path.map(PathBuf::from),
+        workspace_root: workspace.map(PathBuf::from),
+        log_level: &log_level,
+        auth_token,
+        dangerous_bypass_auth,
+        web_dir: web_dir.map(PathBuf::from),
+        launch_browser: false,
+        warn_missing_web_ui: false,
+    })
             .await?;
         }
         Commands::Web {
@@ -84,18 +84,18 @@ async fn run(cli: Cli) -> Result<()> {
                 mirri_server::web_embed::embedded_web_available(),
                 probe_web_dir_from_exe(),
             );
-            serve(
-                &host,
-                port,
-                None,
-                Some(PathBuf::from(workspace)),
-                &log_level,
-                auth_token,
-                dangerous_bypass_auth,
-                web_dir,
-                !no_open,
-                true,
-            )
+            serve(ServeInputs {
+        host: &host,
+        port,
+        ipc_path: None,
+        workspace_root: Some(PathBuf::from(workspace)),
+        log_level: &log_level,
+        auth_token,
+        dangerous_bypass_auth,
+        web_dir,
+        launch_browser: !no_open,
+        warn_missing_web_ui: true,
+    })
             .await?;
         }
         Commands::Acp => {
@@ -132,6 +132,20 @@ async fn run(cli: Cli) -> Result<()> {
     Ok(())
 }
 
+/// Parameter object for `serve` — one argument instead of 10.
+struct ServeInputs<'a> {
+    pub host: &'a str,
+    pub port: u16,
+    pub ipc_path: Option<PathBuf>,
+    pub workspace_root: Option<PathBuf>,
+    pub log_level: &'a str,
+    pub auth_token: Option<String>,
+    pub dangerous_bypass_auth: bool,
+    pub web_dir: Option<PathBuf>,
+    pub launch_browser: bool,
+    pub warn_missing_web_ui: bool,
+}
+
 /// Run the `serve` subcommand: initialize logging, build the engine scopes and
 /// session manager, then serve HTTP/WS (plus IPC when a socket path is given)
 /// until a graceful shutdown is requested.
@@ -140,19 +154,8 @@ async fn run(cli: Cli) -> Result<()> {
 /// listener is bound (the `web` subcommand default); `warn_missing_web_ui`
 /// prints the lite-build hint when no SPA source resolves — `serve` is
 /// API-first and stays silent.
-#[allow(clippy::too_many_arguments)]
-async fn serve(
-    host: &str,
-    port: u16,
-    ipc_path: Option<PathBuf>,
-    workspace_root: Option<PathBuf>,
-    log_level: &str,
-    auth_token: Option<String>,
-    dangerous_bypass_auth: bool,
-    web_dir: Option<PathBuf>,
-    launch_browser: bool,
-    warn_missing_web_ui: bool,
-) -> Result<()> {
+async fn serve(inputs: ServeInputs<'_>) -> Result<()> {
+    let ServeInputs { host, port, ipc_path, workspace_root, log_level, auth_token, dangerous_bypass_auth, web_dir, launch_browser, warn_missing_web_ui } = inputs;
     // 1. Initialize logging before anything else emits a trace. The dual
     //    sink (console at the operator's `--log-level`, file at a fixed
     //    `info` floor under `<mirri-home>/logs/`) needs the Mirri home
@@ -534,7 +537,7 @@ async fn serve(
     Ok(())
 }
 
-/// The composition root's [`SessionRouting`] implementation (W3, design 08
+/// The composition root's [`SessionRouting`](mirri_server::rpc::SessionRouting) implementation (W3, design 08
 /// §3): every session-addressing transport-owned handler and WS
 /// subscription resolves the addressed session through the engine's
 /// [`WorkspaceRegistry`] (active table → shared index → bucket probe →

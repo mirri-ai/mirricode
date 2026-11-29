@@ -628,7 +628,7 @@ impl PluginStore {
     /// The lookup is case-insensitive (the TS `normalizePluginId` semantics,
     /// B3); the record itself keeps the id captured at install time.
     ///
-    /// Returns `None` if not found.  Convenience wrapper around [`load`].
+    /// Returns `None` if not found.  Convenience wrapper around `load`.
     pub fn find(&self, id: &str) -> PluginResult<Option<InstalledPlugin>> {
         let plugins = self.load()?;
         Ok(plugins

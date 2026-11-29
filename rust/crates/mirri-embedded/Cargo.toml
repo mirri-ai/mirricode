@@ -1,6 +1,8 @@
 [package]
 name = "mirri-embedded"
 version.workspace = true
+# 内部 crate：从不发布（check-dep-versions 门禁要求）
+publish = false
 license.workspace = true
 edition.workspace = true
 description = "In-process engine embedding for ACP and NAPI: an EngineAdapter implementation that drives mirri-core directly, without any network transport."
@@ -29,10 +31,10 @@ chrono = { workspace = true }
 uuid = { workspace = true }
 parking_lot = { workspace = true }
 reqwest = { workspace = true }
-base64 = "0.22"
+base64 = { workspace = true }
 sha2 = { workspace = true }
 unicode-normalization = "0.1"
-toml = "0.8"
+toml = { workspace = true }
 notify = { workspace = true }
 ignore = "0.4"
 # ADR-006 Task 9: the one-shot migration's library-level exclusive hold
@@ -55,3 +57,6 @@ jiff = { workspace = true }
 # ADR-011 tests capture `tracing` warnings (the shadowed-skill alarm) via a
 # `fmt` subscriber with a shared buffer writer.
 tracing-subscriber = { workspace = true }
+
+[lints]
+workspace = true

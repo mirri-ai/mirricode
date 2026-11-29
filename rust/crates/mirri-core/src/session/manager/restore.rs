@@ -580,7 +580,7 @@ impl SessionManager {
     ///
     /// A live session reads every agent's in-memory context; a
     /// persisted-only session replays its `wire.jsonl` **in memory** (the
-    /// on-disk migration rewrite of [`Self::replay_agent_state`] is
+    /// on-disk migration rewrite of `Self::replay_agent_state` is
     /// deliberately skipped — a query must not rewrite the log it reads),
     /// yielding the main agent's history alone (subagent state is not
     /// persisted). `None` means the session is neither live nor replayable
@@ -984,11 +984,11 @@ impl SessionManager {
     /// (the task-8 resume restore).
     ///
     /// Notification records routed to a subagent addressee ride its OWN
-    /// journal (`agents/<agent_id>/wire.jsonl` — the [`notification_recorder`]
+    /// journal (`agents/<agent_id>/wire.jsonl` — the `notification_recorder`
     /// routing contract): the busy-path park records the `turn.steer` there,
     /// so the resume re-park must read the CHILD journal, never the session
     /// journal the main-agent replay reads. The fold mirrors
-    /// [`restore_subagents`]: the whole journal is reduced from a fresh state
+    /// `restore_subagents`: the whole journal is reduced from a fresh state
     /// under the default replay limits (children have no snapshot
     /// checkpoint). Read-only and best-effort — a missing or unreadable
     /// journal degrades to an empty buffer with a warning (a broken child

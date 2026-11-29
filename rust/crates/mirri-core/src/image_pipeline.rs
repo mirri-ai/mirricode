@@ -312,7 +312,7 @@ pub fn store_original(input: &[u8], ext: &str) -> ImagePipelineResult<PathBuf> {
     )
 }
 
-/// [`store_original`] with an explicit [`SyncFs`] provider and temp root —
+/// [`store_original`] with an explicit [`SyncFs`](mirri_os::sync_fs::SyncFs) provider and temp root —
 /// the injection seam (zero-IO T13c). The temp root is provided by the
 /// caller (the engine default resolves it from the OS environment, which
 /// stays outside the fs gate).

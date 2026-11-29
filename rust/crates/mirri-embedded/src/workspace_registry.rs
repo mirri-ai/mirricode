@@ -960,7 +960,7 @@ impl WorkspaceRegistry {
 
     /// Group every registration by the physical directory it addresses
     /// (ADR D3's alias set): rows whose roots share a
-    /// [`workspace_root_key`] fold into one group. Groups are sorted by
+    /// `workspace_root_key` fold into one group. Groups are sorted by
     /// their first id, ids within a group sorted — deterministic for tests.
     /// The index-derived sibling ids (legacy split buckets) join through
     /// [`Self::alias_group_of`] instead.

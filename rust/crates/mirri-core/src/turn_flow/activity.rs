@@ -4,8 +4,8 @@
 //! is a per-agent, read-only, event-folded read model that owns no
 //! authoritative state. This module mirrors that positioning for the rust
 //! engine: the tracker holds one shared [`AgentActivityView`] per agent and
-//! folds it from the engine's own observation points — the [`LoopHooks`]
-//! surface (`TurnFlowHooks`), the turn lifecycle in [`TurnFlow`], and the
+//! folds it from the engine's own observation points — the [`LoopHooks`](crate::hooks::LoopHooks)
+//! surface (`TurnFlowHooks`), the turn lifecycle in [`TurnFlow`](crate::turn_flow::TurnFlow), and the
 //! loop's live events (`StepRetrying`, `TurnInterrupted`). The hook points
 //! are the fact source; the semantics are equivalent to the TS bus fold.
 //!
@@ -20,6 +20,8 @@
 //! task manager and the compaction orchestrator live, mirroring the TS view's
 //! seeding from the owning services.
 
+#[cfg(test)]
+use crate::session::agent_status::AgentStatusPublisherParts;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -768,18 +770,16 @@ mod tests {
             crate::session::events::DEFAULT_EVENT_BUS_CAPACITY,
         ));
         let rx = bus.subscribe();
-        let publisher = Arc::new(crate::session::agent_status::AgentStatusPublisher::new(
-            bus,
-            "main".to_string(),
-            Arc::new(Mutex::new(crate::context_memory::ContextMemory::new())),
-            compaction,
-            Arc::new(Mutex::new(crate::usage::AgentUsageService::new())),
-            Arc::new(std::sync::RwLock::new(
-                crate::scope::config::AgentScopeConfig::default(),
-            )),
-            Arc::new(crate::plan::PlanManager::new()),
-            Arc::new(Mutex::new(crate::swarm::SwarmModeService::new())),
-        ));
+        let publisher = Arc::new(crate::session::agent_status::AgentStatusPublisher::new(AgentStatusPublisherParts {
+        bus,
+        agent_id: "main".to_string(),
+        context_memory: Arc::new(Mutex::new(crate::context_memory::ContextMemory::new())),
+        compaction,
+        usage: Arc::new(Mutex::new(crate::usage::AgentUsageService::new())),
+        config: Arc::new(std::sync::RwLock::new( crate::scope::config::AgentScopeConfig::default(), )),
+        plan: Arc::new(crate::plan::PlanManager::new()),
+        swarm_mode: Arc::new(Mutex::new(crate::swarm::SwarmModeService::new())),
+    }));
         (publisher, rx)
     }
 

@@ -7,6 +7,7 @@
 //! This module also provides [`derive_step_stop_reason`] which maps the
 //! normalized [`StopReason`] to the step-level [`StepStopReason`].
 
+use crate::tool_registry::execution::RunToolBatchInputs;
 use crate::cancel::CancelToken;
 use crate::context_memory::{ContextMemory, LoopEvent};
 use crate::hooks::LoopHooks;
@@ -33,6 +34,20 @@ pub fn derive_step_stop_reason(stop_reason: &StopReason, _has_tool_calls: bool) 
     }
 }
 
+/// Parameter object for `execute_tool_calls` — one argument instead of 10.
+pub struct ExecuteToolCallsInputs<'a> {
+    pub tool_calls: &'a [LlmToolCall],
+    pub tools: &'a ToolManager,
+    pub validators: &'a mut ValidatorCache,
+    pub turn_id: &'a str,
+    pub step: u32,
+    pub cancel: &'a CancelToken,
+    pub live_callback: Option<&'a LiveEventCallback>,
+    pub hooks: &'a dyn LoopHooks,
+    pub dispatch: &'a mut (dyn FnMut(&DispatchedToolCall<'_>) + Send),
+    pub wait_registry: Option<&'a std::sync::Arc<crate::turn_flow::WaitRegistry>>,
+}
+
 /// Execute a batch of tool calls from the LLM response.
 ///
 /// Converts [`LlmToolCall`]s to `(tool_name, raw_args, tool_call_id)` triples
@@ -46,26 +61,15 @@ pub fn derive_step_stop_reason(stop_reason: &StopReason, _has_tool_calls: bool) 
 /// the tool calls appeared in the LLM response). This is important because
 /// [`run_tool_batch`] internally groups results by category (blocked,
 /// synthetic, ready) which may differ from the original provider order.
-#[allow(clippy::too_many_arguments)]
-pub async fn execute_tool_calls(
-    tool_calls: &[LlmToolCall],
-    tools: &ToolManager,
-    validators: &mut ValidatorCache,
-    turn_id: &str,
-    step: u32,
-    cancel: &CancelToken,
-    live_callback: Option<&LiveEventCallback>,
-    hooks: &dyn LoopHooks,
-    dispatch: &mut (dyn FnMut(&DispatchedToolCall<'_>) + Send),
-    wait_registry: Option<&std::sync::Arc<crate::turn_flow::WaitRegistry>>,
-) -> Vec<(String, ToolResult)> {
+pub async fn execute_tool_calls(inputs: ExecuteToolCallsInputs<'_>) -> Vec<(String, ToolResult)> {
+    let ExecuteToolCallsInputs { tool_calls, tools, validators, turn_id, step, cancel, live_callback, hooks, dispatch, wait_registry } = inputs;
     let triples: Vec<(String, String, String)> = tool_calls
         .iter()
         .map(|tc| (tc.name.clone(), tc.args.to_string(), tc.id.clone()))
         .collect();
 
-    let mut results = run_tool_batch(
-        &triples,
+    let mut results = run_tool_batch(RunToolBatchInputs {
+        tool_calls: &triples,
         tools,
         validators,
         turn_id,
@@ -73,9 +77,9 @@ pub async fn execute_tool_calls(
         cancel,
         live_callback,
         hooks,
-        Some(dispatch),
+        dispatch: Some(dispatch),
         wait_registry,
-    )
+    })
     .await;
 
     // Re-sort results to match the original provider order (the order of
@@ -324,18 +328,18 @@ mod tests {
             },
         ];
 
-        let results = execute_tool_calls(
-            &tool_calls,
-            &tools,
-            &mut validators,
-            "test-turn",
-            1,
-            &cancel,
-            None,
-            &hooks,
-            &mut |_| {},
-            None,
-        )
+        let results = execute_tool_calls(ExecuteToolCallsInputs {
+        tool_calls: &tool_calls,
+        tools: &tools,
+        validators: &mut validators,
+        turn_id: "test-turn",
+        step: 1,
+        cancel: &cancel,
+        live_callback: None,
+        hooks: &hooks,
+        dispatch: &mut |_| {},
+        wait_registry: None,
+    })
         .await;
 
         // Results should be in provider order: call-1 first, call-2 second.

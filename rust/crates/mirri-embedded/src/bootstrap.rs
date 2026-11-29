@@ -20,7 +20,7 @@
 //! funnel's plugins and local `FetchURL` provider, and the funnel gained
 //! serve's one-shot config migrations — the config-load order is upgraded to
 //! `load_without_env` → `expand_env_vars` → `apply_env`
-//! (see [`load_config_with_migration`]).
+//! (see `load_config_with_migration`).
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -111,7 +111,7 @@ pub struct EngineParts {
     pub home_dir: Option<PathBuf>,
     /// The SDK's explicit skill directories (v1/v2 `skillDirs`), as given to
     /// [`assemble`] — replayed onto every built workspace's skill catalog by
-    /// [`apply_skill_discovery`] (at assembly and on config-write resync).
+    /// `apply_skill_discovery` (at assembly and on config-write resync).
     pub skill_dirs: Vec<PathBuf>,
     /// The base directory whose `/.mirri-code/mcp.json` forms the MCP user
     /// layer — the **exact** base the pool load resolved here (`mcp_home_dir`
@@ -1182,7 +1182,7 @@ fn resolve_mirri_home(injected: Option<&Path>) -> Result<PathBuf, mirri_core::En
 
 /// The MCP OAuth token store directory — `<mirri home>/mcp-tokens` (the
 /// `mirri_mcp::oauth::TokenStore` layout), with the same home resolution
-/// [`resolve_mirri_home`] applies. `None` when no home can be resolved:
+/// `resolve_mirri_home` applies. `None` when no home can be resolved:
 /// OAuth servers then behave as if no tokens were cached.
 pub fn mcp_oauth_token_dir(injected_home: Option<&Path>) -> Option<PathBuf> {
     resolve_mirri_home(injected_home)
@@ -1460,7 +1460,7 @@ fn load_mcp_manager_for_root(
 }
 
 /// Resolve the base directory whose `/.mirri-code/mcp.json` forms the MCP
-/// user layer, with the fallback chain [`load_mcp_manager_for_root`]
+/// user layer, with the fallback chain `load_mcp_manager_for_root`
 /// applies when no explicit base is given:
 ///
 /// 1. the injected home (the temp-dir convention of NAPI/ACP tests —

@@ -5,7 +5,7 @@
 //! process-kind [`Running`](crate::task::TaskStatus::Running) records
 //! left behind by previous service instances, and verifies each one
 //! against the live process table via its
-//! [`ProcessFingerprint`](mirri_os::ProcessFingerprint). The verdict
+//! [`ProcessFingerprint`]. The verdict
 //! tree has three branches:
 //!
 //! - the fingerprint's process is still alive and start-tick-verified →
@@ -26,7 +26,7 @@
 //! them when the session opens.
 //!
 //! Disposal is opt-in via
-//! [`OrphanDisposePolicy::ReportAndTerminate`](crate::config::OrphanDisposePolicy::ReportAndTerminate);
+//! [`OrphanDisposePolicy::ReportAndTerminate`];
 //! the default policy is report-only. Under the terminate policy both
 //! the live orphan and the group residue are disposed, each guarded by
 //! its own re-verification (fingerprint identity for the live leader,
@@ -451,7 +451,7 @@ pub fn task_is_lifetime_expired(task: &AgentTask, max_lifetime: std::time::Durat
 /// (fingerprint re-verification before the group signal) and its
 /// settle annotation are written exactly once.
 ///
-/// The pre-termination re-verification rides [`dispose_group`]: a task
+/// The pre-termination re-verification rides `dispose_group`: a task
 /// whose leader already died (or whose pid was recycled) fails the
 /// identity check and the record stays `Running` for the load-time
 /// reconcile path — the sweeper never settles a task it could not
@@ -741,16 +741,16 @@ fn skip_whitespace(bytes: &[u8], mut index: usize) -> usize {
 /// (zero-IO T13b). Directory traversal and task loading both go through
 /// `fs`, so a virtual host walks the same archive layout the engine
 /// writes. Content writes stay on the shared atomic persistence writer —
-/// the `TaskPersistence::save_task` split; see [`archive_report`].
+/// the `TaskPersistence::save_task` split; see `archive_report`.
 ///
 /// Loading is prefix-short-circuited (ADR-003 a①): an archive is first
-/// classified from its head ([`HEAD_WINDOW_BYTES`] through
+/// classified from its head (`HEAD_WINDOW_BYTES` through
 /// [`SyncFs::read_range`]), and only a candidate — or a head the probe
 /// cannot judge — is read and deserialized in full. History is
 /// overwhelmingly settled archives, so the census's cost tracks the
 /// handful of live candidates rather than the whole archive count. The
 /// probe never skips on doubt: every unjudged head takes the
-/// [`TaskPersistence::load_tasks`] path, which keeps the "one corrupt
+/// `TaskPersistence::load_tasks` path, which keeps the "one corrupt
 /// record must not hide the rest" behaviour and its warnings. The census's
 /// archive-visit count (ADR-003 d) rides [`SweepReport::scanned_archives`].
 pub fn load_running_process_tasks_with_fs(

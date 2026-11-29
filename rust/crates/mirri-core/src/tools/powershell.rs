@@ -2,8 +2,8 @@
 //!
 //! Executes a PowerShell command through the PowerShell interpreter
 //! (`pwsh.exe` preferred, `powershell.exe` — Windows PowerShell 5.1 — as the
-//! fallback) via the [`OsProcess`] abstraction, reusing the Bash tool's
-//! execution skeleton ([`bash::run_external_command`]): closed stdin,
+//! fallback) via the [`OsProcess`](mirri_os::process::OsProcess) abstraction, reusing the Bash tool's
+//! execution skeleton (`bash::run_external_command`): closed stdin,
 //! concurrent stdout/stderr pumps, the Bash foreground timeout semantics,
 //! and turn-cancel kills.
 //!
@@ -19,6 +19,8 @@
 //! `run_in_background` and the description steers long-running work to the
 //! Bash tool's background mode.
 
+#[cfg(windows)]
+use crate::tools::bash::RunExternalCommandInputs;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -242,21 +244,35 @@ impl Tool for PowerShellTool {
         Ok(ToolExecution::Runnable {
             plan,
             execute: Box::new(move |ctx| {
-                Box::pin(run_foreground(
-                    process,
-                    command,
-                    cwd,
-                    Some(timeout_secs),
-                    ctx.cancel,
-                    ctx.progress,
-                    tasks,
-                    session_id,
-                    agent_id,
-                    ctx.tool_call_id,
-                ))
+                Box::pin(run_foreground(RunForegroundInputs {
+        process,
+        command,
+        cwd,
+        timeout_secs: Some(timeout_secs),
+        cancel: ctx.cancel,
+        progress: ctx.progress,
+        tasks,
+        session_id,
+        agent_id,
+        tool_call_id: ctx.tool_call_id,
+    }))
             }),
         })
     }
+}
+
+/// Parameter object for `run_foreground` — one argument instead of 10.
+struct RunForegroundInputs {
+    pub process: Arc<dyn DynOsProcess>,
+    pub command: String,
+    pub cwd: Option<PathBuf>,
+    pub timeout_secs: Option<u64>,
+    pub cancel: CancelToken,
+    pub progress: ToolProgressHandle,
+    pub tasks: Arc<TaskManager>,
+    pub session_id: String,
+    pub agent_id: String,
+    pub tool_call_id: String,
 }
 
 /// Run one PowerShell command as a registered, detachable foreground task.
@@ -281,19 +297,8 @@ impl Tool for PowerShellTool {
 // The context parameters (process, cwd, timeout, cancel, progress) feed only
 // the Windows spawn-and-run phase; the non-Windows fallback ignores them.
 #[cfg_attr(not(windows), allow(unused_variables))]
-#[allow(clippy::too_many_arguments)]
-async fn run_foreground(
-    process: Arc<dyn DynOsProcess>,
-    command: String,
-    cwd: Option<PathBuf>,
-    timeout_secs: Option<u64>,
-    cancel: CancelToken,
-    progress: ToolProgressHandle,
-    tasks: Arc<TaskManager>,
-    session_id: String,
-    agent_id: String,
-    tool_call_id: String,
-) -> ToolResult {
+async fn run_foreground(inputs: RunForegroundInputs) -> ToolResult {
+    let RunForegroundInputs { process, command, cwd, timeout_secs, cancel, progress, tasks, session_id, agent_id, tool_call_id } = inputs;
     let description: String = {
         let preview: String = command.chars().take(60).collect();
         if command.chars().count() > 60 {
@@ -319,16 +324,16 @@ async fn run_foreground(
     // exists so the runner compiles and stays type-checked on every host).
     #[cfg(windows)]
     {
-        return run_windows_shell(
-            process,
-            task_id,
-            command,
-            cwd,
-            timeout_secs,
-            cancel,
-            progress,
-            &tasks,
-        )
+        return run_windows_shell(RunWindowsShellInputs {
+        process,
+        task_id,
+        command,
+        cwd,
+        timeout_secs,
+        cancel,
+        progress,
+        tasks: &tasks,
+    })
         .await;
     }
 
@@ -340,6 +345,19 @@ async fn run_foreground(
     }
 }
 
+/// Parameter object for `run_windows_shell` — one argument instead of 8.
+#[cfg(windows)]
+struct RunWindowsShellInputs<'a> {
+    pub process: Arc<dyn DynOsProcess>,
+    pub task_id: String,
+    pub command: String,
+    pub cwd: Option<PathBuf>,
+    pub timeout_secs: Option<u64>,
+    pub cancel: CancelToken,
+    pub progress: ToolProgressHandle,
+    pub tasks: &'a TaskManager,
+}
+
 /// The Windows spawn-and-run phase of [`run_foreground`]: resolves the
 /// PowerShell executable, builds the argv, rides the shared execution
 /// skeleton, and settles the registered task row.
@@ -348,17 +366,8 @@ async fn run_foreground(
 /// settle the row the same way [`run_foreground`]'s doc describes; a
 /// resolution failure converts into the caller's execution-error spelling.
 #[cfg(windows)]
-#[allow(clippy::too_many_arguments)]
-async fn run_windows_shell(
-    process: Arc<dyn DynOsProcess>,
-    task_id: String,
-    command: String,
-    cwd: Option<PathBuf>,
-    timeout_secs: Option<u64>,
-    cancel: CancelToken,
-    progress: ToolProgressHandle,
-    tasks: &TaskManager,
-) -> ToolResult {
+async fn run_windows_shell(inputs: RunWindowsShellInputs<'_>) -> ToolResult {
+    let RunWindowsShellInputs { process, task_id, command, cwd, timeout_secs, cancel, progress, tasks } = inputs;
     // Resolution failures surface at execution time (ADR-WO3-5): the tool
     // stays registered; the model sees the actionable error and can switch
     // to the Bash tool.
@@ -386,17 +395,17 @@ async fn run_windows_shell(
         timeout_ms: timeout_secs.map(|secs| secs * 1000),
     };
 
-    let (exit_code, stdout, stderr, end_state) = match bash::run_external_command(
-        process.as_ref(),
-        &shell,
-        &argv,
-        &opts,
-        timeout_secs.map(Duration::from_secs),
-        Some(&cancel),
-        Some(&progress),
-        None,
-        None,
-    )
+    let (exit_code, stdout, stderr, end_state) = match bash::run_external_command(RunExternalCommandInputs {
+        process: process.as_ref(),
+        program: &shell,
+        argv: &argv,
+        opts: &opts,
+        timeout: timeout_secs.map(Duration::from_secs),
+        cancel: Some(&cancel),
+        progress: Some(&progress),
+        fingerprint_sink: None,
+        output_sink: None,
+    })
     .await
     {
         Ok(outcome) => outcome,

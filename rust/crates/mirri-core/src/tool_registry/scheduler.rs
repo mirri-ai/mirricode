@@ -431,7 +431,6 @@ async fn execute_with_panic_safety(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tool::{ExecutionPlan, ToolExecution, ToolInputDisplay};
     use crate::tool_registry::{CANCELLED_BY_USER_STOP_NOTE, CancellationClass};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1529,20 +1528,4 @@ mod tests {
         );
     }
 
-    // Suppress unused import warnings for test-only types.
-    #[allow(dead_code)]
-    fn _suppress_unused() {
-        let _ = ExecutionPlan {
-            accesses: vec![],
-            display: ToolInputDisplay::Generic {
-                summary: crate::session::approval_payload::NonEmptyString::new("placeholder")
-                    .expect("literal summary is non-empty"),
-            },
-            approval_rule: String::new(),
-            stop_batch_after_this: false,
-        };
-        let _ = ToolExecution::Error(crate::tool::ToolErrorResult {
-            message: String::new(),
-        });
-    }
 }

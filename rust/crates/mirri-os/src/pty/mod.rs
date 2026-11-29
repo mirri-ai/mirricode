@@ -1,10 +1,12 @@
 //! PTY terminal abstraction — cross-platform pseudo-terminal management.
 //!
-//! This module wraps the [`portable_pty`] crate behind a clean async-friendly
-//! API.  The underlying `portable_pty` reader is blocking, so we spawn a
-//! dedicated OS thread to drain output and forward it through a
-//! [`tokio::sync::mpsc`] channel.  This keeps the PTY surface simple for the
-//! higher-level [`TerminalPool`](../../mirri_core/terminal_pool/struct.TerminalPool.html)
+//! This module provides a clean async-friendly API over the platform PTY
+//! backends (`platform`): `libc::openpty` + a pre-exec session setup on
+//! Unix, ConPTY (`CreatePseudoConsole`) on Windows.  The backend readers
+//! are blocking, so we spawn a dedicated OS thread to drain output and
+//! forward it through a [`tokio::sync::mpsc`] channel.  This keeps the PTY
+//! surface simple for the higher-level
+//! [`TerminalPool`](../../mirri_core/terminal_pool/struct.TerminalPool.html)
 //! which lives entirely in async space.
 //!
 //! ## Lifecycle
@@ -18,6 +20,28 @@
 //! 4. [`PtyTerminal::resize`] updates the terminal window size.
 //! 5. [`PtyTerminal::kill`] terminates the child process.
 //! 6. [`PtyTerminal::is_alive`] checks whether the child is still running.
+//!
+//! ## Provenance
+//!
+//! The spawn/exit semantics (session leader + controlling tty, `EIO` as
+//! reader EOF, signal-death → exit code 1, kill idempotency, inherited-fd
+//! hygiene, ConPTY flags, the Windows kill exit code 127) are ported from
+//! `portable-pty` 0.9.0 (MIT, © wez) — see
+//! `docs/specs/rust-core-design/plans/2026-11-28-warning-debt-cleanup.md`
+//! (B2 convergence, PtyProvider).
+//!
+//! Two deliberate deltas over portable-pty, both recorded here as the
+//! change record:
+//!
+//! - **`kill` sends SIGKILL, not SIGHUP.** The old signal let a shell
+//!   sitting in a foreground command ignore the kill until that command
+//!   ended — "close terminal" looked like a no-op. SIGKILL makes `kill`
+//!   mean "stop now"; the kernel still SIGHUPs the foreground process
+//!   group when the master closes, so stragglers get the graceful signal.
+//!   (An earlier draft of this swap used SIGKILL silently; the delta is
+//!   called out here and in the release notes because it is observable.)
+//! - **Static ConPTY linking** (Windows 10 October 2018 baseline) instead
+//!   of portable-pty's runtime probing of kernel32 exports.
 
 use std::collections::VecDeque;
 use std::future::Future;
@@ -28,9 +52,22 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
-use portable_pty::{Child, ChildKiller, CommandBuilder, MasterPty, PtySize};
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
+
+#[cfg(unix)]
+#[path = "unix.rs"]
+mod unix;
+#[cfg(windows)]
+#[path = "windows.rs"]
+mod windows;
+
+mod platform {
+    #[cfg(unix)]
+    pub(crate) use super::unix::*;
+    #[cfg(windows)]
+    pub(crate) use super::windows::*;
+}
 
 /// Configuration for spawning a PTY child process.
 #[derive(Debug, Clone)]
@@ -72,6 +109,19 @@ pub enum PtyEvent {
     Exit { code: Option<i32> },
 }
 
+/// Everything a platform backend hands back after a spawn: the master
+/// handle (resize / size queries), the reader and writer ends, the child
+/// handle (owned by the reader thread), and an independent kill handle.
+pub(crate) struct SpawnedPty {
+    pub(crate) master: platform::MasterHandle,
+    pub(crate) reader: Box<dyn Read + Send>,
+    pub(crate) writer: Box<dyn Write + Send>,
+    pub(crate) child: Arc<Mutex<platform::ChildHandle>>,
+    pub(crate) killer: platform::Killer,
+    /// The child's process id. Used by the Windows tree-kill fallback.
+    pub(crate) child_pid: Option<u32>,
+}
+
 /// A running PTY terminal session.
 ///
 /// Holds the master end of the PTY, a killer handle for the child process,
@@ -79,22 +129,20 @@ pub enum PtyEvent {
 /// background and forwards output data and exit events through the channel.
 ///
 /// The real child process handle is moved into the reader thread (which is
-/// responsible for `wait`-ing on it).  A separate [`ChildKiller`] — obtained
-/// via [`ChildKiller::clone_killer`] — is kept here for thread-safe
+/// responsible for `wait`-ing on it).  A separate kill handle — cloned from
+/// the child's process handle / pid — is kept here for thread-safe
 /// termination.
 pub struct PtyTerminal {
-    /// The PTY master — used for resizing and size queries.  The writer was
-    /// already taken during `spawn` and is stored in `writer`.
-    master: Mutex<Box<dyn MasterPty + Send>>,
-    /// A separate killer handle cloned from the child.  Allows killing
-    /// without interfering with the reader thread's `wait`.
-    killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
+    /// The PTY master — used for resizing and size queries.
+    master: Mutex<platform::MasterHandle>,
+    /// A separate killer handle. Allows killing without interfering with
+    /// the reader thread's `wait`.
+    killer: Mutex<platform::Killer>,
     /// Receiver for events from the reader thread.
     event_rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<PtyEvent>>,
     /// Flag set when the child has exited.
     exited: Arc<AtomicBool>,
-    /// The writer handle — `take_writer` can only be called once, so we cache
-    /// it behind a `Mutex`.
+    /// The writer handle — cached behind a `Mutex`.
     writer: Mutex<Option<Box<dyn Write + Send>>>,
     /// The child's process id, captured at spawn before the child handle
     /// moved into the reader thread. Used by the Windows tree-kill fallback.
@@ -107,19 +155,12 @@ pub struct PtyTerminal {
     job: Mutex<Option<crate::win::JobHandle>>,
 }
 
-// SAFETY: `portable_pty` traits are `Send` (and some are `Sync`).  `PtyTerminal`
-// wraps them behind `Mutex`/`tokio::sync::Mutex`, making the whole struct both
-// `Send` and `Sync`.
-unsafe impl Send for PtyTerminal {}
-unsafe impl Sync for PtyTerminal {}
-
-/// Whether a `ChildKiller::kill` error means "the process is already gone"
-/// rather than "termination could not be delivered".
+/// Whether a kill error means "the process is already gone" rather than
+/// "termination could not be delivered".
 ///
-/// - Unix (`libc::kill` via portable-pty): ESRCH — the target pid no longer
-///   exists.
-/// - Windows (`TerminateProcess` via portable-pty): ERROR_ACCESS_DENIED is
-///   what a terminated-but-unreaped handle reports (exit code already set,
+/// - Unix (`libc::kill`): ESRCH — the target pid no longer exists.
+/// - Windows (`TerminateProcess`): ERROR_ACCESS_DENIED is what a
+///   terminated-but-unreaped handle reports (exit code already set,
 ///   termination permission lost); ERROR_INVALID_PARAMETER covers an
 ///   invalid/closed handle.
 fn is_already_gone(error: &std::io::Error) -> bool {
@@ -150,88 +191,34 @@ fn is_already_gone(error: &std::io::Error) -> bool {
 impl PtyTerminal {
     /// Create and start a PTY process.
     ///
-    /// This opens a new PTY pair, builds a [`CommandBuilder`] from the
-    /// provided [`PtyConfig`], spawns the child process, and starts a
-    /// background reader thread that forwards output and exit events through
-    /// a channel.
+    /// This opens a new PTY pair, spawns the child process on the slave
+    /// side (see the `platform` module for the per-OS machinery), and starts a
+    /// background reader thread that forwards output and exit events
+    /// through a channel.
     pub fn spawn(config: &PtyConfig) -> Result<Self> {
-        let pty_system = portable_pty::native_pty_system();
-
-        let pty_size = PtySize {
-            rows: config.rows,
-            cols: config.cols,
-            pixel_width: 0,
-            pixel_height: 0,
-        };
-
-        let pair = pty_system
-            .openpty(pty_size)
-            .context("failed to open PTY pair")?;
-
-        // Build the command.
-        // raw spawn allowed here: portable-pty spawns through the pty slave,
-        // not std Command (check-spawn-usage whitelist)
-        let mut cmd = CommandBuilder::new(&config.program);
-        for arg in &config.args {
-            cmd.arg(arg);
-        }
-        if config.cwd.is_dir() {
-            cmd.cwd(&config.cwd);
-        } else {
-            debug!(
-                "PTY config cwd {:?} is not a directory, inheriting process cwd",
-                config.cwd
-            );
-        }
-        for (key, value) in &config.env {
-            cmd.env(key, value);
-        }
-
-        // Spawn the child process on the slave side.
-        let child = pair
-            .slave
-            .spawn_command(cmd)
-            .context("failed to spawn PTY child process")?;
-
-        // Drop the slave so that the master gets EOF when the child exits.
-        drop(pair.slave);
-
-        // Clone a killer for independent thread-safe killing.
-        let killer = child.clone_killer();
-
-        // Get the reader before we take the writer (order matters: try_clone_reader
-        // can be called multiple times, take_writer only once).
-        let reader = pair
-            .master
-            .try_clone_reader()
-            .context("failed to clone PTY reader")?;
-
-        // Take the writer (can only be done once per master).
-        let writer = pair
-            .master
-            .take_writer()
-            .context("failed to take PTY writer")?;
+        let spawned = platform::spawn(config).context("failed to open PTY pair")?;
 
         // Windows: wrap the child in a kill-on-close Job Object so the whole
         // process tree dies with the terminal (#189). Failure is non-fatal —
         // kill() falls back to the toolhelp32 tree walk.
-        let child_pid = child.process_id();
         #[cfg(windows)]
-        let job = child_pid.and_then(|pid| match crate::win::JobHandle::assign(pid) {
-            Ok(job) => Some(job),
-            Err(error) => {
-                warn!(
-                    pid,
-                    %error,
-                    "failed to assign PTY child to a kill-on-close job; falling back to tree kill"
-                );
-                None
-            }
-        });
+        let job = spawned
+            .child_pid
+            .and_then(|pid| match crate::win::JobHandle::assign(pid) {
+                Ok(job) => Some(job),
+                Err(error) => {
+                    warn!(
+                        pid,
+                        %error,
+                        "failed to assign PTY child to a kill-on-close job; falling back to tree kill"
+                    );
+                    None
+                }
+            });
 
         let (event_tx, event_rx) = mpsc::unbounded_channel::<PtyEvent>();
         let exited = Arc::new(AtomicBool::new(false));
-        let child_for_exit = Arc::new(Mutex::new(child));
+        let child_for_exit = Arc::clone(&spawned.child);
         let exited_clone = Arc::clone(&exited);
         let event_tx_clone = event_tx.clone();
 
@@ -242,17 +229,17 @@ impl PtyTerminal {
         std::thread::Builder::new()
             .name("pty-reader".to_string())
             .spawn(move || {
-                Self::reader_loop(reader, event_tx_clone, child_for_exit, exited_clone);
+                Self::reader_loop(spawned.reader, event_tx_clone, child_for_exit, exited_clone);
             })
             .context("failed to spawn PTY reader thread")?;
 
         Ok(Self {
-            master: Mutex::new(pair.master),
-            killer: Mutex::new(killer),
+            master: Mutex::new(spawned.master),
+            killer: Mutex::new(spawned.killer),
             event_rx: tokio::sync::Mutex::new(event_rx),
             exited,
-            writer: Mutex::new(Some(writer)),
-            child_pid,
+            writer: Mutex::new(Some(spawned.writer)),
+            child_pid: spawned.child_pid,
             #[cfg(windows)]
             job: Mutex::new(job),
         })
@@ -264,7 +251,7 @@ impl PtyTerminal {
     fn reader_loop(
         mut reader: Box<dyn Read + Send>,
         event_tx: mpsc::UnboundedSender<PtyEvent>,
-        child: Arc<Mutex<Box<dyn Child + Send + Sync>>>,
+        child: Arc<Mutex<platform::ChildHandle>>,
         exited: Arc<AtomicBool>,
     ) {
         let mut buf = [0u8; 4096];
@@ -293,32 +280,11 @@ impl PtyTerminal {
         }
 
         // Reader hit EOF — wait for the child to exit and report the code.
-        let exit_code = {
-            let mut child_guard = match child.lock() {
-                Ok(g) => g,
-                Err(e) => {
-                    warn!("PTY child mutex poisoned: {e}");
-                    return;
-                }
-            };
-            // We can't call `wait` through a `&MutexGuard` because `wait`
-            // takes `&mut self`.  The `Child` trait requires `&mut self`, but
-            // `MutexGuard` implements `DerefMut`, so we can get `&mut` via
-            // `&mut *guard`.
-            let child_ref: &mut (dyn Child + Send + Sync) = &mut **child_guard;
-            match child_ref.wait() {
-                Ok(status) => {
-                    let code = status.exit_code();
-                    if status.success() {
-                        Some(0i32)
-                    } else {
-                        Some(code as i32)
-                    }
-                }
-                Err(e) => {
-                    warn!("PTY child wait error: {e}");
-                    None
-                }
+        let exit_code = match child.lock() {
+            Ok(mut guard) => guard.wait(),
+            Err(e) => {
+                warn!("PTY child mutex poisoned: {e}");
+                return;
             }
         };
 
@@ -343,27 +309,22 @@ impl PtyTerminal {
 
     /// Resize the terminal window.
     pub fn resize(&self, cols: u16, rows: u16) -> Result<()> {
-        let size = PtySize {
-            rows,
-            cols,
-            pixel_width: 0,
-            pixel_height: 0,
-        };
         let master = self
             .master
             .lock()
             .map_err(|e| anyhow::anyhow!("master lock poisoned: {e}"))?;
-        master.resize(size).context("failed to resize PTY")
+        master.resize(cols, rows).context("failed to resize PTY")
     }
 
-    /// Get the current window size as known by the kernel.
+    /// Get the current window size as known by the kernel (Unix) or as last
+    /// commanded (Windows — ConPTY has no query API).
     pub fn get_size(&self) -> Result<(u16, u16)> {
         let master = self
             .master
             .lock()
             .map_err(|e| anyhow::anyhow!("master lock poisoned: {e}"))?;
         let size = master.get_size().context("failed to get PTY size")?;
-        Ok((size.cols, size.rows))
+        Ok(size)
     }
 
     /// Receive the next event (output data or exit), or `None` if the channel
@@ -410,8 +371,7 @@ impl PtyTerminal {
     ///
     /// On Windows the kill-on-close Job Object assigned at spawn is
     /// terminated (covering grandchildren); without a job, the toolhelp32
-    /// tree-kill fallback runs. On Unix the direct child is signalled
-    /// (portable-pty's `ChildKiller`).
+    /// tree-kill fallback runs. On Unix the direct child is signalled.
     pub fn kill(&self) -> Result<()> {
         if !self.is_alive() {
             return Ok(());
@@ -439,16 +399,16 @@ impl PtyTerminal {
             }
         }
 
-        let mut killer = self
+        let killer = self
             .killer
             .lock()
             .map_err(|e| anyhow::anyhow!("killer lock poisoned: {e}"))?;
         match killer.kill() {
             Ok(()) => Ok(()),
             // The child exited between the liveness check and the signal —
-            // the goal ("not running") is already met. portable-pty's Unix
-            // killer reports this as ESRCH ("no such process") and its
-            // Windows killer as ERROR_ACCESS_DENIED on a dead handle.
+            // the goal ("not running") is already met. Unix reports this as
+            // ESRCH ("no such process") and Windows as ERROR_ACCESS_DENIED
+            // on a dead handle.
             Err(e) if is_already_gone(&e) => Ok(()),
             Err(e) => Err(e).context("failed to kill PTY child process"),
         }
@@ -555,7 +515,6 @@ impl PtyProvider for LocalPty {
         Ok(Arc::new(terminal))
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -835,5 +794,74 @@ mod tests {
             .resize(100, 30)
             .expect("trait resize should succeed");
         session.kill().expect("trait kill should succeed");
+    }
+
+    /// Given a spawned PTY child, when it lists its own open fds, then no fd
+    /// above stdio is open — the PTY master/slave and unrelated parent
+    /// handles must not leak into the child. Locks the fd-inheritance fix
+    /// (CLOEXEC on the pty pair + the pre-exec fd sweep); before the fix
+    /// the child held the master and a parent socket.
+    // Hardcodes /bin/sh and /dev/fd — Unix-only.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn should_not_leak_inherited_fds_into_the_pty_child() {
+        let config = PtyConfig {
+            program: "/bin/sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                "echo RESULT:$(ls /dev/fd | sort -n | tail -1)".to_string(),
+            ],
+            cwd: PathBuf::from("/tmp"),
+            cols: 80,
+            rows: 24,
+            env: Vec::new(),
+        };
+        let pty = PtyTerminal::spawn(&config).expect("failed to spawn PTY");
+
+        let mut received = String::new();
+        let mut exit_code = None;
+        let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(5);
+        loop {
+            tokio::select! {
+                event = pty.next_event() => {
+                    match event {
+                        Some(PtyEvent::Data { bytes }) => {
+                            received.push_str(&String::from_utf8_lossy(&bytes));
+                        }
+                        Some(PtyEvent::Exit { code }) => {
+                            exit_code = code;
+                            break;
+                        }
+                        None => break,
+                    }
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    panic!("timed out waiting for the fd probe output");
+                }
+            }
+        }
+        assert_eq!(
+            exit_code,
+            Some(0),
+            "the fd probe should exit cleanly, got: {received}"
+        );
+        let captured = received
+            .lines()
+            .find_map(|line| line.strip_prefix("RESULT:"))
+            .unwrap_or_else(|| panic!("probe output missing RESULT:, got: {received}"));
+        let max_fd: u32 = captured
+            .trim()
+            .parse()
+            .unwrap_or_else(|_| panic!("RESULT: value not a number, got: {received}"));
+        // The probe shell starts with stdio only (the pre-exec sweep
+        // guarantees that), so every fd it shows is self-created: 3 and 4
+        // are `ls`'s own handles (its dirfd and one internal fd — calibrated
+        // against a plain-shell baseline). Anything higher would be an
+        // inherited leak like the pre-fix master/parent-socket fds (9, 10,
+        // 27 in the reproducing probe).
+        assert!(
+            max_fd <= 4,
+            "the child must not inherit fds above stdio plus ls's own two, max fd was {max_fd}"
+        );
     }
 }

@@ -168,7 +168,7 @@ impl LocalFetchUrlProvider {
     /// Build a new local fetch provider with SSRF-safe defaults.
     ///
     /// Cheap and async-safe: no HTTP client is constructed here, see
-    /// [`LOCAL_FETCH_CLIENT`].
+    /// `LOCAL_FETCH_CLIENT`.
     pub fn new() -> Self {
         Self
     }
@@ -532,7 +532,7 @@ impl ManagedFetchUrlProvider {
     /// Build a managed fetch provider with a local fallback.
     ///
     /// Cheap and async-safe: no HTTP client is constructed here, see
-    /// [`MANAGED_FETCH_CLIENT`].
+    /// `MANAGED_FETCH_CLIENT`.
     pub fn new(config: ManagedFetchConfig) -> Self {
         Self {
             config,
@@ -621,7 +621,7 @@ impl ManagedWebSearchProvider {
     /// Build a managed search provider.
     ///
     /// Cheap and async-safe: no HTTP client is constructed here, see
-    /// [`MANAGED_SEARCH_CLIENT`].
+    /// `MANAGED_SEARCH_CLIENT`.
     pub fn new(config: ManagedSearchConfig) -> Self {
         Self { config }
     }

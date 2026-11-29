@@ -7,7 +7,7 @@
 //!
 //! ## Callback slot
 //!
-//! The tool holds the session's [`ReverseRpcSlot`](crate::reverse_rpc::ReverseRpcSlot)
+//! The tool holds the session's [`ReverseRpcSlot`]
 //! and resolves the current callback at call time. A transport that
 //! subscribes AFTER the owning agent was created still reaches the tool —
 //! the callback is never baked into the agent's create-time snapshot.
@@ -381,17 +381,20 @@ async fn delivery_interrupt(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn deliver_question_with_reconnect(
-    callback_slot: ReverseRpcSlot,
-    mut gate_rx: tokio::sync::oneshot::Receiver<String>,
-    kernel: Arc<InteractionKernel>,
-    request_id: uuid::Uuid,
-    payload: Value,
-    cancel: Option<crate::cancel::CancelToken>,
-    task_status: Option<(Arc<TaskManager>, String)>,
-    wait_ceiling: std::time::Duration,
-) -> DeliverOutcome {
+/// Parameter object for `deliver_question_with_reconnect` — one argument instead of 8.
+struct DeliverQuestionInputs {
+    pub callback_slot: ReverseRpcSlot,
+    pub gate_rx: tokio::sync::oneshot::Receiver<String>,
+    pub kernel: Arc<InteractionKernel>,
+    pub request_id: uuid::Uuid,
+    pub payload: Value,
+    pub cancel: Option<crate::cancel::CancelToken>,
+    pub task_status: Option<(Arc<TaskManager>, String)>,
+    pub wait_ceiling: std::time::Duration,
+}
+
+async fn deliver_question_with_reconnect(inputs: DeliverQuestionInputs) -> DeliverOutcome {
+    let DeliverQuestionInputs { callback_slot, mut gate_rx, kernel, request_id, payload, cancel, task_status, wait_ceiling } = inputs;
     // The broken-channel clock: `None` until the first channel-class
     // failure; once set, every retry sleep advances towards the deadline.
     let mut channel_deadline: Option<tokio::time::Instant> = None;
@@ -688,19 +691,16 @@ impl Tool for AskUserQuestionTool {
                                         // 一致, 但投递期间不再撤销 gate。
                                         let response = match gate {
                                             Some((kernel, request_id, receiver)) => {
-                                                let outcome = deliver_question_with_reconnect(
-                                                    Arc::clone(&callback_slot),
-                                                    receiver,
-                                                    kernel.clone(),
-                                                    request_id,
-                                                    question_ask_payload(&input, request_id),
-                                                    // 后台路径无 ctx.cancel (D-2): 退出
-                                                    // 条件为投递成功 / gate 通道 / 上限 /
-                                                    // 任务状态轮询发现 Stopped。
-                                                    None,
-                                                    Some((tasks.clone(), task_id.clone())),
-                                                    question_channel_wait,
-                                                )
+                                                let outcome = deliver_question_with_reconnect(DeliverQuestionInputs {
+        callback_slot: Arc::clone(&callback_slot),
+        gate_rx: receiver,
+        kernel: kernel.clone(),
+        request_id,
+        payload: question_ask_payload(&input, request_id),
+        cancel: None,
+        task_status: Some((tasks.clone(), task_id.clone())),
+        wait_ceiling: question_channel_wait,
+    })
                                                 .await;
                                                 match outcome {
                                                     DeliverOutcome::Delivered(Ok(resp)) => {
@@ -934,16 +934,16 @@ impl Tool for AskUserQuestionTool {
                                 // 重连, gate receiver 与 ctx.cancel 并联 —
                                 // 等待环期间用户经 question.answer 先行作答
                                 // 直接收尾, 取消沿既有语义收尾。
-                                let outcome = deliver_question_with_reconnect(
-                                    Arc::clone(&callback_slot),
-                                    receiver,
-                                    kernel.clone(),
-                                    request_id,
-                                    question_ask_payload(&input, request_id),
-                                    Some(ctx.cancel.clone()),
-                                    None,
-                                    question_channel_wait,
-                                )
+                                let outcome = deliver_question_with_reconnect(DeliverQuestionInputs {
+        callback_slot: Arc::clone(&callback_slot),
+        gate_rx: receiver,
+        kernel: kernel.clone(),
+        request_id,
+        payload: question_ask_payload(&input, request_id),
+        cancel: Some(ctx.cancel.clone()),
+        task_status: None,
+        wait_ceiling: question_channel_wait,
+    })
                                 .await;
                                 match outcome {
                                     DeliverOutcome::Delivered(r) => {

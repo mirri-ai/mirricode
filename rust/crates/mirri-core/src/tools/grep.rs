@@ -1,6 +1,6 @@
 //! `GrepTool` — content search across files.
 //!
-//! Uses the [`ContentSearch`] abstraction (a ripgrep subprocess) to search
+//! Uses the [`ContentSearch`](mirri_os::search::ContentSearch) abstraction (a ripgrep subprocess) to search
 //! file contents by regex. Supports a glob filter, three output modes
 //! (`content`, `files`, `count`), and returns a
 //! structured JSON payload with match line numbers.

@@ -53,6 +53,16 @@ const STAGES = [
     cmd: ['node', 'scripts/check-spawn-usage.mjs'],
   },
   {
+    name: 'rust-dep-versions',
+    desc: 'internal publish=false + external deps pin a concrete version',
+    cmd: ['node', 'rust/scripts/check-dep-versions.mjs'],
+  },
+  {
+    name: 'rust-dup-ledger',
+    desc: 'duplicate-crate ledger: 1:1 coverage + shrink-only ratchet',
+    cmd: ['node', 'rust/scripts/check-dup-ledger.mjs'],
+  },
+  {
     name: 'rust-test-hygiene',
     desc: 'env-lock / sleep / layer-tag ratchet (16-design §4.5)',
     cmd: ['node', 'rust/scripts/check-test-hygiene.mjs'],
@@ -63,9 +73,25 @@ const STAGES = [
 const RUST_STAGES = [
   {
     name: 'rust-clippy',
-    desc: 'cargo clippy --workspace --all-targets -D warnings',
-    cmd: ['cargo', 'clippy', '--manifest-path', 'rust/Cargo.toml', '--workspace', '--all-targets', '--', '-D', 'warnings'],
+    // `--all-features` closes the feature-gated blind spot: without it,
+    // code behind a non-default feature is never linted, so a warning can
+    // live in the tree indefinitely (CI runs the same argument set).
+    desc: 'cargo clippy --workspace --all-targets --all-features -D warnings',
+    cmd: ['cargo', 'clippy', '--manifest-path', 'rust/Cargo.toml', '--workspace', '--all-targets', '--all-features', '--', '-D', 'warnings'],
     // minutes on cold cache — run in the background if you are impatient
+  },
+  {
+    name: 'rust-doc',
+    // `[workspace.lints.rustdoc]` denies the doc-link classes, so a broken
+    // link fails here instead of only being visible to whoever runs
+    // `cargo doc` by hand.
+    desc: 'cargo doc --workspace --no-deps --all-features (rustdoc lints denied)',
+    cmd: ['cargo', 'doc', '--manifest-path', 'rust/Cargo.toml', '--workspace', '--no-deps', '--all-features'],
+  },
+  {
+    name: 'rust-deny',
+    desc: 'cargo deny check (advisories / bans / licenses / sources)',
+    cmd: ['cargo', 'deny', '--manifest-path', 'rust/Cargo.toml', 'check'],
   },
 ];
 
@@ -82,8 +108,21 @@ const FULL_STAGES = [
   },
   {
     name: 'rust-clippy',
-    desc: 'cargo clippy --workspace --all-targets -D warnings',
-    cmd: ['cargo', 'clippy', '--manifest-path', 'rust/Cargo.toml', '--workspace', '--all-targets', '--', '-D', 'warnings'],
+    desc: 'cargo clippy --workspace --all-targets --all-features -D warnings',
+    cmd: ['cargo', 'clippy', '--manifest-path', 'rust/Cargo.toml', '--workspace', '--all-targets', '--all-features', '--', '-D', 'warnings'],
+  },
+  {
+    name: 'rust-doc',
+    // `[workspace.lints.rustdoc]` denies the doc-link classes, so a broken
+    // link fails here instead of only being visible to whoever runs
+    // `cargo doc` by hand.
+    desc: 'cargo doc --workspace --no-deps --all-features (rustdoc lints denied)',
+    cmd: ['cargo', 'doc', '--manifest-path', 'rust/Cargo.toml', '--workspace', '--no-deps', '--all-features'],
+  },
+  {
+    name: 'rust-deny',
+    desc: 'cargo deny check (advisories / bans / licenses / sources)',
+    cmd: ['cargo', 'deny', '--manifest-path', 'rust/Cargo.toml', 'check'],
   },
   {
     name: 'rust-tests',
@@ -107,11 +146,13 @@ const REAL_STAGES = [
     desc: 'R-layer: #[ignore] real-env tests (local default is opt-in)',
     cmd: [
       'cargo', 'test', '--manifest-path', 'rust/Cargo.toml', '--workspace', '--locked', '--', '--ignored',
-      // G-30 panic! placeholder stubs — never runnable, excluded by name (CI job matches).
+      // G-30 panic! placeholder stubs and the O-7 latch-wait contract bed —
+      // never green before their tracked work lands, excluded by name (CI matches).
       '--skip', 'should_handle_create_rpc_independently',
       '--skip', 'should_handle_plugins_rpc_independently',
+      '--skip', 'should_wait_for_the_banked_latch_before_forcing_the_settlement',
     ],
-    note: 'excludes the G-30 placeholder stubs; e2e_real_llm self-skips without credentials',
+    note: 'excludes the G-30 stubs and the O-7 latch-wait bed; e2e_real_llm self-skips without credentials',
   },
 ];
 
@@ -152,7 +193,7 @@ function runStage(stage) {
   const res = spawnSync(stage.cmd[0], stage.cmd.slice(1), {
     cwd: ROOT,
     stdio: ['ignore', 'pipe', 'pipe'],
-    env: { ...process.env, FORCE_COLOR: '0' },
+    env: { ...process.env, FORCE_COLOR: '0', ...stage.env },
     shell: winShell,
   });
   const ms = performance.now() - t0;

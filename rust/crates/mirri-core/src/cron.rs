@@ -947,7 +947,7 @@ pub struct CronOptions {
     /// (the anti-thundering-herd shift; TS `MIRRI_CRON_NO_JITTER`).
     pub jitter: bool,
     /// Whether recurring tasks stale out after
-    /// [`STALE_THRESHOLD`](crate::cron::STALE_THRESHOLD) and are removed
+    /// [`STALE_THRESHOLD`] and are removed
     /// after their final delivery (TS `MIRRI_CRON_NO_STALE`).
     pub stale: bool,
 }
@@ -1694,7 +1694,7 @@ impl CronManager {
 
     /// The multi-occurrence preview kernel (ADR-017): the next `count`
     /// fire times strictly after `anchor`, under either schedule shape —
-    /// the SAME [`Self::compute_schedule_next_fire`] walk `check_due`
+    /// the SAME `Self::compute_schedule_next_fire` walk `check_due`
     /// plans with (pre-jitter ideal instants, display-only, no task side
     /// effects).
     ///
@@ -1738,10 +1738,10 @@ impl CronManager {
     /// Two arms, no separate algebra:
     ///
     /// - **cron expression**: a bounded backward DAY-walk on the declared
-    ///   zone's LOCAL calendar (at most [`SEARCH_HORIZON_DAYS`] days,
+    ///   zone's LOCAL calendar (at most `SEARCH_HORIZON_DAYS` days,
     ///   nearest-first; within a day the hours/minutes step down). Each
     ///   candidate is judged by the expression's own field match, then
-    ///   mapped through the SAME [`to_instant`] the forward walk uses — so
+    ///   mapped through the SAME `to_instant` the forward walk uses — so
     ///   a slot inside a spring-forward gap resolves to the same shifted
     ///   instant in both directions. A candidate past `now` is skipped.
     /// - **interval**: the forward `interval_next_fire` walk from the

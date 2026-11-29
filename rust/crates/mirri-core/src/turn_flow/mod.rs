@@ -41,6 +41,8 @@ pub use wait_registry::{
     OwnerVerdict, TurnWaitState, WaitGuard, WaitKind, WaitRegistry, WaitSubject,
 };
 
+use crate::turn_flow::hooks::TurnFlowHooksParts;
+use crate::loop_engine::run_turn::RunTurnInputs;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -155,10 +157,10 @@ pub struct TurnEndResult {
 pub type ApprovalWaitHook = std::sync::Arc<dyn Fn(bool) + Send + Sync>;
 
 /// 1. `TurnFlow` (outer mutex in `embedded_server.rs`)
-/// 2. `compaction` (Arc<Mutex<FullCompaction>>)
-/// 3. `steer_buffer` (Arc<Mutex<SteerBuffer>>)
-/// 4. `memory` (Arc<Mutex<ContextMemory>>)
-/// 5. `deduper` (local Mutex<Deduper>)
+/// 2. `compaction` (`Arc<Mutex<FullCompaction>>`)
+/// 3. `steer_buffer` (`Arc<Mutex<SteerBuffer>>`)
+/// 4. `memory` (`Arc<Mutex<ContextMemory>>`)
+/// 5. `deduper` (local `Mutex<Deduper>`)
 ///
 /// All locks are held only for short synchronous critical sections,
 /// never across `.await` points.
@@ -433,6 +435,46 @@ pub struct TurnFlow {
     approval_wait_hook: Option<ApprovalWaitHook>,
 }
 
+/// Parameter object for `run_one_turn` — one argument instead of 9.
+pub struct RunOneTurnInputs<'a> {
+    pub prompt: Vec<ContentPart>,
+    pub origin: PromptOrigin,
+    pub memory: Arc<Mutex<ContextMemory>>,
+    pub tools: &'a ToolManager,
+    pub llm_resolver: Arc<dyn LlmResolver>,
+    pub cancel: &'a CancelToken,
+    pub validators: &'a mut ValidatorCache,
+    pub live_callback: Option<LiveEventCallback>,
+    pub with_skills: Option<Vec<crate::message::WithSkillsEntry>>,
+}
+
+/// Parameter object for `run_one_turn_inner` — one argument instead of 9.
+struct RunOneTurnInnerInputs<'a> {
+    pub prompt: Option<Vec<ContentPart>>,
+    pub origin: PromptOrigin,
+    pub memory: Arc<Mutex<ContextMemory>>,
+    pub tools: &'a ToolManager,
+    pub llm_resolver: Arc<dyn LlmResolver>,
+    pub cancel: &'a CancelToken,
+    pub validators: &'a mut ValidatorCache,
+    pub live_callback: Option<LiveEventCallback>,
+    pub with_skills: Option<Option<Vec<crate::message::WithSkillsEntry>>>,
+}
+
+/// Parameter object for `run_step_loop` — one argument instead of 10.
+struct StepLoopInputs<'a> {
+    pub turn_id: u64,
+    pub memory: Arc<Mutex<ContextMemory>>,
+    pub tools: &'a ToolManager,
+    pub llm_resolver: Arc<dyn LlmResolver>,
+    pub cancel: &'a CancelToken,
+    pub validators: &'a mut ValidatorCache,
+    pub live_callback: Option<&'a LiveEventCallback>,
+    pub cache_root_id: Option<String>,
+    pub wait_registry: Arc<WaitRegistry>,
+    pub turn_origin: crate::permission::TurnOriginContext,
+}
+
 impl TurnFlow {
     /// Create a new `TurnFlow` with the given configuration.
     pub fn new(config: TurnFlowConfig) -> Self {
@@ -666,7 +708,7 @@ impl TurnFlow {
     }
 
     /// Set the `by_model` key the usage sink records under — the agent's
-    /// configured model ALIAS (TS parity, N4; see [`Self::usage_model_key`]).
+    /// configured model ALIAS (TS parity, N4; see `Self::usage_model_key`).
     /// Wire it alongside [`Self::set_usage_sink`] wherever the agent config
     /// is in scope; without it the fallback is `llm.model_name()`. Safe to
     /// call mid-turn through the shared handle (see
@@ -814,7 +856,7 @@ impl TurnFlow {
     }
 
     /// Wire the session-scoped turn-id allocator this flow draws from — the
-    /// handle [`SessionArtifacts::turn_id_counter`] hands out (see the
+    /// handle `SessionArtifacts::turn_id_counter` hands out (see the
     /// struct-level docs of [`crate::session::SessionArtifacts`]). Every
     /// creation point of a session's flows wires the same handle, so the
     /// session's `turn.ended` ids form ONE numeric namespace: a close →
@@ -1206,38 +1248,25 @@ impl TurnFlow {
     /// Appends the user message, runs the step loop (with hooks), and returns
     /// the turn result. The LLM provider is resolved through `llm_resolver`
     /// at every loop step, so a mid-turn model switch applies on the next
-    /// LLM call (see [`crate::loop_engine::run_turn`]).
+    /// LLM call (see [`crate::loop_engine::run_turn()`]).
     ///
     /// `with_skills` is the ADR-006 admission stamp: the deduped activated
     /// skill list attached to THIS user prompt's in-memory `ContextMessage`
     /// (product-record only — never projected to the model). `None` leaves
     /// the field absent, exactly like every non-inline turn.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn run_one_turn(
-        &mut self,
-        prompt: Vec<ContentPart>,
-        origin: PromptOrigin,
-        memory: Arc<Mutex<ContextMemory>>,
-        tools: &ToolManager,
-        llm_resolver: Arc<dyn LlmResolver>,
-        cancel: &CancelToken,
-        validators: &mut ValidatorCache,
-        live_callback: Option<LiveEventCallback>,
-        with_skills: Option<Vec<crate::message::WithSkillsEntry>>,
-    ) -> EngineResult<TurnEndResult> {
-        self.run_one_turn_inner(
-            Some(prompt),
-            origin,
-            memory,
-            tools,
-            llm_resolver,
-            cancel,
-            validators,
-            live_callback,
-            // `Some` tri-state only *inside* `run_one_turn_inner`; here the
-            // caller picked the append shape, so `None` means "no stamp".
-            Some(with_skills),
-        )
+    pub async fn run_one_turn(&mut self, inputs: RunOneTurnInputs<'_>) -> EngineResult<TurnEndResult> {
+        let RunOneTurnInputs { prompt, origin, memory, tools, llm_resolver, cancel, validators, live_callback, with_skills } = inputs;
+        self.run_one_turn_inner(RunOneTurnInnerInputs {
+        prompt: Some(prompt),
+        origin,
+        memory,
+        tools,
+        llm_resolver,
+        cancel,
+        validators,
+        live_callback,
+        with_skills: Some(with_skills), // `Some` tri-state only inside run_one_turn_inner; here the caller picked the append shape, so `None` means "no stamp"
+    })
         .await
     }
 
@@ -1255,22 +1284,17 @@ impl TurnFlow {
         validators: &mut ValidatorCache,
         live_callback: Option<LiveEventCallback>,
     ) -> EngineResult<TurnEndResult> {
-        self.run_one_turn_inner(
-            None,
-            // Unused when no prompt rides along (the UserPromptSubmit hook
-            // only fires for `User` origins and no message is appended);
-            // SystemTrigger mirrors the subagent spawn face.
-            PromptOrigin::SystemTrigger,
-            memory,
-            tools,
-            llm_resolver,
-            cancel,
-            validators,
-            live_callback,
-            // Retry shape: no new user message to stamp — the last message
-            // already carries (or lacks) its admission stamp.
-            None,
-        )
+        self.run_one_turn_inner(RunOneTurnInnerInputs {
+        prompt: None,
+        origin: PromptOrigin::SystemTrigger, // unused when no prompt rides along (UserPromptSubmit only fires for `User` origins); SystemTrigger mirrors the subagent spawn face
+        memory,
+        tools,
+        llm_resolver,
+        cancel,
+        validators,
+        live_callback,
+        with_skills: None, // retry shape: no new user message to stamp — the last message already carries (or lacks) its admission stamp
+    })
         .await
     }
 
@@ -1280,19 +1304,8 @@ impl TurnFlow {
     /// is identical. `with_skills` is tri-state: the outer `Option` is
     /// `None` exactly when `prompt` is `None` (retry — nothing to stamp);
     /// when the prompt rides along, it is the ADR-006 stamp itself.
-    #[allow(clippy::too_many_arguments)]
-    async fn run_one_turn_inner(
-        &mut self,
-        prompt: Option<Vec<ContentPart>>,
-        origin: PromptOrigin,
-        memory: Arc<Mutex<ContextMemory>>,
-        tools: &ToolManager,
-        llm_resolver: Arc<dyn LlmResolver>,
-        cancel: &CancelToken,
-        validators: &mut ValidatorCache,
-        live_callback: Option<LiveEventCallback>,
-        with_skills: Option<Option<Vec<crate::message::WithSkillsEntry>>>,
-    ) -> EngineResult<TurnEndResult> {
+    async fn run_one_turn_inner(&mut self, inputs: RunOneTurnInnerInputs<'_>) -> EngineResult<TurnEndResult> {
+        let RunOneTurnInnerInputs { prompt, origin, memory, tools, llm_resolver, cancel, validators, live_callback, with_skills } = inputs;
         // Buffer phase (TS parity: `promptService.startNext` defers while a
         // full compaction is in flight): wait for any in-flight manual
         // compaction to settle before the turn appends its prompt. The
@@ -1579,18 +1592,18 @@ impl TurnFlow {
 
         // Run step loop.
         let result = self
-            .run_step_loop(
-                turn_id,
-                memory.clone(),
-                tools,
-                llm_resolver,
-                cancel,
-                validators,
-                live_ref,
-                self.cache_root_id.clone(),
-                wait_registry,
-                turn_origin,
-            )
+            .run_step_loop(StepLoopInputs {
+        turn_id,
+        memory: memory.clone(),
+        tools,
+        llm_resolver,
+        cancel,
+        validators,
+        live_callback: live_ref,
+        cache_root_id: self.cache_root_id.clone(),
+        wait_registry,
+        turn_origin,
+    })
             .await;
 
         let duration_ms = started_at.elapsed().as_millis() as u64;
@@ -1836,20 +1849,8 @@ impl TurnFlow {
     /// This handles overflow recovery: if `run_turn` returns a
     /// `ContextOverflow` error, the compaction orchestrator learns the max
     /// context and the loop retries.
-    #[allow(clippy::too_many_arguments)]
-    async fn run_step_loop(
-        &mut self,
-        turn_id: u64,
-        memory: Arc<Mutex<ContextMemory>>,
-        tools: &ToolManager,
-        llm_resolver: Arc<dyn LlmResolver>,
-        cancel: &CancelToken,
-        validators: &mut ValidatorCache,
-        live_callback: Option<&LiveEventCallback>,
-        cache_root_id: Option<String>,
-        wait_registry: Arc<WaitRegistry>,
-        turn_origin: crate::permission::TurnOriginContext,
-    ) -> EngineResult<TurnResult> {
+    async fn run_step_loop(&mut self, inputs: StepLoopInputs<'_>) -> EngineResult<TurnResult> {
+        let StepLoopInputs { turn_id, memory, tools, llm_resolver, cancel, validators, live_callback, cache_root_id, wait_registry, turn_origin } = inputs;
         let deduper = Arc::new(Mutex::new(ToolCallDeduplicator::new()));
 
         // Resolve ONCE for the turn-level reads: the capability-gap
@@ -2201,25 +2202,24 @@ impl TurnFlow {
                 ..TurnFlowHooksConfig::default()
             };
 
-            let turn_flow_hooks = TurnFlowHooks::new(
-                memory.clone(),
-                self.compaction.clone(),
-                self.steer_buffer.clone(),
-                deduper.clone(),
-                injection.clone(),
-                cancel.clone(),
-                hooks_config,
-                llm.clone(),
-                self.permission_manager.clone(),
-                self.goal_manager.clone(),
-                self.telemetry.clone(),
-                self.reverse_rpc_callback.clone(),
-                self.tool_result_truncator.clone(),
-                self.task_manager.clone(),
-                self.event_bus.clone(),
-                Arc::clone(&self.activity),
-                Some(Arc::clone(&wait_registry)),
-            );
+            let turn_flow_hooks = TurnFlowHooks::new(TurnFlowHooksParts {
+        memory: memory.clone(),
+        compaction: self.compaction.clone(),
+        steer_buffer: self.steer_buffer.clone(),
+        deduper: deduper.clone(),
+        injection: injection.clone(),
+        config: hooks_config,
+        llm: llm.clone(),
+        permission_manager: self.permission_manager.clone(),
+        goal_manager: self.goal_manager.clone(),
+        telemetry: self.telemetry.clone(),
+        reverse_rpc_callback: self.reverse_rpc_callback.clone(),
+        tool_result_truncator: self.tool_result_truncator.clone(),
+        task_manager: self.task_manager.clone(),
+        event_bus: self.event_bus.clone(),
+        activity: Arc::clone(&self.activity),
+        wait_registry: Some(Arc::clone(&wait_registry)),
+    });
 
             let external_bridge = self.external_hooks.as_ref().map(|engine| {
                 ExternalHooksBridge::new(Arc::clone(engine), self.external_hook_env.clone())
@@ -2244,19 +2244,19 @@ impl TurnFlow {
             // Nested = set semantics (both present; any Advancing member
             // resets the watchdog's classic window).
             let _in_step_guard = wait_registry.enter(WaitKind::InStep, WaitSubject::None);
-            let result = crate::loop_engine::run_turn(
-                config,
-                llm_resolver.as_ref(),
-                &hooks,
-                tools,
-                validators,
-                memory.clone(),
-                cancel,
-                &message_builders,
-                live_callback,
-                record_step_usage.as_ref(),
-                self.wire_recorder.as_deref(),
-            )
+            let result = crate::loop_engine::run_turn(RunTurnInputs {
+        config,
+        llm_resolver: llm_resolver.as_ref(),
+        hooks: &hooks,
+        tools,
+        validators,
+        memory: memory.clone(),
+        cancel,
+        message_builders: &message_builders,
+        live_callback,
+        record_step_usage: record_step_usage.as_ref(),
+        wire_recorder: self.wire_recorder.as_deref(),
+    })
             .await;
 
             match result {

@@ -34,7 +34,7 @@ pub struct PkcePair {
 /// bytes, base64url-encoded without padding.
 pub fn random_url_safe_string() -> OAuthResult<String> {
     let mut bytes = vec![0u8; RANDOM_BYTES];
-    getrandom::getrandom(&mut bytes).map_err(|error| OAuthError::Pkce(error.to_string()))?;
+    getrandom::fill(&mut bytes).map_err(|error| OAuthError::Pkce(error.to_string()))?;
     Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
 

@@ -1,14 +1,14 @@
-//! [`OpenAIResponsesLlm`] — a [`Llm`](mirri_core::Llm) adapter over the
+//! [`OpenAIResponsesLlm`] — a [`Llm`] adapter over the
 //! OpenAI Responses API (`/v1/responses`).
 //!
 //! The adapter owns the wire-format translation between the engine's
 //! canonical [`Message`]/[`ToolDefinition`] shapes and the Responses API's
 //! `input` array of typed items (`message`, `function_call`,
 //! `function_call_output`, `reasoning`).
-//! [`OpenAIResponsesProvider`](mirri_kosong::OpenAIResponsesProvider) owns the
-//! transport and SSE parsing; [`OpenAIResponsesDispatcher`] normalizes the
-//! streamed SSE events into [`StreamEvent`]s that the shared
-//! [`spawn_provider_chat`] pump forwards as [`LlmEvent`]s.
+//! [`OpenAIResponsesProvider`] owns the
+//! transport and SSE parsing; [`OpenAIResponsesDispatcher`](mirri_kosong::openai_responses::OpenAIResponsesDispatcher) normalizes the
+//! streamed SSE events into [`StreamEvent`](mirri_kosong::provider::StreamEvent)s that the shared
+//! `spawn_provider_chat` pump forwards as [`LlmEvent`](mirri_core::llm::LlmEvent)s.
 
 use std::sync::Arc;
 

@@ -12,7 +12,7 @@
 //! and drains them through
 //! [`SessionShutdown`](crate::session::shutdown::SessionShutdown) when the
 //! session closes. The same lifecycle owns the session's **turn-id
-//! allocator** ([`Self::turn_id_counter`]): seeded from the replayed wire
+//! allocator** (`Self::turn_id_counter`): seeded from the replayed wire
 //! log's maximum at resume, handed to every turn flow the session creates,
 //! and discarded with the artifacts at close — a fresh counter never
 //! inherits a dead session's numbering.
@@ -32,7 +32,7 @@ use crate::reverse_rpc::ReverseRpcCallback;
 /// each consumer (RPC handler, WebSocket stream, test harness) that needs to
 /// publish events or respond to gate requests for that session.
 pub struct SessionArtifacts {
-    /// The session's broadcast channel for [`SessionEvent`]s.
+    /// The session's broadcast channel for [`SessionEvent`](crate::session::events::SessionEvent)s.
     pub event_bus: Arc<EventBus>,
     /// The session's tool-approval gate. External responders resolve pending
     /// requests through [`ApprovalGate::resolve`] with the `request_id`

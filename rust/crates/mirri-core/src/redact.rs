@@ -62,7 +62,7 @@ fn is_redacted_key(key: &str) -> bool {
 
 /// Recursively redact sensitive values in a JSON value.
 ///
-/// Walks objects and arrays; any key matching [`REDACTED_KEY_PATTERNS`]
+/// Walks objects and arrays; any key matching `REDACTED_KEY_PATTERNS`
 /// has its value replaced with `"[REDACTED]"`. Includes depth and
 /// cycle protection.
 pub fn redact_json(value: &Value) -> Value {

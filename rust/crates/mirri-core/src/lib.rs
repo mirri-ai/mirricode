@@ -23,7 +23,7 @@
 //!   (`TaskPersistence`).
 //! - [`skill`] — workspace-scoped `SKILL.md` discovery (`SkillCatalog`).
 //! - [`flags`] — env-driven feature flags (`FlagRegistry`).
-//! - [`todo`] — session-scoped todo list service (`TodoList`).
+//! - [`todo`](mod@todo) — session-scoped todo list service (`TodoList`).
 //! - [`goal`] — session-scoped goal tracking (`GoalManager`).
 //! - [`plan`] — session-scoped plan-mode management (`PlanManager`).
 //! - [`profile`] — agent profiles (`AgentProfile`, `ProfileManager`).

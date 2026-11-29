@@ -31,7 +31,7 @@ const RAW_CALL = '    let mut cmd = CommandBuilder::new(program);';
 
 test('should pass when a whitelisted file carries the marker next to the raw call', () => {
   const { status } = runGate({
-    'rust/crates/mirri-os/src/pty.rs': `fn open_pty() {\n${MARKER_COMMENT}\n${RAW_CALL}\n}\n`,
+    'rust/crates/mirri-os/src/pty/unix.rs': `fn open_pty() {\n${MARKER_COMMENT}\n${RAW_CALL}\n}\n`,
   });
   assert.equal(status, 0);
 });
@@ -39,14 +39,14 @@ test('should pass when a whitelisted file carries the marker next to the raw cal
 test('should pass when line numbers above the exempted call drift', () => {
   const filler = 'fn pad() {}\n'.repeat(50);
   const { status } = runGate({
-    'rust/crates/mirri-os/src/pty.rs': `${filler}fn open_pty() {\n${MARKER_COMMENT}\n${RAW_CALL}\n}\n`,
+    'rust/crates/mirri-os/src/pty/unix.rs': `${filler}fn open_pty() {\n${MARKER_COMMENT}\n${RAW_CALL}\n}\n`,
   });
   assert.equal(status, 0);
 });
 
 test('should fail when the marker sits farther than 3 lines from the raw call', () => {
   const { status, stderr } = runGate({
-    'rust/crates/mirri-os/src/pty.rs':
+    'rust/crates/mirri-os/src/pty/unix.rs':
       'fn open_pty() {\n    // (check-spawn-usage whitelist)\n\n\n\n' + `${RAW_CALL}\n}\n`,
   });
   assert.equal(status, 1);
@@ -77,7 +77,7 @@ test('should pass for any raw spawn inside a whole-file whitelisted file', () =>
 
 test('should fail when a whitelisted file has a second raw call without the marker', () => {
   const { status, stderr } = runGate({
-    'rust/crates/mirri-os/src/pty.rs':
+    'rust/crates/mirri-os/src/pty/unix.rs':
       `fn open_pty() {\n${MARKER_COMMENT}\n${RAW_CALL}\n}\nfn helper() {\n${RAW_CALL}\n}\n`,
   });
   assert.equal(status, 1);

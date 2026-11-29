@@ -2,6 +2,8 @@
 name = "mirri-mcp"
 edition.workspace = true
 version.workspace = true
+# 内部 crate：从不发布（check-dep-versions 门禁要求）
+publish = false
 license.workspace = true
 
 [dependencies]
@@ -16,10 +18,13 @@ reqwest = { workspace = true }
 tokio-util = { workspace = true }
 futures = { workspace = true }
 sha2 = { workspace = true }
-base64 = "0.22"
-getrandom = "0.2"
+base64 = { workspace = true }
+getrandom = { workspace = true }
 url = "2"
 
 [dev-dependencies]
 mirri-test-support = { path = "../mirri-test-support" }
 tempfile = "3"
+
+[lints]
+workspace = true

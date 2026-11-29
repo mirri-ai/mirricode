@@ -10,7 +10,7 @@
 /// Each variant carries enough context for the caller to decide whether to
 /// retry, surface to the user, or treat the condition as terminal.
 ///
-/// Not `Clone`: the `OAuth` variant carries the original [`OAuthError`], whose
+/// Not `Clone`: the `OAuth` variant carries the original [`OAuthError`](crate::oauth::error::OAuthError), whose
 /// `Http`/`Io` sub-variants hold non-`Clone` sources (`#[from]`) to preserve
 /// error chains.
 #[derive(Debug, thiserror::Error)]
@@ -89,20 +89,6 @@ pub enum McpError {
 pub type McpResult<T> = Result<T, McpError>;
 
 impl McpError {
-    /// Convert a generic `std::io::Error` into the most specific `McpError`.
-    ///
-    /// Timeout classifications are left to the caller — `io::Error` does not
-    /// carry enough metadata to distinguish a timeout from a broken pipe
-    /// reliably, so we classify everything as `Transport` unless the kind is
-    /// `TimedOut`.
-    #[allow(dead_code)]
-    pub(crate) fn from_io(error: std::io::Error) -> Self {
-        if error.kind() == std::io::ErrorKind::TimedOut {
-            McpError::Timeout
-        } else {
-            McpError::Transport(error.to_string())
-        }
-    }
 
     /// Convert a `reqwest::Error` into the most specific `McpError`.
     ///

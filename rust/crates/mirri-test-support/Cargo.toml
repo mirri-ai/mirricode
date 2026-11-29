@@ -8,3 +8,6 @@ publish = false
 [dependencies]
 tempfile = "3"
 tokio = { workspace = true }
+
+[lints]
+workspace = true

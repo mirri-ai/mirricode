@@ -355,7 +355,7 @@ impl BlobLedger {
     /// itself).
     ///
     /// The reference hook is process-wide and optional (see
-    /// [`set_reference_hook`]): when the retention domain is assembled,
+    /// `set_reference_hook`): when the retention domain is assembled,
     /// the embedded layer parks a hook here so every blob write the
     /// engine performs resets the shared ledger's anchor — closing the
     /// in-process TOCTOU window (a zeroed hash re-referenced by a NEW

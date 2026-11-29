@@ -197,7 +197,7 @@ impl WorkspacePaths {
     /// 2. A *relative* path whose lexical normalization lands outside every
     ///    base is a [`PathClassification::Escape`]: a relative path can
     ///    never declare outside intent, so there is nothing to authorize.
-    /// 3. [`canonicalize_allow_missing`] failure (unreadable symlink, no
+    /// 3. `canonicalize_allow_missing` failure (unreadable symlink, no
     ///    existing ancestor) is a [`PathClassification::Escape`] carrying
     ///    the resolution error as its reason.
     /// 4. The canonical path inside any base (root or an additional dir) is

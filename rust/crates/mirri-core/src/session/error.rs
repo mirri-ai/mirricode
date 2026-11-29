@@ -65,11 +65,11 @@ pub enum SessionError {
 pub type SessionResult<T> = Result<T, SessionError>;
 
 impl SessionError {
-    /// Map each variant to a domain [`ErrorCode`] for the wire response.
+    /// Map each variant to a domain [`ErrorCode`](crate::error::ErrorCode) for the wire response.
     ///
     /// Only variants with clear TS counterparts get domain-specific codes;
     /// infrastructure failures (I/O, JSON, wire-log, state-file, snapshot,
-    /// agent-already-exists) collapse to [`ErrorCode::Internal`].
+    /// agent-already-exists) collapse to `ErrorCode::Internal`.
     pub fn code(&self) -> crate::error::ErrorCode {
         use crate::error::ErrorCode;
         match self {

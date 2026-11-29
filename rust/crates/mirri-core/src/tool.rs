@@ -212,7 +212,7 @@ pub enum ToolInputDisplay {
     /// many-field payload does not inflate every other display variant.
     ScheduledTaskCreate(Box<ScheduledTaskCreateDisplay>),
     /// A fallback shape for tools with nothing richer to show. The summary
-    /// is [`NonEmptyString`] (ADR-012 decision 2): `describe_action` returns
+    /// is [`NonEmptyString`](crate::session::approval_payload::NonEmptyString) (ADR-012 decision 2): `describe_action` returns
     /// it verbatim, and it is also the approval's `action` text — a blank
     /// summary would be an approval with no content.
     Generic {
@@ -224,7 +224,7 @@ impl ToolInputDisplay {
     /// Semantic action text (verb + object) for approval requests — the
     /// user-readable answer to "what is being approved" (SDR-008).
     /// `tool_name` is the fallback object for shapes that carry none.
-    /// The return value is a [`NonEmptyString`]: every arm produces a
+    /// The return value is a [`NonEmptyString`](crate::session::approval_payload::NonEmptyString): every arm produces a
     /// literal-prefixed text or the display's own non-empty field, so the
     /// approval content guarantee is carried by the type instead of being
     /// re-checked at the construction site (ADR-012 decision 2).
@@ -557,7 +557,7 @@ impl From<&dyn Tool> for ToolDefinition {
 /// reverse RPC.
 ///
 /// When the LLM calls this tool, the engine sends a `tool.call` reverse-RPC
-/// to the client (through [`ReverseRpcCallback`]). The client executes the
+/// to the client (through [`ReverseRpcCallback`](crate::reverse_rpc::ReverseRpcCallback)). The client executes the
 /// tool and returns the result as a JSON value.
 ///
 /// Created by `agent.registerTool` and removed by `agent.unregisterTool`.

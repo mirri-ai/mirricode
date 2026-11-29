@@ -304,7 +304,7 @@ pub struct SubagentHandle {
     /// [`ActivityTracker`](crate::turn_flow::ActivityTracker), whose
     /// observation points (LLM steps, tool calls) fire while the completion
     /// future is in flight. Set by hosts that run real engine turns
-    /// ([`SessionSubagentHost`](host::SessionSubagentHost)); `None` for
+    /// ([`SessionSubagentHost`]); `None` for
     /// synthetic / test handles. The tool layer polls it to forward real
     /// activity into the tracked task's liveness window (activity-as-
     /// liveness), so a live subagent never reads as stale.
