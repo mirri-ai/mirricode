@@ -1523,5 +1523,5 @@ Guidelines:
 
 ### SDR-010（2026-11-29）：拆段引号感知与受保护路径拼写收敛（随 path-guard 批次 A）
 
-- §2.1 Bash：命令判别为引号/转义/here-doc 感知的文本级匹配（引号内文本不产生独立命令段）；受保护目录判定覆盖 Windows 等价拼写与云重定向规范形，Windows 增系统类目（UAC 对应性待 Windows 环境实证）。
+- §2.1 Bash：命令判别为引号/转义/here-doc 感知的文本级匹配（引号内文本不产生独立命令段）；受保护目录判定覆盖 Windows 等价拼写与云重定向规范形，Windows 增系统类目（UAC 对应性待 Windows 环境实证）；系统类目扫描不做平台裁剪——Windows 拼写的命令文本在任何平台都触发类目询问（macOS/Linux 上属保守多问，方向是问而不放行），授权目标为折叠类目形（如 `c:/windows/system32`），非平台原生拼写。
 - §0.5 路径守卫："不解析符号链接"表述以 [path-guard-design.md](tools/path-guard-design.md) US-PG3 裁决为准（批次 B 收敛）。

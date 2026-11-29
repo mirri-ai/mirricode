@@ -1122,8 +1122,10 @@ fn folded_home_anchor<'a>(folded_home: &'a str, folded_path: &str) -> &'a str {
 /// String-level scan for Windows protected system categories: every
 /// quote-aware shell token is folded and matched against the
 /// wildcard-drive prefixes. Returns `(expanded token, category)` — the
-/// matched token as the touched target and the folded category as the
-/// grant-target shape.
+/// matched token as the touched target and the folded category form
+/// (e.g. `c:/windows/system32`) as the grant target. The fold is pure
+/// string work: nothing is mapped to any platform spelling, and the
+/// grant records this folded form itself.
 fn protected_system_hit_in_text(command: &str) -> Option<(PathBuf, PathBuf)> {
     use super::command_facet::shell_tokens;
     // Quote-aware tokenization: a spaced category (`Program Files`) is a

@@ -87,9 +87,12 @@ enum Scan {
 
 /// Split `command` into raw segments. Separators (`&&`, `||`, `|`, `|&`,
 /// `;`, lone `&`, newline) split only in the Normal state; single/double
-/// quotes suppress splitting and escapes; a here-doc body (`<<`/`<<-`
-/// marker, delimiter line terminated) is skipped whole and never splits.
-/// A segment whose quote or here-doc is never terminated is `suspect`.
+/// quotes suppress splitting and escapes; a word-initial `#` comment runs
+/// to end of line and is syntactically inert. A here-doc (`<<`/`<<-`
+/// marker) flushes its marker line at the line's newline and skips the
+/// body whole (up to the delimiter line) — the body never splits and stays
+/// invisible to segment judgments. A segment whose quote is never closed,
+/// or the marker line of an unterminated here-doc, is `suspect`.
 fn split_raw(command: &str) -> Vec<RawSegment<'_>> {
     let bytes = command.as_bytes();
     let mut parts: Vec<RawSegment<'_>> = Vec::new();
@@ -140,12 +143,26 @@ fn split_raw(command: &str) -> Vec<RawSegment<'_>> {
                 } else if c == b'"' {
                     state = Scan::Double;
                     i += 1;
+                } else if c == b'#'
+                    && (i == 0
+                        || bytes[i - 1].is_ascii_whitespace()
+                        || matches!(bytes[i - 1], b';' | b'|' | b'&' | b'('))
+                {
+                    // Word-initial `#` starts a comment: skip to end of
+                    // line. Comment text never acts as syntax — separators
+                    // and here-doc markers inside it are inert (US-PG1).
+                    while i < bytes.len() && bytes[i] != b'\n' {
+                        i += 1;
+                    }
                 } else if c == b'<'
                     && bytes.get(i + 1) == Some(&b'<')
                     && bytes.get(i + 2) != Some(&b'<')
+                    && (i == 0 || bytes[i - 1] != b'<')
                 {
                     // Here-doc marker: parse the delimiter word, skipping
-                    // whitespace after the marker (`cat << EOF`).
+                    // whitespace after the marker (`cat << EOF`). The
+                    // previous-byte guard keeps `<<<` here-strings from
+                    // arming at the middle `<`.
                     let mut j = i + 2;
                     let mut strip = false;
                     if bytes.get(j) == Some(&b'-') {
@@ -179,12 +196,13 @@ fn split_raw(command: &str) -> Vec<RawSegment<'_>> {
                     }
                     i = j;
                 } else if c == b'\n' && heredoc.is_some() {
-                    // The body starts on the next line; swallow until the
-                    // delimiter line. The marker's own line still splits
-                    // normally before this point.
+                    // The marker line's newline is a real separator: the
+                    // marker line flushes as its own segment here. The body
+                    // runs from the next line to the delimiter line and is
+                    // swallowed whole (PG-ADR-2 — invisible to segment
+                    // judgments).
                     let delim = heredoc.take().unwrap();
-                    let body_start = i + 1;
-                    let mut k = body_start;
+                    let mut k = i + 1;
                     let mut consumed_end = None;
                     while k <= bytes.len() {
                         let line_end = command[k..]
@@ -205,10 +223,21 @@ fn split_raw(command: &str) -> Vec<RawSegment<'_>> {
                         k = line_end + 1;
                     }
                     match consumed_end {
-                        Some(end) => i = end + 1,
+                        Some(end) => {
+                            // Body + delimiter line swallowed; the next
+                            // segment starts past the delimiter line.
+                            flush!(i);
+                            i = end + 1;
+                            start = i;
+                        }
                         None => {
-                            suspect = true; // unterminated here-doc
+                            // Unterminated here-doc: unresolvable shape —
+                            // the marker line segment is suspect and never
+                            // matches.
+                            suspect = true;
+                            flush!(i);
                             i = bytes.len();
+                            start = bytes.len();
                         }
                     }
                 } else {
@@ -357,9 +386,11 @@ pub fn command_matches_pattern(command: &str, pattern: &str) -> bool {
         })
 }
 
-/// Quote-aware whitespace tokenization with outer quotes stripped.
-/// An unterminated quote keeps the remainder as one token (conservative:
-/// the caller's metacharacter screen still declines expansions).
+/// Quote-aware whitespace tokenization: every quote delimiter is
+/// stripped and adjacent quoted groups join into one token (`a"b"c` →
+/// `abc`, `"x y""z"` → `x yz`). An unterminated quote keeps the remainder
+/// as one token (conservative: the caller's metacharacter screen still
+/// declines expansions).
 pub(crate) fn shell_tokens(segment: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut cur = String::new();
@@ -729,6 +760,83 @@ mod tests {
         let segments = split_command_segments(cmd);
         assert_eq!(segments.len(), 1, "segments: {segments:?}");
         assert!(matches!(segments[0], CommandSegment::Resolved(_)));
+    }
+
+    /// Given a here-doc followed by a real command, When the command is
+    /// split, Then the marker line and the following command are separate
+    /// segments and an allow pattern for the head does not cover the tail
+    /// (US-PG1 — the here-doc swallow must never merge the commands after
+    /// the terminator line into the marker's segment).
+    #[test]
+    fn should_split_a_heredoc_marker_line_from_the_following_commands_when_segmenting() {
+        let cmd = "cat <<EOF > cfg\nkey=1\nEOF\nrm -rf .\n";
+        let segments = split_command_segments(cmd);
+        assert_eq!(segments.len(), 2, "segments: {segments:?}");
+        assert!(
+            !command_matches_pattern(cmd, "cat *"),
+            "the head's allow pattern must not cover the command after the here-doc"
+        );
+    }
+
+    /// Given a here-doc whose body carries dangerous-looking text, When the
+    /// command is split, Then the body text appears in no segment — the
+    /// here-doc body is invisible to segment-level judgments (PG-ADR-2).
+    #[test]
+    fn should_keep_a_heredoc_body_out_of_every_segment_when_segmenting() {
+        let cmd = "cat <<EOF\nrm -rf /\nEOF\n";
+        let segments = split_command_segments(cmd);
+        assert!(!segments.is_empty(), "the marker line is a segment");
+        for segment in &segments {
+            if let CommandSegment::Resolved(text) = segment {
+                assert!(!text.contains("rm -rf"), "body leaked into {text:?}");
+            }
+        }
+    }
+
+    /// Given a closing quote immediately followed by a separator, When the
+    /// command is split, Then each side is its own segment (US-PG1 — pins
+    /// the quote-then-separator boundary from merging into one segment and
+    /// silently allowing the tail).
+    #[test]
+    fn should_split_after_a_closing_quote_at_a_separator_when_segmenting() {
+        let segments = split_command_segments(r#"echo "a"; rm -rf /"#);
+        assert_eq!(
+            segments,
+            vec![
+                CommandSegment::Resolved(r#"echo "a""#.into()),
+                CommandSegment::Resolved("rm -rf /".into())
+            ]
+        );
+    }
+
+    /// Given a `#` comment carrying a here-doc marker, When the command is
+    /// split, Then the comment arms nothing and the following real commands
+    /// stay their own segments (US-PG1).
+    #[test]
+    fn should_not_arm_a_heredoc_from_a_comment_when_segmenting() {
+        let cmd = "git add -A # note <<X\nrm -rf .\nX\n";
+        let segments = split_command_segments(cmd);
+        assert_eq!(segments.len(), 3, "segments: {segments:?}");
+        assert!(
+            segments.contains(&CommandSegment::Resolved("rm -rf .".into())),
+            "the rm line must be its own segment: {segments:?}"
+        );
+        assert!(!command_matches_pattern(cmd, "git add *"));
+    }
+
+    /// Given a `<<<` here-string, When the command is split, Then the `<<<`
+    /// never arms a here-doc and the following real commands stay their own
+    /// segments (US-PG1).
+    #[test]
+    fn should_not_arm_a_heredoc_from_a_here_string_when_segmenting() {
+        let cmd = "cat <<<y\nrm -rf .\ny\n";
+        let segments = split_command_segments(cmd);
+        assert_eq!(segments.len(), 3, "segments: {segments:?}");
+        assert!(
+            segments.contains(&CommandSegment::Resolved("rm -rf .".into())),
+            "the rm line must be its own segment: {segments:?}"
+        );
+        assert!(!command_matches_pattern(cmd, "cat *"));
     }
 
     /// Given a here-doc whose marker is space-separated from its delimiter
