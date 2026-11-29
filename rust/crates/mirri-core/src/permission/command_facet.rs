@@ -8,8 +8,10 @@
 //! Pattern semantics are [`globset`] semantics, identical to the tool-name
 //! matching in `rule_match.rs` (`*` crosses `/`, no negation support).
 //!
-//! Segmentation is deliberately shallow: no quote state machine and no
-//! command-substitution parsing. A segment that contains a substitution is
+//! Segmentation is quote-aware but deliberately shallow: a small quote/escape
+//! state machine with here-doc body skipping, no command-substitution
+//! parsing. A segment that contains a substitution or carries an
+//! unresolvable shape (unclosed quote, unterminated here-doc) is
 //! [`CommandSegment::Unparsed`] and conservatively never matches (the call
 //! falls through to an ask, it is never denied by this module).
 
@@ -66,51 +68,202 @@ fn normalize_whitespace(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Split into raw (untrimmed) segment texts. Two-character operators are
-/// consumed before the single-character `|`, so `a || b` yields two segments.
-fn split_raw(command: &str) -> Vec<&str> {
+/// One piece of a command produced by the quote-aware splitter (PG-ADR-1).
+pub(crate) struct RawSegment<'a> {
+    /// The segment text as written.
+    pub(crate) text: &'a str,
+    /// The segment carries a shape the matcher cannot reason about (an
+    /// unclosed quote, an unterminated here-doc): never matches any rule,
+    /// falls through to an ask.
+    pub(crate) suspect: bool,
+}
+
+#[derive(PartialEq)]
+enum Scan {
+    Normal,
+    Single,
+    Double,
+}
+
+/// Split `command` into raw segments. Separators (`&&`, `||`, `|`, `|&`,
+/// `;`, lone `&`, newline) split only in the Normal state; single/double
+/// quotes suppress splitting and escapes; a here-doc body (`<<`/`<<-`
+/// marker, delimiter line terminated) is skipped whole and never splits.
+/// A segment whose quote or here-doc is never terminated is `suspect`.
+fn split_raw(command: &str) -> Vec<RawSegment<'_>> {
     let bytes = command.as_bytes();
-    let mut parts = Vec::new();
-    let mut start = 0;
-    let mut i = 0;
-    while i < bytes.len() {
-        let prev = if i > 0 { bytes[i - 1] } else { b' ' };
-        let next = bytes.get(i + 1).copied();
-        let op_len = match bytes[i] {
-            b'&' if next == Some(b'&') => 2,
-            // Redirect forms `>&`, `<&`, `&>` are not separators.
-            b'&' if matches!(prev, b'>' | b'<') || next == Some(b'>') => 0,
-            // A lone `&` backgrounds the head; the tail is a separate command.
-            b'&' => 1,
-            b'|' if matches!(next, Some(b'|') | Some(b'&')) => 2, // `||`, `|&`
-            b'|' | b';' | b'\n' => 1,
-            _ => 0,
+    let mut parts: Vec<RawSegment<'_>> = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut state = Scan::Normal;
+    let mut suspect = false;
+    // A `<<`-marker seen on the current line: the body starts after this
+    // line's newline and runs to the delimiter line.
+    let mut heredoc: Option<String> = None;
+    let mut heredoc_strip_tabs = false;
+
+    macro_rules! flush {
+        ($end:expr) => {
+            if $end > start {
+                parts.push(RawSegment {
+                    text: &command[start..$end],
+                    suspect,
+                });
+            }
+            suspect = false;
         };
-        if op_len == 0 {
-            i += 1;
-        } else {
-            parts.push(&command[start..i]);
-            i += op_len;
-            start = i;
+    }
+
+    while i < bytes.len() {
+        let c = bytes[i];
+        match state {
+            Scan::Single => {
+                if c == b'\'' {
+                    state = Scan::Normal;
+                }
+                i += 1;
+            }
+            Scan::Double => {
+                if c == b'\\' {
+                    i += 1; // escaped char is literal
+                } else if c == b'"' {
+                    state = Scan::Normal;
+                }
+                i += 1;
+            }
+            Scan::Normal => {
+                if c == b'\\' {
+                    i += 2; // escaped char never acts as separator/marker
+                } else if c == b'\'' {
+                    state = Scan::Single;
+                    i += 1;
+                } else if c == b'"' {
+                    state = Scan::Double;
+                    i += 1;
+                } else if c == b'<'
+                    && bytes.get(i + 1) == Some(&b'<')
+                    && bytes.get(i + 2) != Some(&b'<')
+                {
+                    // Here-doc marker: parse the delimiter word, skipping
+                    // whitespace after the marker (`cat << EOF`).
+                    let mut j = i + 2;
+                    let mut strip = false;
+                    if bytes.get(j) == Some(&b'-') {
+                        strip = true;
+                        j += 1;
+                    }
+                    while matches!(bytes.get(j), Some(b' ' | b'\t')) {
+                        j += 1;
+                    }
+                    let mut delim = String::new();
+                    let mut quote: Option<u8> = None;
+                    while j < bytes.len() {
+                        let d = bytes[j];
+                        if quote == Some(d) {
+                            quote = None;
+                        } else if quote.is_some() {
+                            delim.push(d as char);
+                        } else if d == b'\'' || d == b'"' {
+                            quote = Some(d);
+                        } else if d.is_ascii_whitespace() || matches!(d, b'>' | b'|' | b'&' | b';')
+                        {
+                            break;
+                        } else {
+                            delim.push(d as char);
+                        }
+                        j += 1;
+                    }
+                    if !delim.is_empty() {
+                        heredoc = Some(delim);
+                        heredoc_strip_tabs = strip;
+                    }
+                    i = j;
+                } else if c == b'\n' && heredoc.is_some() {
+                    // The body starts on the next line; swallow until the
+                    // delimiter line. The marker's own line still splits
+                    // normally before this point.
+                    let delim = heredoc.take().unwrap();
+                    let body_start = i + 1;
+                    let mut k = body_start;
+                    let mut consumed_end = None;
+                    while k <= bytes.len() {
+                        let line_end = command[k..]
+                            .find('\n')
+                            .map(|p| k + p)
+                            .unwrap_or(bytes.len());
+                        let mut line = &command[k..line_end];
+                        if heredoc_strip_tabs {
+                            line = line.trim_start_matches('\t');
+                        }
+                        if line == delim {
+                            consumed_end = Some(line_end);
+                            break;
+                        }
+                        if line_end == bytes.len() {
+                            break; // unterminated here-doc
+                        }
+                        k = line_end + 1;
+                    }
+                    match consumed_end {
+                        Some(end) => i = end + 1,
+                        None => {
+                            suspect = true; // unterminated here-doc
+                            i = bytes.len();
+                        }
+                    }
+                } else {
+                    // Separator handling (unchanged two-char lookahead).
+                    let prev = if i > 0 { bytes[i - 1] } else { b' ' };
+                    let next = bytes.get(i + 1).copied();
+                    let op_len = match c {
+                        b'&' if next == Some(b'&') => 2,
+                        b'&' if matches!(prev, b'>' | b'<') || next == Some(b'>') => 0,
+                        b'&' => 1,
+                        b'|' if matches!(next, Some(b'|') | Some(b'&')) => 2,
+                        b'|' | b';' | b'\n' => 1,
+                        _ => 0,
+                    };
+                    if op_len == 0 {
+                        i += 1;
+                    } else {
+                        flush!(i);
+                        i += op_len;
+                        start = i;
+                    }
+                }
+            }
         }
     }
-    parts.push(&command[start..]);
-    parts.into_iter().filter(|p| !p.trim().is_empty()).collect()
+    if state != Scan::Normal {
+        suspect = true; // unclosed quote
+    }
+    // Final flush: no reset of `suspect` after this (nothing scans further).
+    if bytes.len() > start {
+        parts.push(RawSegment {
+            text: &command[start..],
+            suspect,
+        });
+    }
+    parts
+        .into_iter()
+        .filter(|p| !p.text.trim().is_empty())
+        .collect()
 }
 
 fn has_substitution(segment: &str) -> bool {
     segment.contains('`') || ["$(", "${", "<(", ">("].iter().any(|p| segment.contains(p))
 }
 
-/// Split `command` into segments; empty segments are dropped.
+/// Split `command` into segments; suspect and substituted pieces are
+/// [`CommandSegment::Unparsed`] and never match.
 pub fn split_command_segments(command: &str) -> Vec<CommandSegment> {
     split_raw(command)
         .into_iter()
         .map(|raw| {
-            if has_substitution(raw) {
+            if raw.suspect || has_substitution(raw.text) {
                 CommandSegment::Unparsed
             } else {
-                CommandSegment::Resolved(normalize_whitespace(raw))
+                CommandSegment::Resolved(normalize_whitespace(raw.text))
             }
         })
         .collect()
@@ -123,7 +276,7 @@ pub fn split_command_segments(command: &str) -> Vec<CommandSegment> {
 /// destructive; `None` means "no certain danger signal" (NOT "safe").
 pub fn danger_reason(command: &str) -> Option<&'static str> {
     for raw in split_raw(command) {
-        let s = normalize_whitespace(raw);
+        let s = normalize_whitespace(raw.text);
         let s = s.as_str();
         if let Some(rest) = s.strip_prefix("sudo ")
             && !rest.trim().is_empty()
@@ -279,11 +432,12 @@ pub fn strip_resolved_dir_segments(command: &str, workspace: &WorkspacePaths) ->
     split_raw(command)
         .into_iter()
         .filter(|raw| {
-            has_substitution(raw)
-                || !extract_directory_switch(raw)
+            has_substitution(raw.text)
+                || raw.suspect
+                || !extract_directory_switch(raw.text)
                     .is_some_and(|target| is_static_workspace_dir(&target, workspace))
         })
-        .map(normalize_whitespace)
+        .map(|raw| normalize_whitespace(raw.text))
         .collect::<Vec<_>>()
         .join(" && ")
 }
@@ -507,5 +661,74 @@ mod tests {
             "cd /etc && git status"
         );
         assert_eq!(strip_resolved_dir_segments("cd ~ && ls", &ws), "cd ~ && ls");
+    }
+
+    /// Given a command whose quoted text contains separators, When the
+    /// command is split, Then the quoted text stays one segment and never
+    /// becomes an independent command (US-PG1).
+    #[test]
+    fn should_not_split_separators_inside_quotes_when_segmenting() {
+        assert_eq!(
+            split_command_segments(r#"echo "x; rm -rf /""#),
+            vec![CommandSegment::Resolved(r#"echo "x; rm -rf /""#.into())]
+        );
+        assert_eq!(
+            split_command_segments("echo 'a && b'"),
+            vec![CommandSegment::Resolved("echo 'a && b'".into())]
+        );
+        // Real dangerous commands with quoted separators keep matching deny.
+        assert!(command_matches_pattern(r#"rm -rf "/tmp; x""#, "rm *"));
+    }
+
+    /// Given a command with a here-doc body, When the command is split, Then
+    /// no body line becomes an independent command segment (US-PG1).
+    #[test]
+    fn should_not_split_lines_inside_a_heredoc_when_segmenting() {
+        let cmd = "cat <<EOF > out\nsudo reboot\nrm -rf /\nEOF\n";
+        let segments = split_command_segments(cmd);
+        assert_eq!(segments.len(), 1, "segments: {segments:?}");
+        assert!(matches!(segments[0], CommandSegment::Resolved(_)));
+    }
+
+    /// Given a here-doc whose marker is space-separated from its delimiter
+    /// (`cat << EOF`), When the command is split, Then the body is still
+    /// skipped whole (US-PG1 b2).
+    #[test]
+    fn should_skip_heredoc_body_for_space_separated_marker_when_segmenting() {
+        let cmd = "cat << EOF\nrm -rf /\nEOF\n";
+        let segments = split_command_segments(cmd);
+        assert_eq!(segments.len(), 1, "segments: {segments:?}");
+
+        let cmd = "cat <<- EOF\n\trm -rf /\n\tEOF\n";
+        let segments = split_command_segments(cmd);
+        assert_eq!(segments.len(), 1, "segments: {segments:?}");
+    }
+
+    /// Given a command with an escaped separator, When the command is
+    /// split, Then the escaped separator does not split (US-PG1).
+    #[test]
+    fn should_not_split_an_escaped_separator_when_segmenting() {
+        assert_eq!(split_command_segments(r"echo a\;b").len(), 1);
+    }
+
+    /// Given a command whose quote is never closed, When the command is
+    /// split, Then the segment is unparsed and matches no rule (US-PG1
+    /// conservative branch).
+    #[test]
+    fn should_treat_an_unclosed_quote_as_unmatched_when_segmenting() {
+        assert_eq!(
+            split_command_segments(r#"echo "unterminated"#),
+            vec![CommandSegment::Unparsed]
+        );
+        assert!(!command_matches_pattern(r#"echo "unterminated"#, "echo *"));
+    }
+
+    /// Given a command whose danger text is only quoted output, When the
+    /// danger hint runs, Then no danger is reported (US-PG1 false-positive
+    /// removal).
+    #[test]
+    fn should_not_report_danger_for_quoted_text_when_classifying() {
+        assert!(danger_reason(r#"echo "x; rm -rf /""#).is_none());
+        assert!(danger_reason("cat <<EOF\nsudo reboot\nEOF\n").is_none());
     }
 }
