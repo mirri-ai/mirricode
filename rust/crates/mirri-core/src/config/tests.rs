@@ -3727,8 +3727,6 @@ fn should_list_task_fields_and_aliases_when_inspecting_known_section_keys() {
         "maxRunningTasks",
         "keep_alive_on_exit",
         "keepAliveOnExit",
-        "bash_auto_background_on_timeout",
-        "bashAutoBackgroundOnTimeout",
         "bash_task_timeout_s",
         "bashTaskTimeoutS",
         "kill_grace_period_ms",
@@ -3747,6 +3745,11 @@ fn should_list_task_fields_and_aliases_when_inspecting_known_section_keys() {
         "maxTaskLifetimeS",
     ] {
         assert!(keys.contains(&key), "expected task key {key}");
+    }
+    // The kill-switch key stays removed (ADR-4-R2: timeout auto-background
+    // is always-on; a dead config key is a lying config surface).
+    for key in ["bash_auto_background_on_timeout", "bashAutoBackgroundOnTimeout"] {
+        assert!(!keys.contains(&key), "removed task key {key} must stay gone");
     }
 }
 

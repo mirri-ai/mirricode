@@ -255,7 +255,6 @@ disable_model_prompts = true
 | `max_running_tasks` | `integer` | `0`（不限） | 同时运行的最大后台任务数；低于 `1` 的值会在加载时被拒绝 |
 | `keep_alive_on_exit` | `boolean` | `false` | 会话关闭后仍在运行的后台任务是否继续存活 |
 | `bash_task_timeout_s` | `integer` | `600` | 后台 `Bash` 任务的默认超时（秒）；`0` 表示无超时 |
-| `bash_auto_background_on_timeout` | `boolean` | — | 前台 `Bash` 命令超时时转为后台继续运行，而不是被杀掉 |
 | `kill_grace_period_ms` | `integer` | `5000` | 升级停止操作将任务置为 `stopped` 前的宽限窗口（毫秒） |
 | `print_background_mode` | `"exit" \| "drain" \| "steer"` | `"steer"` | print 模式（`mirri -p`）的后台任务策略；与 `background` 同名字段语义一致 |
 | `print_wait_ceiling_s` | `integer` | `315360000` | drain/steer 等待循环的墙钟上限（秒） |

@@ -424,9 +424,9 @@ pub const DEFAULT_TASK_MAX_LIFETIME_S: u64 = 4 * 3600;
 /// plus the Rust-engine orphan-governance knobs (SDR-013 c/d, US14.3/14.4:
 /// `orphanDisposePolicy` / `maxTaskLifetimeS` — no TS counterpart yet).
 ///
-/// `bash_auto_background_on_timeout` and `bash_task_timeout_s` are
-/// schema-only here: their behavior lands in the Bash batch; this config
-/// face just parses, validates, and exposes them.
+/// `bash_task_timeout_s` is
+/// schema-only here: its behavior lands in the Bash batch; this config
+/// face just parses, validates, and exposes it.
 ///
 /// Each field accepts its camelCase spelling as a deserialization alias
 /// (matching the TS `snakeToCamel` transform on config.toml read).
@@ -438,10 +438,6 @@ pub struct TaskConfig {
     /// Whether session close leaves background tasks running (D-64).
     #[serde(default, alias = "keepAliveOnExit")]
     pub keep_alive_on_exit: Option<bool>,
-    /// Move a foreground Bash command to the background instead of
-    /// killing it on timeout (schema-only; consumed by the Bash batch).
-    #[serde(default, alias = "bashAutoBackgroundOnTimeout")]
-    pub bash_auto_background_on_timeout: Option<bool>,
     /// Default timeout (seconds) for background Bash tasks; 0 = no
     /// timeout (schema-only; consumed by the Bash batch).
     #[serde(default, alias = "bashTaskTimeoutS")]
@@ -950,10 +946,6 @@ impl ServerConfig {
             // win; the rest keep the `[background]` value.
             override_if_set(&mut resolved.max_running_tasks, &task.max_running_tasks);
             override_if_set(&mut resolved.keep_alive_on_exit, &task.keep_alive_on_exit);
-            override_if_set(
-                &mut resolved.bash_auto_background_on_timeout,
-                &task.bash_auto_background_on_timeout,
-            );
             override_if_set(&mut resolved.bash_task_timeout_s, &task.bash_task_timeout_s);
             override_if_set(&mut resolved.silence_warn_secs, &task.silence_warn_secs);
             override_if_set(

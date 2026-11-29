@@ -151,7 +151,7 @@
 
 ### 6.0 既有条目的事实漂移（代码演进，非文档改写）
 
-- **D1（§1.2 配置节名）**：本文 §1.2 记后台容量上限为 `[agent_task] maxRunningTasks`；现实现的任务配置节为 **`[task]`**，并注册兼容旧节 **`[background]`**（同 schema，`[background]` 为基底、`[task]` 覆盖同名字段），`[task]` 下字段：`maxRunningTasks` / `keepAliveOnExit` / `bashAutoBackgroundOnTimeout` / `bashTaskTimeoutS` / `killGracePeriodMs` / `printWaitCeilingS` / `printBackgroundMode(exit|drain|steer)` / `printMaxTurns`；env 覆盖 `MIRRICODE_BACKGROUND_MAX_RUNNING_TASKS`、`MIRRICODE_BACKGROUND_KEEP_ALIVE_ON_EXIT`（不落盘）（`agent/task/configSection.ts:30-88`）。
+- **D1（§1.2 配置节名）**：本文 §1.2 记后台容量上限为 `[agent_task] maxRunningTasks`；现实现的任务配置节为 **`[task]`**，并注册兼容旧节 **`[background]`**（同 schema，`[background]` 为基底、`[task]` 覆盖同名字段），`[task]` 下字段：`maxRunningTasks` / `keepAliveOnExit` / `bashTaskTimeoutS` / `killGracePeriodMs` / `printWaitCeilingS` / `printBackgroundMode(exit|drain|steer)` / `printMaxTurns`；env 覆盖 `MIRRICODE_BACKGROUND_MAX_RUNNING_TASKS`、`MIRRICODE_BACKGROUND_KEEP_ALIVE_ON_EXIT`（不落盘）（`agent/task/configSection.ts:30-88`）。
 - **D2（§1.1 agentTool 行号）**：`agentTool.ts` 超时续作提示现位于 616-620 行（§1.1 引用的 617-618 漂移至此，事实不变）；后台结果 resume_hint 的 587 行引用仍准确。
 - **勘误生效（2026-09-12，B0 治理批次）**：D1/D2 经裁决登记为正式勘误条目——§1.2 的 `[agent_task]` 节名以 D1 所录现值（`[task]`/`[background]` 双节及字段族）为准、§1.1 的行号引用以 D2 所录现值为准；§1 原文按"增量不改写既有内容"约定保留，冲突时以本节为准（与本节引言的冲突规则一致）。本域 ROADMAP §3 同步标注。
 

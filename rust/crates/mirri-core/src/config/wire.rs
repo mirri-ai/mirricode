@@ -882,9 +882,6 @@ fn task_to_wire(task: &TaskConfig) -> Value {
     if let Some(v) = task.keep_alive_on_exit {
         map.insert("keepAliveOnExit".into(), Value::Bool(v));
     }
-    if let Some(v) = task.bash_auto_background_on_timeout {
-        map.insert("bashAutoBackgroundOnTimeout".into(), Value::Bool(v));
-    }
     if let Some(v) = task.bash_task_timeout_s {
         map.insert(
             "bashTaskTimeoutS".into(),
@@ -1285,8 +1282,6 @@ pub(crate) const KNOWN_SECTION_KEYS: &[(&str, &[&str])] = &[
             "maxRunningTasks",
             "keep_alive_on_exit",
             "keepAliveOnExit",
-            "bash_auto_background_on_timeout",
-            "bashAutoBackgroundOnTimeout",
             "bash_task_timeout_s",
             "bashTaskTimeoutS",
             "silence_warn_secs",

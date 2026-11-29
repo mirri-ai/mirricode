@@ -257,7 +257,6 @@ In print mode (`mirri -p "<prompt>"`), Mirri Code stays alive by default as long
 | `max_running_tasks` | `integer` | `0` (unbounded) | Maximum number of background tasks running concurrently; values below `1` are rejected at load |
 | `keep_alive_on_exit` | `boolean` | `false` | Whether still-running background tasks survive session close |
 | `bash_task_timeout_s` | `integer` | `600` | Default timeout (seconds) for background Bash tasks; `0` means no timeout |
-| `bash_auto_background_on_timeout` | `boolean` | — | Move a foreground Bash command to the background instead of killing it when it hits the timeout |
 | `kill_grace_period_ms` | `integer` | `5000` | Grace window before an escalated stop settles the task as `stopped` |
 | `print_background_mode` | `"exit" \| "drain" \| "steer"` | `"steer"` | Print-mode (`mirri -p`) background strategy; same semantics as the `background` spelling |
 | `print_wait_ceiling_s` | `integer` | `315360000` | Wall-clock ceiling (seconds) for the drain/steer wait loop |
