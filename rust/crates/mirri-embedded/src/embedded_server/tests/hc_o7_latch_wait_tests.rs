@@ -45,7 +45,9 @@
 //!
 //! Run it explicitly with `cargo test -p mirri-embedded --lib o7 -- --ignored`
 //! on a process of its own (its own binary keeps the spawned shell from
-//! colliding with other suites' runtime).
+//! colliding with other suites' runtime). CI's R-layer selection excludes it
+//! by test name (like the G-30 stubs): red by design until O-7's trigger
+//! exists, so it runs only when invoked explicitly.
 
 use std::sync::Arc;
 use std::time::Duration;

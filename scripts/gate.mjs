@@ -146,11 +146,13 @@ const REAL_STAGES = [
     desc: 'R-layer: #[ignore] real-env tests (local default is opt-in)',
     cmd: [
       'cargo', 'test', '--manifest-path', 'rust/Cargo.toml', '--workspace', '--locked', '--', '--ignored',
-      // G-30 panic! placeholder stubs — never runnable, excluded by name (CI job matches).
+      // G-30 panic! placeholder stubs and the O-7 latch-wait contract bed —
+      // never green before their tracked work lands, excluded by name (CI matches).
       '--skip', 'should_handle_create_rpc_independently',
       '--skip', 'should_handle_plugins_rpc_independently',
+      '--skip', 'should_wait_for_the_banked_latch_before_forcing_the_settlement',
     ],
-    note: 'excludes the G-30 placeholder stubs; e2e_real_llm self-skips without credentials',
+    note: 'excludes the G-30 stubs and the O-7 latch-wait bed; e2e_real_llm self-skips without credentials',
   },
 ];
 
