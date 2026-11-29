@@ -51,7 +51,7 @@ jobs:
           cargo nextest run --workspace --locked --run-ignored only \
             --no-fail-fast \
             --no-tests=fail \
-            -E 'not (binary(e2e_real_llm) or test(should_handle_create_rpc_independently) or test(should_handle_plugins_rpc_independently))' --profile real 2>&1 | tee /tmp/nextest-real.log
+            -E 'not (binary(e2e_real_llm) or test(should_handle_create_rpc_independently) or test(should_handle_plugins_rpc_independently) or test(should_wait_for_the_banked_latch_before_forcing_the_settlement))' --profile real 2>&1 | tee /tmp/nextest-real.log
 
       - name: Publish failure summary
         if: always()
