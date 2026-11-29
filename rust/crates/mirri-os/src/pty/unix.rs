@@ -59,6 +59,13 @@ unsafe fn libc_ioctl_tiocgwinsz(fd: i32, size: *mut nix::libc::winsize) -> i32 {
 
 /// Thread-safe kill handle — just the child's pid (the `Child` itself is
 /// owned by the reader thread; a pid never invalidates).
+///
+/// `kill` sends **SIGKILL**, not portable-pty's SIGHUP: the old signal let
+/// a shell sitting in a foreground command ignore the kill until that
+/// command ended (its trap ran late, so "close terminal" looked like a
+/// no-op). SIGKILL makes `kill` mean "stop now"; the pty master closing
+/// afterwards still SIGHUPs the foreground process group through the
+/// kernel, so stragglers get the graceful signal.
 pub(crate) struct Killer(nix::unistd::Pid);
 
 impl Killer {
@@ -101,6 +108,56 @@ impl Read for EioAsEofReader {
     }
 }
 
+/// Mark an fd close-on-exec so a later `exec` (or anything the child
+/// spawns) can never inherit it. `nix::pty::openpty` does not do this for
+/// us on macOS, and an inherited master fd would keep the PTY alive past
+/// the terminal and change its EOF semantics.
+fn set_cloexec(fd: &OwnedFd) -> io::Result<()> {
+    // SAFETY: plain fcntl on our own open fd.
+    unsafe {
+        let flags = nix::libc::fcntl(fd.as_raw_fd(), nix::libc::F_GETFD);
+        if flags == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        if nix::libc::fcntl(
+            fd.as_raw_fd(),
+            nix::libc::F_SETFD,
+            flags | nix::libc::FD_CLOEXEC,
+        ) == -1
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// Close every inherited fd above stdio in the forked child — ported from
+/// portable-pty's `close_random_fds` (same `/dev/fd` listing shape, same
+/// post-fork placement) so the child and its descendants never hold the
+/// PTY master or unrelated parent handles (a socket inherited from the
+/// server leaks into every shell otherwise).
+fn close_random_fds() {
+    // Collect first, close after: `read_dir` holds its own fd open while
+    // iterating, and closing that one mid-iteration makes the eventual
+    // `closedir` fail with EBADF (std panics on it).
+    if let Ok(dir) = std::fs::read_dir("/dev/fd") {
+        let open: Vec<nix::libc::c_int> = dir
+            .flatten()
+            .filter_map(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|n| n.parse::<nix::libc::c_int>().ok())
+            })
+            .filter(|num| *num > 2)
+            .collect();
+        for num in open {
+            // SAFETY: closing an inherited fd in the forked child.
+            unsafe { nix::libc::close(num) };
+        }
+    }
+}
+
 /// Open the PTY pair, spawn the child on the slave side, and hand back the
 /// master ends plus the child/killer handles.
 pub(crate) fn spawn(config: &PtyConfig) -> anyhow::Result<SpawnedPty> {
@@ -110,10 +167,11 @@ pub(crate) fn spawn(config: &PtyConfig) -> anyhow::Result<SpawnedPty> {
         ws_xpixel: 0,
         ws_ypixel: 0,
     };
-    let pair =
-        nix::pty::openpty(Some(&size), None).context("failed to open PTY pair")?;
+    let pair = nix::pty::openpty(Some(&size), None).context("failed to open PTY pair")?;
     let master_fd = pair.master;
     let slave_fd = pair.slave;
+    set_cloexec(&master_fd).context("failed to cloexec PTY master")?;
+    set_cloexec(&slave_fd).context("failed to cloexec PTY slave")?;
 
     // The slave becomes the child's stdio; the parent keeps its dup only
     // until the spawn returns (dropping it lets the master see EOF once
@@ -167,11 +225,7 @@ pub(crate) fn spawn(config: &PtyConfig) -> anyhow::Result<SpawnedPty> {
                 nix::libc::signal(signo, nix::libc::SIG_DFL);
             }
             let empty_set: nix::libc::sigset_t = std::mem::zeroed();
-            nix::libc::sigprocmask(
-                nix::libc::SIG_SETMASK,
-                &empty_set,
-                std::ptr::null_mut(),
-            );
+            nix::libc::sigprocmask(nix::libc::SIG_SETMASK, &empty_set, std::ptr::null_mut());
 
             if nix::libc::setsid() == -1 {
                 return Err(io::Error::last_os_error());
@@ -181,13 +235,12 @@ pub(crate) fn spawn(config: &PtyConfig) -> anyhow::Result<SpawnedPty> {
             if nix::libc::ioctl(0, nix::libc::TIOCSCTTY as _, 0) == -1 {
                 return Err(io::Error::last_os_error());
             }
+            close_random_fds();
             Ok(())
         });
     }
 
-    let mut child = cmd
-        .spawn()
-        .context("failed to spawn PTY child process")?;
+    let mut child = cmd.spawn().context("failed to spawn PTY child process")?;
     // The child holds slave dups of its own; ours are the handles to drop.
     child.stdin.take();
     child.stdout.take();
@@ -218,7 +271,5 @@ pub(crate) fn spawn(config: &PtyConfig) -> anyhow::Result<SpawnedPty> {
         child: Arc::new(Mutex::new(ChildHandle(child))),
         killer,
         child_pid,
-        #[cfg(windows)]
-        job: None,
     })
 }

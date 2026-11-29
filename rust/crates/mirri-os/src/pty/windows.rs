@@ -22,19 +22,27 @@ use std::path::Path;
 use std::ptr;
 use std::sync::{Arc, Mutex};
 
-use anyhow::{Context as _, ensure};
+use anyhow::{ensure, Context as _};
 use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::Console::{
-    COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON, ResizePseudoConsole,
+    ClosePseudoConsole, CreatePseudoConsole, ResizePseudoConsole, COORD, HPCON,
+    PSEUDOCONSOLE_INHERIT_CURSOR,
 };
+
+// Parity with portable-pty's psuedocon.rs flag set (0x7): the two newer
+// flags are not yet exported by windows-sys. RESIZE_QUIRK fixes resize
+// behaviour for full-screen apps; WIN32_INPUT_MODE switches the console to
+// VT input encoding (win32-input-mode sequences), which is what the web
+// terminal's keystrokes are delivered as.
+const PSEUDOCONSOLE_RESIZE_QUIRK: u32 = 0x2;
+const PSEUDOCONSOLE_WIN32_INPUT_MODE: u32 = 0x4;
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
-    CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
-    EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, GetProcessId,
-    InitializeProcThreadAttributeList, INFINITE, PROCESS_INFORMATION,
-    LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
-    STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess,
-    UpdateProcThreadAttribute, WaitForSingleObject,
+    CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess, GetProcessId,
+    InitializeProcThreadAttributeList, TerminateProcess, UpdateProcThreadAttribute,
+    WaitForSingleObject, CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, INFINITE,
+    LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+    STARTF_USESTDHANDLES, STARTUPINFOEXW,
 };
 
 use super::{PtyConfig, SpawnedPty};
@@ -73,7 +81,9 @@ impl MasterHandle {
                 },
                 input,
                 output,
-                0,
+                PSEUDOCONSOLE_INHERIT_CURSOR
+                    | PSEUDOCONSOLE_RESIZE_QUIRK
+                    | PSEUDOCONSOLE_WIN32_INPUT_MODE,
                 &mut con,
             )
         };
@@ -121,7 +131,9 @@ pub(crate) struct Killer(OwnedHandle);
 
 impl Killer {
     pub(crate) fn kill(&self) -> io::Result<()> {
-        if unsafe { TerminateProcess(self.0.as_raw_handle() as HANDLE, 1) } != 0 {
+        // 127 is portable-pty's ProcessSignaller exit code — kept so a
+        // killed terminal reports the same exit status it always did.
+        if unsafe { TerminateProcess(self.0.as_raw_handle() as HANDLE, 127) } != 0 {
             Ok(())
         } else {
             Err(io::Error::last_os_error())
@@ -142,16 +154,11 @@ impl ChildHandle {
             WaitForSingleObject(self.proc.as_raw_handle() as HANDLE, INFINITE);
         }
         let mut status: u32 = 0;
-        let res = unsafe {
-            GetExitCodeProcess(self.proc.as_raw_handle() as HANDLE, &mut status)
-        };
+        let res = unsafe { GetExitCodeProcess(self.proc.as_raw_handle() as HANDLE, &mut status) };
         if res != 0 {
             Some(status as i32)
         } else {
-            tracing::warn!(
-                "PTY child wait error: {}",
-                io::Error::last_os_error()
-            );
+            tracing::warn!("PTY child wait error: {}", io::Error::last_os_error());
             None
         }
     }
@@ -170,14 +177,7 @@ struct PipePair {
 fn create_pipe() -> anyhow::Result<PipePair> {
     let mut read: HANDLE = ptr::null_mut();
     let mut write: HANDLE = ptr::null_mut();
-    let ok = unsafe {
-        CreatePipe(
-            &mut read,
-            &mut write,
-            ptr::null(),
-            0,
-        )
-    };
+    let ok = unsafe { CreatePipe(&mut read, &mut write, ptr::null(), 0) };
     ensure!(ok != 0, "CreatePipe failed: {}", io::Error::last_os_error());
     Ok(PipePair {
         // SAFETY: the handles are fresh, owned, and non-null on success.
@@ -279,10 +279,7 @@ pub(crate) fn spawn(config: &PtyConfig) -> anyhow::Result<SpawnedPty> {
             0,
             EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
             env_block.as_ptr() as *const _,
-            cwd_wide
-                .as_ref()
-                .map(|c| c.as_ptr())
-                .unwrap_or(ptr::null()),
+            cwd_wide.as_ref().map(|c| c.as_ptr()).unwrap_or(ptr::null()),
             &si.StartupInfo,
             &mut pi,
         )

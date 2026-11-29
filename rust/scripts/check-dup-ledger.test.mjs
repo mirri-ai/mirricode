@@ -120,7 +120,9 @@ test('should fail when a version req covers several duplicate pairs at once', ()
 });
 
 test('should fail when the ledger grows past the shrink-only ceiling', () => {
-  // 25 个两版本重复名 = 50 条目，超过 MAX_LEDGER_ENTRIES（49）。
+  // 25 个两版本重复名 = 50 条目，必然超过 MAX_LEDGER_ENTRIES（棘轮是
+  // 只减不增的，天花板只会低于这个数）；断言不写死天花板数字，避免每次
+  // 降天花板都要同步改测试。
   const groups = [];
   const entries = [];
   for (let i = 0; i < 25; i += 1) {
@@ -130,5 +132,5 @@ test('should fail when the ledger grows past the shrink-only ceiling', () => {
   }
   const r = runGate({ lock: lockText(groups), deny: denyText(entries) });
   assert.equal(r.status, 1);
-  assert.match(r.stderr, /ledger grew: 50 entries > ceiling 49/);
+  assert.match(r.stderr, /ledger grew: 50 entries > ceiling \d+/);
 });

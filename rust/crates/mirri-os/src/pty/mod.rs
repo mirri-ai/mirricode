@@ -1,7 +1,7 @@
 //! PTY terminal abstraction — cross-platform pseudo-terminal management.
 //!
 //! This module provides a clean async-friendly API over the platform PTY
-//! backends in [`platform`]: `libc::openpty` + a pre-exec session setup on
+//! backends (`platform`): `libc::openpty` + a pre-exec session setup on
 //! Unix, ConPTY (`CreatePseudoConsole`) on Windows.  The backend readers
 //! are blocking, so we spawn a dedicated OS thread to drain output and
 //! forward it through a [`tokio::sync::mpsc`] channel.  This keeps the PTY
@@ -23,11 +23,25 @@
 //!
 //! ## Provenance
 //!
-//! The spawn/kill/exit semantics (session leader + controlling tty, `EIO`
-//! as reader EOF, signal-death → exit code 1, kill idempotency) are ported
-//! from `portable-pty` 0.9.0 (MIT, © wez) so the swap is behavior-preserving
-//! — see `docs/specs/rust-core-design/plans/
-//! 2026-11-28-warning-debt-cleanup.md` (B2 convergence, PtyProvider).
+//! The spawn/exit semantics (session leader + controlling tty, `EIO` as
+//! reader EOF, signal-death → exit code 1, kill idempotency, inherited-fd
+//! hygiene, ConPTY flags, the Windows kill exit code 127) are ported from
+//! `portable-pty` 0.9.0 (MIT, © wez) — see
+//! `docs/specs/rust-core-design/plans/2026-11-28-warning-debt-cleanup.md`
+//! (B2 convergence, PtyProvider).
+//!
+//! Two deliberate deltas over portable-pty, both recorded here as the
+//! change record:
+//!
+//! - **`kill` sends SIGKILL, not SIGHUP.** The old signal let a shell
+//!   sitting in a foreground command ignore the kill until that command
+//!   ended — "close terminal" looked like a no-op. SIGKILL makes `kill`
+//!   mean "stop now"; the kernel still SIGHUPs the foreground process
+//!   group when the master closes, so stragglers get the graceful signal.
+//!   (An earlier draft of this swap used SIGKILL silently; the delta is
+//!   called out here and in the release notes because it is observable.)
+//! - **Static ConPTY linking** (Windows 10 October 2018 baseline) instead
+//!   of portable-pty's runtime probing of kernel32 exports.
 
 use std::collections::VecDeque;
 use std::future::Future;
@@ -178,7 +192,7 @@ impl PtyTerminal {
     /// Create and start a PTY process.
     ///
     /// This opens a new PTY pair, spawns the child process on the slave
-    /// side (see [`platform`] for the per-OS machinery), and starts a
+    /// side (see the `platform` module for the per-OS machinery), and starts a
     /// background reader thread that forwards output and exit events
     /// through a channel.
     pub fn spawn(config: &PtyConfig) -> Result<Self> {
@@ -780,5 +794,74 @@ mod tests {
             .resize(100, 30)
             .expect("trait resize should succeed");
         session.kill().expect("trait kill should succeed");
+    }
+
+    /// Given a spawned PTY child, when it lists its own open fds, then no fd
+    /// above stdio is open — the PTY master/slave and unrelated parent
+    /// handles must not leak into the child. Locks the fd-inheritance fix
+    /// (CLOEXEC on the pty pair + the pre-exec fd sweep); before the fix
+    /// the child held the master and a parent socket.
+    // Hardcodes /bin/sh and /dev/fd — Unix-only.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn should_not_leak_inherited_fds_into_the_pty_child() {
+        let config = PtyConfig {
+            program: "/bin/sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                "echo RESULT:$(ls /dev/fd | sort -n | tail -1)".to_string(),
+            ],
+            cwd: PathBuf::from("/tmp"),
+            cols: 80,
+            rows: 24,
+            env: Vec::new(),
+        };
+        let pty = PtyTerminal::spawn(&config).expect("failed to spawn PTY");
+
+        let mut received = String::new();
+        let mut exit_code = None;
+        let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(5);
+        loop {
+            tokio::select! {
+                event = pty.next_event() => {
+                    match event {
+                        Some(PtyEvent::Data { bytes }) => {
+                            received.push_str(&String::from_utf8_lossy(&bytes));
+                        }
+                        Some(PtyEvent::Exit { code }) => {
+                            exit_code = code;
+                            break;
+                        }
+                        None => break,
+                    }
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    panic!("timed out waiting for the fd probe output");
+                }
+            }
+        }
+        assert_eq!(
+            exit_code,
+            Some(0),
+            "the fd probe should exit cleanly, got: {received}"
+        );
+        let captured = received
+            .lines()
+            .find_map(|line| line.strip_prefix("RESULT:"))
+            .unwrap_or_else(|| panic!("probe output missing RESULT:, got: {received}"));
+        let max_fd: u32 = captured
+            .trim()
+            .parse()
+            .unwrap_or_else(|_| panic!("RESULT: value not a number, got: {received}"));
+        // The probe shell starts with stdio only (the pre-exec sweep
+        // guarantees that), so every fd it shows is self-created: 3 and 4
+        // are `ls`'s own handles (its dirfd and one internal fd — calibrated
+        // against a plain-shell baseline). Anything higher would be an
+        // inherited leak like the pre-fix master/parent-socket fds (9, 10,
+        // 27 in the reproducing probe).
+        assert!(
+            max_fd <= 4,
+            "the child must not inherit fds above stdio plus ls's own two, max fd was {max_fd}"
+        );
     }
 }
