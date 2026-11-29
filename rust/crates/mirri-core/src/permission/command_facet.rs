@@ -357,14 +357,38 @@ pub fn command_matches_pattern(command: &str, pattern: &str) -> bool {
         })
 }
 
-fn unquote(token: &str) -> &str {
-    let t = token.trim();
-    for q in ['"', '\''] {
-        if t.len() >= 2 && t.starts_with(q) && t.ends_with(q) {
-            return &t[1..t.len() - 1];
+/// Quote-aware whitespace tokenization with outer quotes stripped.
+/// An unterminated quote keeps the remainder as one token (conservative:
+/// the caller's metacharacter screen still declines expansions).
+fn shell_tokens(segment: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut started = false;
+    for c in segment.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => cur.push(c),
+            None if c == '"' || c == '\'' => {
+                quote = Some(c);
+                started = true;
+            }
+            None if c.is_whitespace() => {
+                if started {
+                    tokens.push(std::mem::take(&mut cur));
+                    started = false;
+                }
+            }
+            None => {
+                cur.push(c);
+                started = true;
+            }
         }
     }
-    t
+    if started {
+        tokens.push(cur);
+    }
+    tokens
 }
 
 /// Recognize `cd` / `chdir` / `pushd` (also behind `builtin` / `command`) and
@@ -385,11 +409,11 @@ fn unquote(token: &str) -> &str {
 /// review such a command ever gets.
 ///
 pub fn extract_directory_switch(segment: &str) -> Option<PathBuf> {
-    let mut tokens = segment.split_whitespace().peekable();
-    while matches!(tokens.peek(), Some(&"builtin") | Some(&"command")) {
+    let mut tokens = shell_tokens(segment).into_iter().peekable();
+    while matches!(tokens.peek(), Some(head) if head == "builtin" || head == "command") {
         tokens.next();
     }
-    if !matches!(tokens.next()?, "cd" | "chdir" | "pushd") {
+    if !matches!(tokens.next()?.as_str(), "cd" | "chdir" | "pushd") {
         return None;
     }
     let mut target = None;
@@ -400,7 +424,7 @@ pub fn extract_directory_switch(segment: &str) -> Option<PathBuf> {
         if target.is_some() {
             return None; // extra arguments: not a plain switch
         }
-        target = Some(unquote(token));
+        target = Some(token);
     }
     let target = target?;
     // The expansion/glob metacharacters are shell syntax on every platform.
@@ -609,6 +633,23 @@ mod tests {
         );
         assert_eq!(extract_directory_switch("cd $HOME"), None);
         assert_eq!(extract_directory_switch("git status"), None);
+    }
+
+    /// Given a cd whose target is a quoted path with spaces, When the
+    /// directory switch is extracted, Then the full target is returned
+    /// (US-PG2 — the execution-directory review must see it).
+    #[test]
+    fn should_extract_a_quoted_target_with_spaces_when_extracting_a_directory_switch() {
+        assert_eq!(
+            extract_directory_switch(r#"cd "/tmp/my dir""#),
+            Some(PathBuf::from("/tmp/my dir"))
+        );
+        assert_eq!(
+            extract_directory_switch("chdir '/var/backup dir/x'"),
+            Some(PathBuf::from("/var/backup dir/x"))
+        );
+        // Quoted metacharacters stay declined (expansion must not slip in).
+        assert_eq!(extract_directory_switch(r#"cd "$HOME/x""#), None);
     }
 
     /// A Windows absolute `cd` target must be recognized — it is the whole

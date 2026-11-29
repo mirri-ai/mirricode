@@ -3206,6 +3206,25 @@ mod tests {
         assert!(matches!(r, PermissionPolicyResult::Ask { .. }));
     }
 
+    /// Given a cd whose outside target is a quoted path with spaces, When
+    /// the execution-directory review runs, Then it asks and carries the
+    /// full target as the grant dir (US-PG2).
+    #[test]
+    fn should_ask_for_a_quoted_outside_target_with_spaces_when_reviewing_cd() {
+        let (root, _outside, _f) = outside_file_fixture();
+        let outside_dir = tempfile::tempdir().unwrap();
+        let spaced = outside_dir.path().join("my dir");
+        std::fs::create_dir(&spaced).unwrap();
+        let paths = Arc::new(WorkspacePaths::new(root.path().into()));
+        let policy = BashExecutionDirectoryAskPolicy::new(Some(paths), None);
+        let cmd = format!("cd \"{}\" && ls", spaced.display());
+        let r = eval_dir(&policy, serde_json::json!({ "command": &cmd }), &cmd);
+        let PermissionPolicyResult::Ask { grant_dir, .. } = r else {
+            panic!("an outside quoted target must Ask, got {r:?}");
+        };
+        assert_eq!(grant_dir, Some(spaced.canonicalize().unwrap()));
+    }
+
     #[test]
     fn should_pass_when_the_cwd_and_every_switch_target_lie_inside() {
         let root = tempfile::tempdir().unwrap();
