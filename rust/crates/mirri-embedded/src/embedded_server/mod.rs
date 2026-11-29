@@ -72,6 +72,7 @@
 //! exposed pre-framed through [`EngineAdapter::subscribe_server_events`], so a
 //! wire host can forward them to every connection.
 
+use mirri_core::session::agent_status::AgentStatusPublisherParts;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -1212,16 +1213,16 @@ pub(super) fn wire_agent_status_publisher(
 ) {
     let mut flow = flow_handle.lock().unwrap_or_else(|e| e.into_inner());
     let compaction_handle = flow.compaction_handle();
-    flow.set_status_publisher(Some(Arc::new(AgentStatusPublisher::new(
-        Arc::clone(event_bus),
-        agent.id().as_str().to_string(),
-        agent.context_memory(),
-        compaction_handle,
-        agent.usage_service(),
-        agent.config(),
-        agent.plan(),
-        agent.swarm_mode(),
-    ))));
+    flow.set_status_publisher(Some(Arc::new(AgentStatusPublisher::new(AgentStatusPublisherParts {
+        bus: Arc::clone(event_bus),
+        agent_id: agent.id().as_str().to_string(),
+        context_memory: agent.context_memory(),
+        compaction: compaction_handle,
+        usage: agent.usage_service(),
+        config: agent.config(),
+        plan: agent.plan(),
+        swarm_mode: agent.swarm_mode(),
+    }))));
 }
 
 /// Coerce a turn's end result to `Aborted` when its cancel token fired —

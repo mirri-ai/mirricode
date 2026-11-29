@@ -595,18 +595,18 @@ pub async fn run_swarm_batch(
                 if let Some(disposition) = done {
                     match disposition {
                         AttemptDisposition::Done(done) => {
-                            settle_attempt(
-                                done,
-                                &mut results,
-                                &mut pending,
-                                &mut in_flight,
-                                &mut rate_limit,
-                                &mut completed_count,
-                                cancelled,
-                                &*host,
-                                retry_base,
-                                options.registry.as_ref(),
-                            );
+                            settle_attempt(SettleAttemptInputs {
+        done,
+        results: &mut results,
+        pending: &mut pending,
+        in_flight: &mut in_flight,
+        rate_limit: &mut rate_limit,
+        completed_count: &mut completed_count,
+        cancelled,
+        host: &*host,
+        retry_base,
+        registry: options.registry.as_ref(),
+    });
                         }
                         AttemptDisposition::Parked(member) => {
                             // The member awaits a user decision: out of the
@@ -978,23 +978,26 @@ fn settle_parked_aborted(
     });
 }
 
+/// Parameter object for [`settle_attempt`](fn@settle_attempt) — one argument instead of 10.
+struct SettleAttemptInputs<'a> {
+    pub done: AttemptDone,
+    pub results: &'a mut [Option<SwarmRunResult>],
+    pub pending: &'a mut VecDeque<TaskState>,
+    pub in_flight: &'a mut HashMap<usize, TaskState>,
+    pub rate_limit: &'a mut Option<RateLimitMode>,
+    pub completed_count: &'a mut usize,
+    pub cancelled: bool,
+    pub host: &'a dyn SubagentHost,
+    pub retry_base: Duration,
+    pub registry: Option<&'a SwarmTaskRegistry>,
+}
+
 /// Settle one completed attempt: write the terminal result, or requeue the
 /// member for a rate-limit retry (D-43). A tracked member's TaskManager
 /// task settles with the matching terminal status; a rate-limit requeue
 /// keeps it running across the backoff.
-#[allow(clippy::too_many_arguments)]
-fn settle_attempt(
-    done: AttemptDone,
-    results: &mut [Option<SwarmRunResult>],
-    pending: &mut VecDeque<TaskState>,
-    in_flight: &mut HashMap<usize, TaskState>,
-    rate_limit: &mut Option<RateLimitMode>,
-    completed_count: &mut usize,
-    cancelled: bool,
-    host: &dyn SubagentHost,
-    retry_base: Duration,
-    registry: Option<&SwarmTaskRegistry>,
-) {
+fn settle_attempt(inputs: SettleAttemptInputs<'_>) {
+    let SettleAttemptInputs { done, results, pending, in_flight, rate_limit, completed_count, cancelled, host, retry_base, registry } = inputs;
     let Some(mut state) = in_flight.remove(&done.index) else {
         return;
     };

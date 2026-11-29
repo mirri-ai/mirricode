@@ -29,6 +29,7 @@ mod t8_mcp_tests;
 mod t9_session_title_tests;
 mod t_session_consistency_tests;
 
+use crate::embedded_server::task_driver::DeliverDueNotificationsInputs;
 use super::mcp_config_handlers::{McpConfigScope, desired_configs_for_scope};
 use super::*;
 use futures::StreamExt;
@@ -69,27 +70,27 @@ async fn drive_notification_tick(server: &EmbeddedServer, session_id: &str) {
         .await
         .expect("session is live");
     let resources = server.goal_chain_resources();
-    super::task_driver::deliver_due_notifications(
-        server.session_index(),
-        &server.registry,
-        &server.turn_flows,
-        &server.activity_trackers,
-        &server.steer_buffers,
-        &server.compaction_handles,
-        &server.usage_model_key_handles,
-        &server.llm_factory,
-        &server.config,
-        server.flag_registry(),
-        server.turn_stall_timeout,
-        server.turn_backstop_timeout,
-        &server.in_flight_turns,
-        &server.goal_chain_states,
-        &resources,
-        &server.provider_auth_failures,
-        server.home_dir().map(ToOwned::to_owned),
-        &session,
+    super::task_driver::deliver_due_notifications(DeliverDueNotificationsInputs {
+        index: server.session_index(),
+        registry: &server.registry,
+        turn_flows: &server.turn_flows,
+        activity_trackers: &server.activity_trackers,
+        steer_buffers: &server.steer_buffers,
+        compaction_handles: &server.compaction_handles,
+        usage_model_key_handles: &server.usage_model_key_handles,
+        llm_factory: &server.llm_factory,
+        server_config: &server.config,
+        flag_registry: server.flag_registry(),
+        turn_stall_timeout: server.turn_stall_timeout,
+        turn_backstop_timeout: server.turn_backstop_timeout,
+        in_flight_turns: &server.in_flight_turns,
+        goal_chain_states: &server.goal_chain_states,
+        goal_chain_resources: &resources,
+        provider_auth_failures: &server.provider_auth_failures,
+        tool_result_home: server.home_dir().map(ToOwned::to_owned),
+        session: &session,
         session_id,
-    )
+    })
     .await;
 }
 

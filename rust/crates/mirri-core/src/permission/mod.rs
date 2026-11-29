@@ -1247,7 +1247,6 @@ pub(super) mod tests {
 
         /// Build a FetchURL policy context over `mode` and the pre-resolved
         /// network classification.
-        #[allow(clippy::too_many_arguments)]
         fn ctx<'a>(
             &'a self,
             bundle: &'a CtxBundle,

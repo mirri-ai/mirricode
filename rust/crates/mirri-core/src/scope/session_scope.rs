@@ -9,6 +9,7 @@
 //! one cron schedule, one goal, one plan-mode state, one collaboration
 //! manager, and one interactive-terminal pool.
 
+use crate::scope::agent_scope::AgentScopeParts;
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -1937,22 +1938,22 @@ impl SessionScope {
                 }
             }
         }
-        let agent = Arc::new(AgentScope::new(
-            id.clone(),
-            config,
-            self.id.to_string(),
-            Arc::clone(&self.todo_list),
-            Arc::clone(&self.tasks),
-            Arc::clone(&self.cron),
-            Arc::clone(&self.goal),
-            Arc::clone(&self.plan),
-            Arc::clone(&self.collaboration),
-            Arc::clone(&self.hook_engine),
-            Arc::clone(&self.swarm_mode),
-            Arc::clone(&self.skill_catalog),
-            self.workspace_paths(),
-            self.wire_recorder(),
-        ));
+        let agent = Arc::new(AgentScope::new(AgentScopeParts {
+        id: id.clone(),
+        config,
+        session_id: self.id.to_string(),
+        todo_list: Arc::clone(&self.todo_list),
+        tasks: Arc::clone(&self.tasks),
+        cron: Arc::clone(&self.cron),
+        goal: Arc::clone(&self.goal),
+        plan: Arc::clone(&self.plan),
+        collaboration: Arc::clone(&self.collaboration),
+        hook_engine: Arc::clone(&self.hook_engine),
+        swarm_mode: Arc::clone(&self.swarm_mode),
+        skill_catalog: Arc::clone(&self.skill_catalog),
+        workspace_paths: self.workspace_paths(),
+        wire_recorder: self.wire_recorder(),
+    }));
         agent.set_base_system_prompt(base_prompt);
         agents.insert(id, Arc::clone(&agent));
         Ok(agent)

@@ -39,6 +39,21 @@ pub(crate) fn resolve_step_llm(llm_resolver: &dyn LlmResolver) -> EngineResult<A
     })
 }
 
+/// Parameter object for [`run_turn`](fn@run_turn) — one argument instead of 11.
+pub struct RunTurnInputs<'a> {
+    pub config: RunTurnConfig,
+    pub llm_resolver: &'a dyn LlmResolver,
+    pub hooks: &'a dyn LoopHooks,
+    pub tools: &'a ToolManager,
+    pub validators: &'a mut ValidatorCache,
+    pub memory: Arc<Mutex<ContextMemory>>,
+    pub cancel: &'a CancelToken,
+    pub message_builders: &'a MessageBuilders,
+    pub live_callback: Option<&'a LiveEventCallback>,
+    pub record_step_usage: Option<&'a RecordStepUsageFn>,
+    pub wire_recorder: Option<&'a dyn WireOpRecorder>,
+}
+
 /// Run a single agent turn.
 ///
 /// The LLM provider is resolved through `llm_resolver` at the top of every
@@ -64,20 +79,8 @@ pub(crate) fn resolve_step_llm(llm_resolver: &dyn LlmResolver) -> EngineResult<A
 /// mid-turn model switch does not re-compute the gap injection until the
 /// next turn. This is accepted behavior, not a defect — the step's LLM
 /// calls themselves always use the freshly resolved provider.
-#[allow(clippy::too_many_arguments)]
-pub async fn run_turn(
-    config: RunTurnConfig,
-    llm_resolver: &dyn LlmResolver,
-    hooks: &dyn LoopHooks,
-    tools: &ToolManager,
-    validators: &mut ValidatorCache,
-    memory: Arc<Mutex<ContextMemory>>,
-    cancel: &CancelToken,
-    message_builders: &MessageBuilders,
-    live_callback: Option<&LiveEventCallback>,
-    record_step_usage: Option<&RecordStepUsageFn>,
-    wire_recorder: Option<&dyn WireOpRecorder>,
-) -> EngineResult<TurnResult> {
+pub async fn run_turn(inputs: RunTurnInputs<'_>) -> EngineResult<TurnResult> {
+    let RunTurnInputs { config, llm_resolver, hooks, tools, validators, memory, cancel, message_builders, live_callback, record_step_usage, wire_recorder } = inputs;
     let mut total_usage = LlmUsage::default();
     let mut steps: u32 = 0;
     let mut media_degraded_active = false;

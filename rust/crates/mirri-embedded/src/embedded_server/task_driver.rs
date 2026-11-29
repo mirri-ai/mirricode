@@ -41,6 +41,7 @@
 //! tick re-resolves the session through the W3 routing seam and breaks
 //! when no workspace owns it anymore — the same shape as the cron driver.
 
+use crate::embedded_server::message_handlers::RunEngineTurnInputs;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -200,27 +201,27 @@ impl EmbeddedServer {
                 // The notification delivery rides the same tick, after the
                 // sweep (a timeout-terminated task notifies in the same
                 // pass — its `timed_out` wording rides the XML).
-                deliver_due_notifications(
-                    settle_index.clone(),
-                    &registry,
-                    &turn_flows,
-                    &activity_trackers,
-                    &steer_buffers,
-                    &compaction_handles,
-                    &usage_model_key_handles,
-                    &llm_factory,
-                    &server_config,
-                    &flag_registry,
-                    turn_stall_timeout,
-                    turn_backstop_timeout,
-                    &in_flight_turns,
-                    &goal_chain_states,
-                    &goal_chain_resources,
-                    &provider_auth_failures,
-                    tool_result_home.clone(),
-                    &session,
-                    &sid,
-                )
+                deliver_due_notifications(DeliverDueNotificationsInputs {
+        index: settle_index.clone(),
+        registry: &registry,
+        turn_flows: &turn_flows,
+        activity_trackers: &activity_trackers,
+        steer_buffers: &steer_buffers,
+        compaction_handles: &compaction_handles,
+        usage_model_key_handles: &usage_model_key_handles,
+        llm_factory: &llm_factory,
+        server_config: &server_config,
+        flag_registry: &flag_registry,
+        turn_stall_timeout,
+        turn_backstop_timeout,
+        in_flight_turns: &in_flight_turns,
+        goal_chain_states: &goal_chain_states,
+        goal_chain_resources: &goal_chain_resources,
+        provider_auth_failures: &provider_auth_failures,
+        tool_result_home: tool_result_home.clone(),
+        session: &session,
+        session_id: &sid,
+    })
                 .await;
                 // The silence-warning scan (B-ADR-16 ① / BH8) rides the same
                 // tick, after the terminal notifications — an INDEPENDENT
@@ -257,33 +258,36 @@ impl EmbeddedServer {
     }
 }
 
+/// Parameter object for [`deliver_due_notifications`](fn@deliver_due_notifications) — one argument instead of 19.
+pub(super) struct DeliverDueNotificationsInputs<'a> {
+    pub index: Option<Arc<SessionIndex>>,
+    pub registry: &'a Arc<WorkspaceRegistry>,
+    pub turn_flows: &'a TurnFlowMap,
+    pub activity_trackers: &'a ActivityTrackerMap,
+    pub steer_buffers: &'a SteerBufferMap,
+    pub compaction_handles: &'a CompactionHandleMap,
+    pub usage_model_key_handles: &'a UsageModelKeyHandleMap,
+    pub llm_factory: &'a Option<Arc<dyn LlmFactory>>,
+    pub server_config: &'a Arc<std::sync::RwLock<mirri_core::ServerConfig>>,
+    pub flag_registry: &'a Arc<mirri_core::FlagRegistry>,
+    pub turn_stall_timeout: std::time::Duration,
+    pub turn_backstop_timeout: std::time::Duration,
+    pub in_flight_turns: &'a InFlightTurnsMap,
+    pub goal_chain_states: &'a super::goal_driver::GoalChainStateMap,
+    pub goal_chain_resources: &'a super::goal_driver::ChainResources,
+    pub provider_auth_failures: &'a std::sync::Mutex<HashMap<String, String>>,
+    pub tool_result_home: Option<std::path::PathBuf>,
+    pub session: &'a Arc<mirri_core::SessionScope>,
+    pub session_id: &'a str,
+}
+
 /// One notification-delivery tick: adjudicate the due set against the
 /// scan-based ledger, then deliver — park when busy, run turns when idle,
 /// and convert an all-notification steer buffer (the stranded state) into
 /// delivered turns. Serialized inside the driver loop (no new tasks are
 /// spawned — the delivery is naturally mutex-exclusive with the sweep).
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn deliver_due_notifications(
-    index: Option<Arc<SessionIndex>>,
-    registry: &Arc<WorkspaceRegistry>,
-    turn_flows: &TurnFlowMap,
-    activity_trackers: &ActivityTrackerMap,
-    steer_buffers: &SteerBufferMap,
-    compaction_handles: &CompactionHandleMap,
-    usage_model_key_handles: &UsageModelKeyHandleMap,
-    llm_factory: &Option<Arc<dyn LlmFactory>>,
-    server_config: &Arc<std::sync::RwLock<mirri_core::ServerConfig>>,
-    flag_registry: &Arc<mirri_core::FlagRegistry>,
-    turn_stall_timeout: std::time::Duration,
-    turn_backstop_timeout: std::time::Duration,
-    in_flight_turns: &InFlightTurnsMap,
-    goal_chain_states: &super::goal_driver::GoalChainStateMap,
-    goal_chain_resources: &super::goal_driver::ChainResources,
-    provider_auth_failures: &std::sync::Mutex<HashMap<String, String>>,
-    tool_result_home: Option<std::path::PathBuf>,
-    session: &Arc<mirri_core::SessionScope>,
-    session_id: &str,
-) {
+pub(super) async fn deliver_due_notifications(inputs: DeliverDueNotificationsInputs<'_>) {
+    let DeliverDueNotificationsInputs { index, registry, turn_flows, activity_trackers, steer_buffers, compaction_handles, usage_model_key_handles, llm_factory, server_config, flag_registry, turn_stall_timeout, turn_backstop_timeout, in_flight_turns, goal_chain_states, goal_chain_resources, provider_auth_failures, tool_result_home, session, session_id } = inputs;
     // SDR (goal-stop-freeze): a user-paused goal freezes the
     // notification loop — due (and stranded) notifications stay pending
     // until the goal resumes. Pausing must stop the machine, not just
@@ -1036,52 +1040,33 @@ pub(super) async fn run_injection_turn(
     // snapshot).
     super::mirror_reverse_rpc_callback_into_agent_config(agent, &reverse_rpc_callback);
 
-    let turn_end = run_engine_turn(
+    let turn_end = run_engine_turn(RunEngineTurnInputs {
         flow_handle,
-        // Notification-driver turns are engine-driven — the flow's
-        // default Interactive origin applies.
-        None,
-        agent.hook_engine(),
+        turn_origin: None,
+        agent_hook_engine: agent.hook_engine(),
         external_hook_env,
-        Arc::clone(flag_registry),
+        flag_registry: Arc::clone(flag_registry),
         agent_tools,
         memory,
-        // The notification turn's provider is built once per dispatch —
-        // fixed resolver (pre-switch semantics, ADR-007), reporting the
-        // alias it was pinned from so the usage rows carry the alias (A13).
-        std::sync::Arc::new(mirri_core::FixedLlmResolver::with_alias(llm, model_alias)),
-        vec![mirri_core::ContentPart::Text { text: prompt }],
+        llm_resolver: std::sync::Arc::new(mirri_core::FixedLlmResolver::with_alias(llm, model_alias)),
+        prompt: vec![mirri_core::ContentPart::Text { text: prompt }],
         origin,
-        // Notification turns never carry an admission stamp (ADR-006).
-        None,
-        Some(super::event_relay::live_chunk_callback(
-            event_bus,
-            addressee_id,
-            session_id,
-            Some(turn_id.clone()),
-        )),
-        turn_id.clone(),
-        Some(Arc::clone(&recorder)),
+        with_skills: None,
+        live_callback: Some(super::event_relay::live_chunk_callback( event_bus, addressee_id, session_id, Some(turn_id.clone()), )),
+        wire_turn_id: turn_id.clone(),
+        wire_recorder: Some(Arc::clone(&recorder)),
         permission_manager,
         reverse_rpc_callback,
-        session.tasks(),
-        session.todo_list(),
+        task_manager: session.tasks(),
+        todo_list: session.todo_list(),
         interaction_kernel,
-        cancel_token.clone(),
-        turn_stall_timeout,
-        turn_backstop_timeout,
-        // No mid-turn guard: the notification turn's consistency posture is
-        // out of invariant 2's scope (the interactive turn's journal is).
-        None,
-        // The inner session-halt gate (turn-cancellation-and-halt §5): a
-        // stop landing after this dispatch started must still refuse the
-        // notification turn's next LLM call.
-        Some(Arc::new({
-            let session = Arc::clone(session);
-            move || session.is_halted()
-        })),
-        (session_id.to_string(), addressee_id.to_string()),
-    )
+        cancel: cancel_token.clone(),
+        stall_timeout: turn_stall_timeout,
+        backstop_timeout: turn_backstop_timeout,
+        turn_abort_guard: None,
+        session_halted: Some(Arc::new({ let session = Arc::clone(session); move || session.is_halted() })),
+        stall_log_ids: (session_id.to_string(), addressee_id.to_string()),
+    })
     .await;
 
     match turn_end {

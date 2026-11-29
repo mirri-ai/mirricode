@@ -40,6 +40,7 @@ fn recent_turn_window_start(
     turn_starts.last().expect("non-empty after truncate") + 1
 }
 
+use mirri_core::subagent::host::SessionSubagentHostParts;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -158,6 +159,18 @@ struct CronAddParams {
     /// `cron`.
     #[serde(default)]
     interval: Option<mirri_core::cron::IntervalSpec>,
+}
+
+/// Parameter object for [`add_session_cron_task`](fn@add_session_cron_task) — one argument instead of 2.
+struct AddSessionCronTaskInputs<'a> {
+    pub params: &'a CronAddParams,
+    pub session_id: String,
+}
+
+/// Parameter object for [`add_workspace_cron_task`](fn@add_workspace_cron_task) — one argument instead of 2.
+struct AddWorkspaceCronTaskInputs<'a> {
+    pub params: &'a CronAddParams,
+    pub workspace_id: String,
 }
 
 impl EmbeddedServer {
@@ -666,18 +679,16 @@ impl EmbeddedServer {
             // lifecycle (`subagent.spawned`/`started`/`completed`/`failed`)
             // reaches the session's subscribers.
             let host = Arc::new(
-                mirri_core::SessionSubagentHost::new(
-                    Arc::downgrade(&session),
-                    Arc::clone(profile_manager),
-                    AgentId::new(DEFAULT_MAIN_AGENT_ID),
-                    agent_config.clone(),
-                    Arc::new(SubagentLlmAdapter(Arc::clone(llm_factory))),
-                    self.turn_flow_config_for(&resolved_model_alias),
-                    Some(Arc::new(crate::model_catalog::ConfigModelCatalog::new(
-                        Arc::clone(&self.config),
-                    ))),
-                    event_bus,
-                )
+                mirri_core::SessionSubagentHost::new(SessionSubagentHostParts {
+        session: Arc::downgrade(&session),
+        profile_manager: Arc::clone(profile_manager),
+        parent_agent_id: AgentId::new(DEFAULT_MAIN_AGENT_ID),
+        parent_config: agent_config.clone(),
+        llm_factory: Arc::new(SubagentLlmAdapter(Arc::clone(llm_factory))),
+        turn_flow_config: self.turn_flow_config_for(&resolved_model_alias),
+        model_catalog: Some(Arc::new(crate::model_catalog::ConfigModelCatalog::new( Arc::clone(&self.config), ))),
+        event_bus,
+    })
                 .with_nesting_limits(1, session.config().max_nesting_depth)
                 .with_turn_id_source(session_artifacts.as_ref().map(|a| a.turn_id_counter()))
                 .with_tool_result_home(self.home_dir().map(ToOwned::to_owned))
@@ -1666,18 +1677,16 @@ impl EmbeddedServer {
             // get-or-creates the main flow with it.
             let main_model_id = parent_config.model_id.clone();
             let host = Arc::new(
-                mirri_core::SessionSubagentHost::new(
-                    Arc::downgrade(&session),
-                    Arc::clone(profile_manager),
-                    AgentId::new(DEFAULT_MAIN_AGENT_ID),
-                    parent_config,
-                    Arc::new(SubagentLlmAdapter(Arc::clone(llm_factory))),
-                    flow_config,
-                    Some(Arc::new(crate::model_catalog::ConfigModelCatalog::new(
-                        Arc::clone(&self.config),
-                    ))),
-                    event_bus,
-                )
+                mirri_core::SessionSubagentHost::new(SessionSubagentHostParts {
+        session: Arc::downgrade(&session),
+        profile_manager: Arc::clone(profile_manager),
+        parent_agent_id: AgentId::new(DEFAULT_MAIN_AGENT_ID),
+        parent_config,
+        llm_factory: Arc::new(SubagentLlmAdapter(Arc::clone(llm_factory))),
+        turn_flow_config: flow_config,
+        model_catalog: Some(Arc::new(crate::model_catalog::ConfigModelCatalog::new( Arc::clone(&self.config), ))),
+        event_bus,
+    })
                 .with_nesting_limits(1, session.config().max_nesting_depth)
                 .with_turn_id_source(turn_id_source)
                 .with_tool_result_home(self.home_dir().map(ToOwned::to_owned))
@@ -2521,18 +2530,16 @@ impl EmbeddedServer {
             // get-or-creates the main flow with it.
             let main_model_id = parent_config.model_id.clone();
             let host = Arc::new(
-                mirri_core::SessionSubagentHost::new(
-                    Arc::downgrade(&new_session),
-                    Arc::clone(profile_manager),
-                    AgentId::new(DEFAULT_MAIN_AGENT_ID),
-                    parent_config,
-                    Arc::new(SubagentLlmAdapter(Arc::clone(llm_factory))),
-                    flow_config,
-                    Some(Arc::new(crate::model_catalog::ConfigModelCatalog::new(
-                        Arc::clone(&self.config),
-                    ))),
-                    event_bus,
-                )
+                mirri_core::SessionSubagentHost::new(SessionSubagentHostParts {
+        session: Arc::downgrade(&new_session),
+        profile_manager: Arc::clone(profile_manager),
+        parent_agent_id: AgentId::new(DEFAULT_MAIN_AGENT_ID),
+        parent_config,
+        llm_factory: Arc::new(SubagentLlmAdapter(Arc::clone(llm_factory))),
+        turn_flow_config: flow_config,
+        model_catalog: Some(Arc::new(crate::model_catalog::ConfigModelCatalog::new( Arc::clone(&self.config), ))),
+        event_bus,
+    })
                 .with_nesting_limits(1, new_session.config().max_nesting_depth)
                 .with_turn_id_source(turn_id_source)
                 .with_tool_result_home(self.home_dir().map(ToOwned::to_owned))
@@ -3145,18 +3152,16 @@ impl EmbeddedServer {
             // get-or-creates the main flow with it.
             let main_model_id = parent_config.model_id.clone();
             let host = Arc::new(
-                mirri_core::SessionSubagentHost::new(
-                    Arc::downgrade(&new_session),
-                    Arc::clone(profile_manager),
-                    AgentId::new(DEFAULT_MAIN_AGENT_ID),
-                    parent_config,
-                    Arc::new(SubagentLlmAdapter(Arc::clone(llm_factory))),
-                    flow_config,
-                    Some(Arc::new(crate::model_catalog::ConfigModelCatalog::new(
-                        Arc::clone(&self.config),
-                    ))),
-                    event_bus,
-                )
+                mirri_core::SessionSubagentHost::new(SessionSubagentHostParts {
+        session: Arc::downgrade(&new_session),
+        profile_manager: Arc::clone(profile_manager),
+        parent_agent_id: AgentId::new(DEFAULT_MAIN_AGENT_ID),
+        parent_config,
+        llm_factory: Arc::new(SubagentLlmAdapter(Arc::clone(llm_factory))),
+        turn_flow_config: flow_config,
+        model_catalog: Some(Arc::new(crate::model_catalog::ConfigModelCatalog::new( Arc::clone(&self.config), ))),
+        event_bus,
+    })
                 .with_nesting_limits(1, new_session.config().max_nesting_depth)
                 .with_turn_id_source(turn_id_source)
                 .with_tool_result_home(self.home_dir().map(ToOwned::to_owned))
@@ -4879,10 +4884,10 @@ impl EmbeddedServer {
         }
         match (params.session_id.clone(), params.workspace_id.clone()) {
             // The stage-1 session flow, unchanged.
-            (Some(session_id), None) => self.add_session_cron_task(&params, session_id).await,
+            (Some(session_id), None) => self.add_session_cron_task(AddSessionCronTaskInputs { params: &params, session_id, }).await,
             // The workspace arm (stage-2 T4 — A.1: 用户直建, origin User;
             // the structural validations live in the manager's add).
-            (None, Some(workspace_id)) => self.add_workspace_cron_task(&params, workspace_id).await,
+            (None, Some(workspace_id)) => self.add_workspace_cron_task(AddWorkspaceCronTaskInputs { params: &params, workspace_id, }).await,
             _ => Err(invalid_params(
                 "cron.add requires exactly one of sessionId or workspaceId",
             )),
@@ -4891,12 +4896,8 @@ impl EmbeddedServer {
 
     /// The session arm of `cron.add` — the stage-1 flow, extracted
     /// verbatim (T4: the entry split must not touch it).
-    #[allow(clippy::too_many_arguments)]
-    async fn add_session_cron_task(
-        &self,
-        params: &CronAddParams,
-        session_id: String,
-    ) -> Result<Value, EngineError> {
+    async fn add_session_cron_task(&self, inputs: AddSessionCronTaskInputs<'_>) -> Result<Value, EngineError> {
+        let AddSessionCronTaskInputs { params, session_id } = inputs;
         let session = self
             .resolve_session(&session_id)
             .await
@@ -4955,12 +4956,8 @@ impl EmbeddedServer {
     /// builds on demand (A14: the aggregate list shows such workspaces, so
     /// their creation and management faces must address them); an unknown
     /// id answers not_found.
-    #[allow(clippy::too_many_arguments)]
-    async fn add_workspace_cron_task(
-        &self,
-        params: &CronAddParams,
-        workspace_id: String,
-    ) -> Result<Value, EngineError> {
+    async fn add_workspace_cron_task(&self, inputs: AddWorkspaceCronTaskInputs<'_>) -> Result<Value, EngineError> {
+        let AddWorkspaceCronTaskInputs { params, workspace_id } = inputs;
         // A14: the form's workspace picker lists EVERY registered workspace
         // (the panel joins workspace.list), so a creation may target one
         // whose runtime was never built. A creation RPC is an explicit user

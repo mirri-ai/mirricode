@@ -350,6 +350,19 @@ pub async fn prepare_tool_call(
 // Execute + Finalize function
 // ---------------------------------------------------------------------------
 
+/// Parameter object for [`execute_tool_batch`](fn@execute_tool_batch) — one argument instead of 9.
+pub struct ExecuteToolBatchInputs<'a> {
+    pub ready: Vec<PreparedToolCall>,
+    pub blocked: Vec<BlockedToolCall>,
+    pub synthetic: Vec<SyntheticToolCall>,
+    pub turn_id: &'a str,
+    pub step: u32,
+    pub cancel: &'a CancelToken,
+    pub live_callback: Option<&'a crate::loop_engine::LiveEventCallback>,
+    pub hooks: &'a dyn LoopHooks,
+    pub wait_registry: Option<&'a std::sync::Arc<crate::turn_flow::WaitRegistry>>,
+}
+
 /// Execute a batch of tool calls: schedule, execute, finalize.
 ///
 /// Takes the three output lists from the prepare phase:
@@ -365,34 +378,24 @@ pub async fn prepare_tool_call(
 ///
 /// Returns `(tool_call_id, ToolResult)` pairs. The caller is responsible for
 /// re-ordering by matching `tool_call_id` against the original provider order.
-#[allow(clippy::too_many_arguments)]
-pub async fn execute_tool_batch(
-    ready: Vec<PreparedToolCall>,
-    blocked: Vec<BlockedToolCall>,
-    synthetic: Vec<SyntheticToolCall>,
-    turn_id: &str,
-    step: u32,
-    cancel: &CancelToken,
-    live_callback: Option<&crate::loop_engine::LiveEventCallback>,
-    hooks: &dyn LoopHooks,
-    wait_registry: Option<&std::sync::Arc<crate::turn_flow::WaitRegistry>>,
-) -> Vec<(String, ToolResult)> {
+pub async fn execute_tool_batch(inputs: ExecuteToolBatchInputs<'_>) -> Vec<(String, ToolResult)> {
+    let ExecuteToolBatchInputs { ready, blocked, synthetic, turn_id, step, cancel, live_callback, hooks, wait_registry } = inputs;
     let mut results: Vec<(String, ToolResult)> = Vec::new();
 
     // Collect blocked results (error results)
     for b in blocked {
         results.push((
             b.tool_call_id.clone(),
-            finalize_unless_confession(
-                b.tool_call_id,
-                b.tool_name,
-                b.args,
-                ToolResult::error(b.reason),
-                turn_id,
-                step,
-                cancel,
-                hooks,
-            )
+            finalize_unless_confession(FinalizeUnlessConfessionInputs {
+        tool_call_id: b.tool_call_id,
+        tool_name: b.tool_name,
+        args: b.args,
+        result: ToolResult::error(b.reason),
+        turn_id,
+        step,
+        cancel,
+        hooks,
+    })
             .await,
         ));
     }
@@ -401,16 +404,16 @@ pub async fn execute_tool_batch(
     for s in synthetic {
         results.push((
             s.tool_call_id.clone(),
-            finalize_unless_confession(
-                s.tool_call_id,
-                s.tool_name,
-                s.args,
-                s.result,
-                turn_id,
-                step,
-                cancel,
-                hooks,
-            )
+            finalize_unless_confession(FinalizeUnlessConfessionInputs {
+        tool_call_id: s.tool_call_id,
+        tool_name: s.tool_name,
+        args: s.args,
+        result: s.result,
+        turn_id,
+        step,
+        cancel,
+        hooks,
+    })
             .await,
         ));
     }
@@ -469,21 +472,33 @@ pub async fn execute_tool_batch(
     for (tool_call_id, tool_name, args, result) in exec_results {
         results.push((
             tool_call_id.clone(),
-            finalize_unless_confession(
-                tool_call_id,
-                tool_name,
-                args,
-                result,
-                turn_id,
-                step,
-                cancel,
-                hooks,
-            )
+            finalize_unless_confession(FinalizeUnlessConfessionInputs {
+        tool_call_id,
+        tool_name,
+        args,
+        result,
+        turn_id,
+        step,
+        cancel,
+        hooks,
+    })
             .await,
         ));
     }
 
     results
+}
+
+/// Parameter object for [`finalize_unless_confession`](fn@finalize_unless_confession) — one argument instead of 8.
+struct FinalizeUnlessConfessionInputs<'a> {
+    pub tool_call_id: String,
+    pub tool_name: String,
+    pub args: serde_json::Value,
+    pub result: ToolResult,
+    pub turn_id: &'a str,
+    pub step: u32,
+    pub cancel: &'a CancelToken,
+    pub hooks: &'a dyn LoopHooks,
 }
 
 /// Finalize a result with the `finalize_tool_result` hook — unless the result
@@ -495,21 +510,12 @@ pub async fn execute_tool_batch(
 /// turn it into a `stop_turn` — the settle gate owns how a cancelled turn
 /// ends. Every result-collection path of [`execute_tool_batch`] goes through
 /// this function, so no path can bypass the bypass.
-#[allow(clippy::too_many_arguments)]
-async fn finalize_unless_confession(
-    tool_call_id: String,
-    tool_name: String,
-    args: serde_json::Value,
-    result: ToolResult,
-    turn_id: &str,
-    step: u32,
-    cancel: &CancelToken,
-    hooks: &dyn LoopHooks,
-) -> ToolResult {
+async fn finalize_unless_confession(inputs: FinalizeUnlessConfessionInputs<'_>) -> ToolResult {
+    let FinalizeUnlessConfessionInputs { tool_call_id, tool_name, args, result, turn_id, step, cancel, hooks } = inputs;
     if result.note.as_deref() == Some(CANCELLED_BY_USER_STOP_NOTE) {
         return result;
     }
-    finalize_result(
+    finalize_result(FinalizeResultInputs {
         tool_call_id,
         tool_name,
         args,
@@ -518,25 +524,28 @@ async fn finalize_unless_confession(
         step,
         cancel,
         hooks,
-    )
+    })
     .await
+}
+
+/// Parameter object for [`finalize_result`](fn@finalize_result) — one argument instead of 8.
+struct FinalizeResultInputs<'a> {
+    pub tool_call_id: String,
+    pub tool_name: String,
+    pub args: serde_json::Value,
+    pub result: ToolResult,
+    pub turn_id: &'a str,
+    pub step: u32,
+    pub cancel: &'a CancelToken,
+    pub hooks: &'a dyn LoopHooks,
 }
 
 /// Run the `finalize_tool_result` hook on a single result.
 ///
 /// If the hook returns an error, the result is replaced with an error result.
 /// If the hook returns `stop_turn: true`, the result's `stop_turn` flag is set.
-#[allow(clippy::too_many_arguments)]
-async fn finalize_result(
-    tool_call_id: String,
-    tool_name: String,
-    args: serde_json::Value,
-    mut result: ToolResult,
-    turn_id: &str,
-    step: u32,
-    cancel: &CancelToken,
-    hooks: &dyn LoopHooks,
-) -> ToolResult {
+async fn finalize_result(inputs: FinalizeResultInputs<'_>) -> ToolResult {
+    let FinalizeResultInputs { tool_call_id, tool_name, args, mut result, turn_id, step, cancel, hooks } = inputs;
     let finalize_ctx = FinalizeToolContext {
         turn_id: turn_id.to_string(),
         step,
@@ -589,6 +598,20 @@ fn notify_dispatched(
     }
 }
 
+/// Parameter object for [`run_tool_batch`](fn@run_tool_batch) — one argument instead of 10.
+pub struct RunToolBatchInputs<'a> {
+    pub tool_calls: &'a [(String, String, String)],
+    pub tools: &'a ToolManager,
+    pub validators: &'a mut ValidatorCache,
+    pub turn_id: &'a str,
+    pub step: u32,
+    pub cancel: &'a CancelToken,
+    pub live_callback: Option<&'a crate::loop_engine::LiveEventCallback>,
+    pub hooks: &'a dyn LoopHooks,
+    pub dispatch: Option<&'a mut (dyn FnMut(&DispatchedToolCall<'_>) + Send)>,
+    pub wait_registry: Option<&'a std::sync::Arc<crate::turn_flow::WaitRegistry>>,
+}
+
 /// Run the full pipeline for a batch of tool calls.
 ///
 /// This is a convenience function that:
@@ -607,19 +630,8 @@ fn notify_dispatched(
 /// blocked/synthetic calls the args they settled on.
 ///
 /// Returns `(tool_call_id, ToolResult)` pairs.
-#[allow(clippy::too_many_arguments)]
-pub async fn run_tool_batch(
-    tool_calls: &[(String, String, String)],
-    tools: &ToolManager,
-    validators: &mut ValidatorCache,
-    turn_id: &str,
-    step: u32,
-    cancel: &CancelToken,
-    live_callback: Option<&crate::loop_engine::LiveEventCallback>,
-    hooks: &dyn LoopHooks,
-    mut dispatch: Option<&mut (dyn FnMut(&DispatchedToolCall<'_>) + Send)>,
-    wait_registry: Option<&std::sync::Arc<crate::turn_flow::WaitRegistry>>,
-) -> Vec<(String, ToolResult)> {
+pub async fn run_tool_batch(inputs: RunToolBatchInputs<'_>) -> Vec<(String, ToolResult)> {
+    let RunToolBatchInputs { tool_calls, tools, validators, turn_id, step, cancel, live_callback, hooks, mut dispatch, wait_registry } = inputs;
     // Preflight all tool calls
     let mut ready: Vec<PreparedToolCall> = Vec::new();
     let mut blocked: Vec<BlockedToolCall> = Vec::new();
@@ -708,7 +720,7 @@ pub async fn run_tool_batch(
     }
 
     // Execute + finalize
-    execute_tool_batch(
+    execute_tool_batch(ExecuteToolBatchInputs {
         ready,
         blocked,
         synthetic,
@@ -718,7 +730,7 @@ pub async fn run_tool_batch(
         live_callback,
         hooks,
         wait_registry,
-    )
+    })
     .await
 }
 
@@ -887,22 +899,18 @@ mod tests {
         let entered = Arc::new(AtomicUsize::new(0));
         let mut tools = ToolManager::new();
         tools.register_builtin(Arc::new(HangingTool::new("HangForFinalizeBypass", entered)));
-        run_tool_batch(
-            &[(
-                "HangForFinalizeBypass".to_string(),
-                "{}".to_string(),
-                tool_call_id.to_string(),
-            )],
-            &tools,
-            &mut ValidatorCache::new(),
-            "test-turn",
-            1,
-            &cancel,
-            None,
-            hooks,
-            None,
-            None,
-        )
+        run_tool_batch(RunToolBatchInputs {
+        tool_calls: &[( "HangForFinalizeBypass".to_string(), "{}".to_string(), tool_call_id.to_string(), )],
+        tools: &tools,
+        validators: &mut ValidatorCache::new(),
+        turn_id: "test-turn",
+        step: 1,
+        cancel: &cancel,
+        live_callback: None,
+        hooks,
+        dispatch: None,
+        wait_registry: None,
+    })
         .await
     }
 
@@ -1031,32 +1039,28 @@ mod tests {
         let batch = tokio::spawn({
             let cancel = cancel.clone();
             async move {
-                run_tool_batch(
-                    &[
-                        (
-                            "HangMidflight".to_string(),
-                            "{}".to_string(),
-                            "call-hang".to_string(),
-                        ),
-                        // A non-conflicting success leg — the second task
-                        // that makes the batch take the concurrent path (the
-                        // only one with the mid-flight race).
-                        (
-                            "HangMidflight".to_string(),
-                            "{\"leg\":\"second\"}".to_string(),
-                            "call-sibling".to_string(),
-                        ),
-                    ],
-                    &tools,
-                    &mut ValidatorCache::new(),
-                    "test-turn",
-                    1,
-                    &cancel,
-                    None,
-                    &hooks,
-                    None,
-                    None,
-                )
+                run_tool_batch(RunToolBatchInputs {
+        // A non-conflicting success leg — the second task that makes the
+        // batch take the concurrent path (the only one with the mid-flight
+        // race).
+        tool_calls: &[
+            ("HangMidflight".to_string(), "{}".to_string(), "call-hang".to_string()),
+            (
+                "HangMidflight".to_string(),
+                "{\"leg\":\"second\"}".to_string(),
+                "call-sibling".to_string(),
+            ),
+        ],
+        tools: &tools,
+        validators: &mut ValidatorCache::new(),
+        turn_id: "test-turn",
+        step: 1,
+        cancel: &cancel,
+        live_callback: None,
+        hooks: &hooks,
+        dispatch: None,
+        wait_registry: None,
+    })
                 .await
             }
         });
@@ -1109,22 +1113,18 @@ mod tests {
         let tools = ToolManager::new();
 
         // When: the batch settles
-        let results = run_tool_batch(
-            &[(
-                "NoSuchTool".to_string(),
-                "{}".to_string(),
-                "call-missing".to_string(),
-            )],
-            &tools,
-            &mut ValidatorCache::new(),
-            "test-turn",
-            1,
-            &cancel,
-            None,
-            &hooks,
-            None,
-            None,
-        )
+        let results = run_tool_batch(RunToolBatchInputs {
+        tool_calls: &[( "NoSuchTool".to_string(), "{}".to_string(), "call-missing".to_string(), )],
+        tools: &tools,
+        validators: &mut ValidatorCache::new(),
+        turn_id: "test-turn",
+        step: 1,
+        cancel: &cancel,
+        live_callback: None,
+        hooks: &hooks,
+        dispatch: None,
+        wait_registry: None,
+    })
         .await;
 
         // Then: the bypass is scoped to confessions — an ordinary result still

@@ -4989,6 +4989,18 @@ impl From<mirri_transport::adapter::EngineError> for RpcError {
 // Transport registry
 // ===========================================================================
 
+/// Parameter object for [`build_transport_registry`](fn@build_transport_registry) — one argument instead of 8.
+pub struct BuildTransportRegistryInputs {
+    pub engine: Arc<dyn mirri_transport::adapter::EngineAdapter>,
+    pub session_manager: Arc<SessionManager>,
+    pub server_id: String,
+    pub session_event_channels: Arc<SessionEventChannelRegistry>,
+    pub in_flight_turns: InFlightTurns,
+    pub routing: Arc<dyn SessionRouting>,
+    pub config: Arc<RwLock<ServerConfig>>,
+    pub file_index: FileIndexRegistry,
+}
+
 /// Populate the transport registry — the handlers that stay on the server.
 ///
 /// After the M5-B3a thinning exactly 25 handlers are registered here (see
@@ -5015,17 +5027,8 @@ impl From<mirri_transport::adapter::EngineError> for RpcError {
 /// E9 added the shared file index registry as the 8th composition input —
 /// clippy's 7-argument ceiling yields here rather than bundling the
 /// well-named pieces into an opaque struct.
-#[allow(clippy::too_many_arguments)]
-pub fn build_transport_registry(
-    engine: Arc<dyn mirri_transport::adapter::EngineAdapter>,
-    session_manager: Arc<SessionManager>,
-    server_id: String,
-    session_event_channels: Arc<SessionEventChannelRegistry>,
-    in_flight_turns: InFlightTurns,
-    routing: Arc<dyn SessionRouting>,
-    config: Arc<RwLock<ServerConfig>>,
-    file_index: FileIndexRegistry,
-) -> RpcRegistry {
+pub fn build_transport_registry(inputs: BuildTransportRegistryInputs) -> RpcRegistry {
+    let BuildTransportRegistryInputs { engine, session_manager, server_id, session_event_channels, in_flight_turns, routing, config, file_index } = inputs;
     let handlers: Vec<Arc<dyn RpcHandler>> = vec![
         // Session domain — the transport-owned rows.
         Arc::new(
@@ -9144,16 +9147,16 @@ mod tests {
         let in_flight: InFlightTurns = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
 
         // When the transport registry is built
-        let registry = build_transport_registry(
-            noop_engine(),
-            Arc::clone(&manager),
-            "registry-surface-server".to_string(),
-            channels,
-            in_flight,
-            Arc::new(SingleManagerRouting::live(Arc::clone(&manager))),
-            Arc::new(RwLock::new(mirri_core::ServerConfig::default())),
-            FileIndexRegistry::new(),
-        );
+        let registry = build_transport_registry(BuildTransportRegistryInputs {
+        engine: noop_engine(),
+        session_manager: Arc::clone(&manager),
+        server_id: "registry-surface-server".to_string(),
+        session_event_channels: channels,
+        in_flight_turns: in_flight,
+        routing: Arc::new(SingleManagerRouting::live(Arc::clone(&manager))),
+        config: Arc::new(RwLock::new(mirri_core::ServerConfig::default())),
+        file_index: FileIndexRegistry::new(),
+    });
 
         // Then it registers exactly the 23 transport-owned methods
         let mut actual: Vec<&str> = registry.list_methods();
@@ -9206,16 +9209,16 @@ mod tests {
         let manager = Arc::new(SessionManager::new(workspace));
         let channels = Arc::new(SessionEventChannelRegistry::new(256));
         let in_flight: InFlightTurns = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
-        let registry = build_transport_registry(
-            noop_engine(),
-            Arc::clone(&manager),
-            "registry-facts-server".to_string(),
-            channels,
-            in_flight,
-            Arc::new(SingleManagerRouting::live(Arc::clone(&manager))),
-            Arc::new(RwLock::new(mirri_core::ServerConfig::default())),
-            FileIndexRegistry::new(),
-        );
+        let registry = build_transport_registry(BuildTransportRegistryInputs {
+        engine: noop_engine(),
+        session_manager: Arc::clone(&manager),
+        server_id: "registry-facts-server".to_string(),
+        session_event_channels: channels,
+        in_flight_turns: in_flight,
+        routing: Arc::new(SingleManagerRouting::live(Arc::clone(&manager))),
+        config: Arc::new(RwLock::new(mirri_core::ServerConfig::default())),
+        file_index: FileIndexRegistry::new(),
+    });
         let methods: HashSet<&str> = registry.list_methods().into_iter().collect();
 
         // Then every registered method is a serve-surface fact...

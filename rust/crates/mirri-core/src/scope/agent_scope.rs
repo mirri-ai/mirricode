@@ -133,6 +133,24 @@ pub struct AgentScope {
     base_system_prompt: RwLock<Option<String>>,
 }
 
+/// Parameter object for [`new`](fn@new) — one argument instead of 14.
+pub struct AgentScopeParts {
+    pub id: AgentId,
+    pub config: AgentScopeConfig,
+    pub session_id: String,
+    pub todo_list: Arc<TodoList>,
+    pub tasks: Arc<TaskManager>,
+    pub cron: Arc<CronManager>,
+    pub goal: Arc<GoalManager>,
+    pub plan: Arc<PlanManager>,
+    pub collaboration: Arc<CollaborationManager>,
+    pub hook_engine: Arc<HookEngine>,
+    pub swarm_mode: Arc<Mutex<SwarmModeService>>,
+    pub skill_catalog: Arc<SkillCatalog>,
+    pub workspace_paths: Option<Arc<WorkspacePaths>>,
+    pub wire_recorder: crate::scope::SessionWireLog,
+}
+
 impl AgentScope {
     /// Create a new agent scope with fresh engine components.
     ///
@@ -152,23 +170,8 @@ impl AgentScope {
     /// `None` disables file-tool path validation. The `wire_recorder` is the
     /// session's wire-log handle — the goal/plan tools persist their
     /// mutations through it (an empty-slot handle records nothing).
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        id: AgentId,
-        config: AgentScopeConfig,
-        session_id: String,
-        todo_list: Arc<TodoList>,
-        tasks: Arc<TaskManager>,
-        cron: Arc<CronManager>,
-        goal: Arc<GoalManager>,
-        plan: Arc<PlanManager>,
-        collaboration: Arc<CollaborationManager>,
-        hook_engine: Arc<HookEngine>,
-        swarm_mode: Arc<Mutex<SwarmModeService>>,
-        skill_catalog: Arc<SkillCatalog>,
-        workspace_paths: Option<Arc<WorkspacePaths>>,
-        wire_recorder: crate::scope::SessionWireLog,
-    ) -> Self {
+    pub fn new(inputs: AgentScopeParts) -> Self {
+        let AgentScopeParts { id, config, session_id, todo_list, tasks, cron, goal, plan, collaboration, hook_engine, swarm_mode, skill_catalog, workspace_paths, wire_recorder } = inputs;
         // Build the shared tool manager FIRST (B1 D-50): the Agent tool's
         // background gate consults the live activation state, so it must
         // capture a handle to the same manager the tools register into.

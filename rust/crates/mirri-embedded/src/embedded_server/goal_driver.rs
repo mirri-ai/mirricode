@@ -17,6 +17,7 @@
 //! artifact-resolution path the cron/task drivers use to reach the
 //! session's event bus without holding the server.
 
+use crate::embedded_server::message_handlers::RunEngineTurnInputs;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -523,26 +524,26 @@ fn launch_goal_chain(args: ChainArgs, res: ChainResources) {
             // flow get-or-create + the wire bracket writes (the TOCTOU
             // dissolve: the bracket writes only while this task owns the
             // flow) — `run_engine_turn` takes its own lock afterwards.
-            let outcome = inject_goal_continuation_turn(
-                &registry,
-                &turn_flows,
-                &activity_trackers,
-                &steer_buffers,
-                &compaction_handles,
-                &usage_model_key_handles,
-                &llm_factory,
-                &in_flight_turns,
-                &server_config,
-                &flag_registry,
-                index.clone(),
-                turn_stall_timeout,
-                turn_backstop_timeout,
-                tool_result_home.as_deref(),
-                &provider_auth_failures,
-                &session,
-                &agent_id,
-                &session_id,
-            )
+            let outcome = inject_goal_continuation_turn(InjectGoalContinuationInputs {
+        registry: &registry,
+        turn_flows: &turn_flows,
+        activity_trackers: &activity_trackers,
+        steer_buffers: &steer_buffers,
+        compaction_handles: &compaction_handles,
+        usage_model_key_handles: &usage_model_key_handles,
+        llm_factory: &llm_factory,
+        in_flight_turns: &in_flight_turns,
+        server_config: &server_config,
+        flag_registry: &flag_registry,
+        index: index.clone(),
+        turn_stall_timeout,
+        turn_backstop_timeout,
+        tool_result_home: tool_result_home.as_deref(),
+        provider_auth_failures: &provider_auth_failures,
+        session: &session,
+        agent_id: &agent_id,
+        session_id: &session_id,
+    })
             .await;
             // A `None` outcome means the flow was busy (a user turn won
             // the race) — exit; the user turn's settlement re-enters the
@@ -693,31 +694,34 @@ pub(super) fn reset_goal_chain_guards(states: &GoalChainStateMap, session_id: &s
     }
 }
 
+/// Parameter object for [`inject_goal_continuation_turn`](fn@inject_goal_continuation_turn) — one argument instead of 18.
+struct InjectGoalContinuationInputs<'a> {
+    pub registry: &'a Arc<WorkspaceRegistry>,
+    pub turn_flows: &'a TurnFlowMap,
+    pub activity_trackers: &'a ActivityTrackerMap,
+    pub steer_buffers: &'a SteerBufferMap,
+    pub compaction_handles: &'a CompactionHandleMap,
+    pub usage_model_key_handles: &'a UsageModelKeyHandleMap,
+    pub llm_factory: &'a Option<Arc<dyn LlmFactory>>,
+    pub in_flight_turns: &'a InFlightTurnsMap,
+    pub server_config: &'a Arc<std::sync::RwLock<mirri_core::ServerConfig>>,
+    pub flag_registry: &'a Arc<mirri_core::FlagRegistry>,
+    pub index: Option<Arc<SessionIndex>>,
+    pub turn_stall_timeout: std::time::Duration,
+    pub turn_backstop_timeout: std::time::Duration,
+    pub tool_result_home: Option<&'a std::path::Path>,
+    pub provider_auth_failures: &'a std::sync::Mutex<HashMap<String, String>>,
+    pub session: &'a Arc<SessionScope>,
+    pub agent_id: &'a str,
+    pub session_id: &'a str,
+}
+
 /// Inject one goal continuation turn — the cron `inject_cron_prompt`
 /// flow with the goal continuation origin/prompt, and the settle block
 /// the cron settle site established. The caller (the chain loop) holds
 /// the flow's try-lock for the whole call.
-#[allow(clippy::too_many_arguments)]
-async fn inject_goal_continuation_turn(
-    registry: &Arc<WorkspaceRegistry>,
-    turn_flows: &TurnFlowMap,
-    activity_trackers: &ActivityTrackerMap,
-    steer_buffers: &SteerBufferMap,
-    compaction_handles: &CompactionHandleMap,
-    usage_model_key_handles: &UsageModelKeyHandleMap,
-    llm_factory: &Option<Arc<dyn LlmFactory>>,
-    in_flight_turns: &InFlightTurnsMap,
-    server_config: &Arc<std::sync::RwLock<mirri_core::ServerConfig>>,
-    flag_registry: &Arc<mirri_core::FlagRegistry>,
-    index: Option<Arc<SessionIndex>>,
-    turn_stall_timeout: std::time::Duration,
-    turn_backstop_timeout: std::time::Duration,
-    tool_result_home: Option<&std::path::Path>,
-    provider_auth_failures: &std::sync::Mutex<HashMap<String, String>>,
-    session: &Arc<SessionScope>,
-    agent_id: &str,
-    session_id: &str,
-) -> Option<ChainTurnOutcome> {
+async fn inject_goal_continuation_turn(inputs: InjectGoalContinuationInputs<'_>) -> Option<ChainTurnOutcome> {
+    let InjectGoalContinuationInputs { registry, turn_flows, activity_trackers, steer_buffers, compaction_handles, usage_model_key_handles, llm_factory, in_flight_turns, server_config, flag_registry, index, turn_stall_timeout, turn_backstop_timeout, tool_result_home, provider_auth_failures, session, agent_id, session_id } = inputs;
     // The try-lock gate (the TOCTOU dissolve): a user turn that already
     // owns the flow means the chain yields — NOTHING is written (no wire
     // bracket, no event). The user turn's own settlement re-enters the
@@ -918,52 +922,33 @@ async fn inject_goal_continuation_turn(
         .clone();
     super::mirror_reverse_rpc_callback_into_agent_config(&agent, &reverse_rpc_callback);
 
-    let turn_end = run_engine_turn(
+    let turn_end = run_engine_turn(RunEngineTurnInputs {
         flow_handle,
-        // Goal-chain turns are engine-driven, not user- or cron-driven —
-        // the flow's default Interactive origin applies.
-        None,
-        agent.hook_engine(),
+        turn_origin: None,
+        agent_hook_engine: agent.hook_engine(),
         external_hook_env,
-        Arc::clone(flag_registry),
+        flag_registry: Arc::clone(flag_registry),
         agent_tools,
         memory,
-        std::sync::Arc::new(mirri_core::FixedLlmResolver::with_alias(llm, model_alias)),
-        vec![ContentPart::Text {
-            text: GOAL_CONTINUATION_PROMPT.to_string(),
-        }],
-        PromptOrigin::SystemTrigger,
-        // Continuation turns never carry an admission stamp (ADR-006).
-        None,
-        Some(super::event_relay::live_chunk_callback(
-            &artifacts.event_bus,
-            agent_id,
-            session_id,
-            Some(turn_id.clone()),
-        )),
-        turn_id.clone(),
-        Some(Arc::clone(session) as Arc<dyn mirri_core::WireOpRecorder>),
+        llm_resolver: std::sync::Arc::new(mirri_core::FixedLlmResolver::with_alias(llm, model_alias)),
+        prompt: vec![ContentPart::Text { text: GOAL_CONTINUATION_PROMPT.to_string(), }],
+        origin: PromptOrigin::SystemTrigger,
+        with_skills: None,
+        live_callback: Some(super::event_relay::live_chunk_callback( &artifacts.event_bus, agent_id, session_id, Some(turn_id.clone()), )),
+        wire_turn_id: turn_id.clone(),
+        wire_recorder: Some(Arc::clone(session) as Arc<dyn mirri_core::WireOpRecorder>),
         permission_manager,
         reverse_rpc_callback,
-        session.tasks(),
-        session.todo_list(),
+        task_manager: session.tasks(),
+        todo_list: session.todo_list(),
         interaction_kernel,
-        cancel_token.clone(),
-        turn_stall_timeout,
-        turn_backstop_timeout,
-        // No mid-turn guard: the continuation turn's consistency posture
-        // is out of invariant 2's scope (the interactive turn's journal
-        // is).
-        None,
-        // The inner session-halt gate (turn-cancellation-and-halt §5): a
-        // stop landing after this continuation started must still refuse
-        // its next LLM call.
-        Some(Arc::new({
-            let session = Arc::clone(session);
-            move || session.is_halted()
-        })),
-        (session_id.to_string(), agent_id.to_string()),
-    )
+        cancel: cancel_token.clone(),
+        stall_timeout: turn_stall_timeout,
+        backstop_timeout: turn_backstop_timeout,
+        turn_abort_guard: None,
+        session_halted: Some(Arc::new({ let session = Arc::clone(session); move || session.is_halted() })),
+        stall_log_ids: (session_id.to_string(), agent_id.to_string()),
+    })
     .await;
 
     // The settle block the cron settle site established: coerce →

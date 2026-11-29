@@ -5680,19 +5680,17 @@ async fn should_map_provenance_fields_identically_when_written_from_all_producti
     ]);
     let hooks_memory = Arc::new(Mutex::new(seed_provenance_memory()));
     let hooks_turn = hooks_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "x".repeat(200),
-            }],
-            PromptOrigin::User,
-            Arc::clone(&hooks_memory),
-            &ToolManager::new(),
-            Arc::new(FixedLlmResolver::new(Arc::new(hooks_llm))),
-            &CancelToken::new(),
-            &mut ValidatorCache::new(),
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "x".repeat(200), }],
+        origin: PromptOrigin::User,
+        memory: Arc::clone(&hooks_memory),
+        tools: &ToolManager::new(),
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(hooks_llm))),
+        cancel: &CancelToken::new(),
+        validators: &mut ValidatorCache::new(),
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("the hooks-path turn should succeed");
     assert_eq!(hooks_turn.stop_reason, mirri_core::TurnStopReason::EndTurn);
@@ -5760,19 +5758,17 @@ async fn should_map_provenance_fields_identically_when_written_from_all_producti
     ]);
     let block_memory = Arc::new(Mutex::new(seed_provenance_memory()));
     let block_turn = block_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "x".repeat(200),
-            }],
-            PromptOrigin::User,
-            Arc::clone(&block_memory),
-            &ToolManager::new(),
-            Arc::new(FixedLlmResolver::new(Arc::new(block_llm))),
-            &CancelToken::new(),
-            &mut ValidatorCache::new(),
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "x".repeat(200), }],
+        origin: PromptOrigin::User,
+        memory: Arc::clone(&block_memory),
+        tools: &ToolManager::new(),
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(block_llm))),
+        cancel: &CancelToken::new(),
+        validators: &mut ValidatorCache::new(),
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("the block-path turn should recover and succeed");
     assert_eq!(block_turn.stop_reason, mirri_core::TurnStopReason::EndTurn);
@@ -5868,19 +5864,17 @@ async fn should_not_persist_an_apply_record_when_the_must_shrink_guard_refuses()
     assert_eq!(hooks_pre.len(), 3);
 
     let hooks_turn = hooks_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "x".repeat(200),
-            }],
-            PromptOrigin::User,
-            Arc::clone(&hooks_memory),
-            &ToolManager::new(),
-            Arc::new(FixedLlmResolver::new(Arc::new(hooks_llm))),
-            &CancelToken::new(),
-            &mut ValidatorCache::new(),
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "x".repeat(200), }],
+        origin: PromptOrigin::User,
+        memory: Arc::clone(&hooks_memory),
+        tools: &ToolManager::new(),
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(hooks_llm))),
+        cancel: &CancelToken::new(),
+        validators: &mut ValidatorCache::new(),
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("the turn must survive a refused compaction");
     assert_eq!(hooks_turn.stop_reason, mirri_core::TurnStopReason::EndTurn);
@@ -5985,19 +5979,17 @@ async fn should_not_persist_an_apply_record_when_the_must_shrink_guard_refuses()
     let block_pre = history_snapshot(&block_memory.lock().unwrap_or_else(|e| e.into_inner()));
 
     let block_turn = block_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "x".repeat(200),
-            }],
-            PromptOrigin::User,
-            Arc::clone(&block_memory),
-            &ToolManager::new(),
-            Arc::new(FixedLlmResolver::new(Arc::new(block_llm))),
-            &CancelToken::new(),
-            &mut ValidatorCache::new(),
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "x".repeat(200), }],
+        origin: PromptOrigin::User,
+        memory: Arc::clone(&block_memory),
+        tools: &ToolManager::new(),
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(block_llm))),
+        cancel: &CancelToken::new(),
+        validators: &mut ValidatorCache::new(),
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("the block-path turn must recover from a refused compaction");
     assert_eq!(block_turn.stop_reason, mirri_core::TurnStopReason::EndTurn);
@@ -14588,19 +14580,17 @@ async fn should_complete_with_end_turn_when_basic_turn_runs() {
     let mut turn_flow = TurnFlow::new(TurnFlowConfig::default());
 
     let result = turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "Hello".to_string(),
-            }],
-            PromptOrigin::User,
-            memory,
-            &tools,
-            Arc::new(FixedLlmResolver::new(Arc::new(llm))),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "Hello".to_string(), }],
+        origin: PromptOrigin::User,
+        memory,
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(llm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("turn should succeed");
 
@@ -14626,19 +14616,17 @@ async fn should_stamp_a_wall_clock_completion_instant_when_a_turn_runs_to_comple
         .expect("the test clock must be after the Unix epoch")
         .as_millis() as u64;
     let result = turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "Hello".to_string(),
-            }],
-            PromptOrigin::User,
-            memory,
-            &tools,
-            Arc::new(FixedLlmResolver::new(Arc::new(llm))),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "Hello".to_string(), }],
+        origin: PromptOrigin::User,
+        memory,
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(llm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("turn should succeed");
     let after_ms = std::time::SystemTime::now()
@@ -14705,19 +14693,17 @@ async fn should_publish_the_auto_compaction_lifecycle_when_a_turns_context_excee
 
     // When a turn runs with a user message big enough to trip the threshold
     let result = turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "x".repeat(200),
-            }],
-            PromptOrigin::User,
-            memory,
-            &tools,
-            Arc::new(FixedLlmResolver::new(Arc::new(llm))),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "x".repeat(200), }],
+        origin: PromptOrigin::User,
+        memory,
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(llm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("turn should succeed");
     assert_eq!(result.stop_reason, TurnStopReason::EndTurn);
@@ -14833,19 +14819,17 @@ async fn should_attribute_auto_compaction_events_to_the_flow_agent_when_threshol
 
     // When the turn trips the threshold
     let result = turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "x".repeat(200),
-            }],
-            PromptOrigin::User,
-            memory,
-            &tools,
-            Arc::new(FixedLlmResolver::new(Arc::new(llm))),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "x".repeat(200), }],
+        origin: PromptOrigin::User,
+        memory,
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(llm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("turn should succeed");
     assert_eq!(result.stop_reason, TurnStopReason::EndTurn);
@@ -14953,19 +14937,17 @@ async fn run_overflow_recovery_turn(agent_id: Option<String>) -> Vec<mirri_core:
     let cancel = CancelToken::new();
 
     let result = turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "x".repeat(200),
-            }],
-            PromptOrigin::User,
-            memory,
-            &tools,
-            Arc::new(FixedLlmResolver::new(Arc::new(llm))),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "x".repeat(200), }],
+        origin: PromptOrigin::User,
+        memory,
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(llm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("turn should succeed after overflow recovery");
     assert_eq!(result.stop_reason, TurnStopReason::EndTurn);
@@ -15052,19 +15034,17 @@ async fn should_stay_silent_on_the_bus_when_no_auto_compaction_triggers() {
 
     // When a turn runs below any compaction threshold
     let result = turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "Hello".to_string(),
-            }],
-            PromptOrigin::User,
-            memory,
-            &tools,
-            Arc::new(FixedLlmResolver::new(Arc::new(llm))),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "Hello".to_string(), }],
+        origin: PromptOrigin::User,
+        memory,
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(llm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("turn should succeed");
     assert_eq!(result.stop_reason, TurnStopReason::EndTurn);
@@ -15104,19 +15084,17 @@ async fn should_publish_step_events_under_the_wire_turn_id_when_one_is_set() {
 
     // When the turn runs
     turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "Hello".to_string(),
-            }],
-            PromptOrigin::User,
-            memory,
-            &tools,
-            Arc::new(FixedLlmResolver::new(Arc::new(llm))),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "Hello".to_string(), }],
+        origin: PromptOrigin::User,
+        memory,
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(llm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("turn should succeed");
 
@@ -15143,21 +15121,17 @@ async fn should_publish_step_events_under_the_wire_turn_id_when_one_is_set() {
     // flow without a fresh dispatch falls back to its numeric counter,
     // never silently inherits the previous turn's id.
     turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "Again".to_string(),
-            }],
-            PromptOrigin::User,
-            Arc::new(Mutex::new(ContextMemory::new())),
-            &tools,
-            Arc::new(FixedLlmResolver::new(Arc::new(MockLlm::new(vec![
-                MockResponse::end_turn("Done!"),
-            ])))),
-            &CancelToken::new(),
-            &mut ValidatorCache::new(),
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "Again".to_string(), }],
+        origin: PromptOrigin::User,
+        memory: Arc::new(Mutex::new(ContextMemory::new())),
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(MockLlm::new(vec![ MockResponse::end_turn("Done!"), ])))),
+        cancel: &CancelToken::new(),
+        validators: &mut ValidatorCache::new(),
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("second turn should succeed");
     match events.recv().await.expect("second turn's step started") {
@@ -15203,19 +15177,17 @@ async fn should_carry_the_usage_models_alias_on_turn_step_completed_across_a_mid
 
     // When the two-step turn runs
     let result = turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "Hello".to_string(),
-            }],
-            PromptOrigin::User,
-            memory,
-            &tools,
-            Arc::new(FixedLlmResolver::new(Arc::new(llm))),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "Hello".to_string(), }],
+        origin: PromptOrigin::User,
+        memory,
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(llm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("turn should succeed");
     assert_eq!(result.stop_reason, TurnStopReason::EndTurn);
@@ -15259,19 +15231,17 @@ async fn should_fall_back_to_the_turn_start_provider_model_when_no_alias_is_wire
 
     // When the turn runs
     turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "Hello".to_string(),
-            }],
-            PromptOrigin::User,
-            memory,
-            &tools,
-            Arc::new(FixedLlmResolver::new(Arc::new(llm))),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "Hello".to_string(), }],
+        origin: PromptOrigin::User,
+        memory,
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(llm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("turn should succeed");
 
@@ -15308,19 +15278,17 @@ async fn should_continue_for_second_step_when_tool_use_occurs() {
     let mut turn_flow = TurnFlow::new(TurnFlowConfig::default());
 
     let result = turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "Hello".to_string(),
-            }],
-            PromptOrigin::User,
-            memory,
-            &tools,
-            Arc::new(FixedLlmResolver::new(Arc::new(llm))),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "Hello".to_string(), }],
+        origin: PromptOrigin::User,
+        memory,
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(llm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("turn should succeed");
 
@@ -15340,19 +15308,17 @@ async fn should_return_aborted_when_cancel_token_is_set() {
     let mut turn_flow = TurnFlow::new(TurnFlowConfig::default());
 
     let result = turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "Hello".to_string(),
-            }],
-            PromptOrigin::User,
-            memory,
-            &tools,
-            Arc::new(FixedLlmResolver::new(Arc::new(llm))),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "Hello".to_string(), }],
+        origin: PromptOrigin::User,
+        memory,
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(llm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("aborted turn should return Ok with Aborted stop reason");
 
@@ -15386,19 +15352,17 @@ async fn should_flush_pending_steers_when_turn_starts() {
     );
 
     let result = turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "Hello".to_string(),
-            }],
-            PromptOrigin::User,
-            memory.clone(),
-            &tools,
-            Arc::new(FixedLlmResolver::new(Arc::new(llm))),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "Hello".to_string(), }],
+        origin: PromptOrigin::User,
+        memory: memory.clone(),
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(llm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("turn should succeed");
 
@@ -15453,19 +15417,17 @@ async fn should_record_a_durable_append_when_a_notification_steer_flushes() {
     }
 
     turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "Hello".to_string(),
-            }],
-            PromptOrigin::User,
-            memory.clone(),
-            &tools,
-            Arc::new(FixedLlmResolver::new(Arc::new(llm))),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "Hello".to_string(), }],
+        origin: PromptOrigin::User,
+        memory: memory.clone(),
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(llm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("turn should succeed");
 
@@ -15568,19 +15530,17 @@ async fn should_record_a_durable_append_for_every_steer_when_the_flush_consumes_
     }
 
     turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "Hello".to_string(),
-            }],
-            PromptOrigin::User,
-            memory.clone(),
-            &tools,
-            Arc::new(FixedLlmResolver::new(Arc::new(llm))),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "Hello".to_string(), }],
+        origin: PromptOrigin::User,
+        memory: memory.clone(),
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(llm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("turn should succeed");
 
@@ -15895,19 +15855,17 @@ async fn should_stop_turn_when_no_pending_steers_after_stop() {
     let mut turn_flow = TurnFlow::new(TurnFlowConfig::default());
 
     let result = turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "Hello".to_string(),
-            }],
-            PromptOrigin::User,
-            memory,
-            &tools,
-            Arc::new(FixedLlmResolver::new(Arc::new(llm))),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "Hello".to_string(), }],
+        origin: PromptOrigin::User,
+        memory,
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(llm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("turn should succeed");
 
@@ -15934,19 +15892,17 @@ async fn should_replace_duplicate_tool_call_when_same_step_dedup_triggers() {
     let mut turn_flow = TurnFlow::new(TurnFlowConfig::default());
 
     let result = turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "Hello".to_string(),
-            }],
-            PromptOrigin::User,
-            memory.clone(),
-            &tools,
-            Arc::new(FixedLlmResolver::new(Arc::new(llm))),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "Hello".to_string(), }],
+        origin: PromptOrigin::User,
+        memory: memory.clone(),
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(llm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("turn should succeed");
 
@@ -15994,19 +15950,17 @@ async fn should_aggregate_usage_tokens_when_multiple_steps_execute() {
     let mut turn_flow = TurnFlow::new(TurnFlowConfig::default());
 
     let result = turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "Hello".to_string(),
-            }],
-            PromptOrigin::User,
-            memory,
-            &tools,
-            Arc::new(FixedLlmResolver::new(Arc::new(llm))),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "Hello".to_string(), }],
+        origin: PromptOrigin::User,
+        memory,
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(llm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("turn should succeed");
 
@@ -16057,19 +16011,17 @@ async fn should_return_max_steps_exceeded_error_when_step_limit_reached() {
     let mut turn_flow = TurnFlow::new(config);
 
     let result = turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "Hello".to_string(),
-            }],
-            PromptOrigin::User,
-            memory,
-            &tools,
-            Arc::new(FixedLlmResolver::new(Arc::new(llm))),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "Hello".to_string(), }],
+        origin: PromptOrigin::User,
+        memory,
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(llm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await;
 
     assert!(result.is_err());
@@ -16093,36 +16045,32 @@ async fn should_increment_turn_id_when_multiple_turns_run() {
     let mut turn_flow = TurnFlow::new(TurnFlowConfig::default());
 
     let result1 = turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "Hello".to_string(),
-            }],
-            PromptOrigin::User,
-            memory.clone(),
-            &tools,
-            Arc::new(FixedLlmResolver::new(llm.clone())),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "Hello".to_string(), }],
+        origin: PromptOrigin::User,
+        memory: memory.clone(),
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(llm.clone())),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("first turn should succeed");
 
     let result2 = turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "Again".to_string(),
-            }],
-            PromptOrigin::User,
-            memory,
-            &tools,
-            Arc::new(FixedLlmResolver::new(llm.clone())),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "Again".to_string(), }],
+        origin: PromptOrigin::User,
+        memory,
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(llm.clone())),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("second turn should succeed");
 
@@ -16184,24 +16132,24 @@ fn make_hooks_with_permission_and_callback(
     let activity = Arc::new(mirri_core::turn_flow::ActivityTracker::new(
         compaction.clone(),
     ));
-    TurnFlowHooks::new(
+    TurnFlowHooks::new(mirri_core::turn_flow::hooks::TurnFlowHooksParts {
         memory,
         compaction,
         steer_buffer,
         deduper,
         injection,
-        TurnFlowHooksConfig::default(),
-        Arc::new(DummyLlm),
-        pm,
-        None,
-        None,
+        config: TurnFlowHooksConfig::default(),
+        llm: Arc::new(DummyLlm),
+        permission_manager: pm,
+        goal_manager: None,
+        telemetry: None,
         reverse_rpc_callback,
-        None,
-        None,
-        None,
+        tool_result_truncator: None,
+        task_manager: None,
+        event_bus: None,
         activity,
-        None,
-    )
+        wait_registry: None,
+    })
 }
 
 #[tokio::test]
@@ -16649,27 +16597,24 @@ async fn should_fire_permission_request_as_observation_when_policy_asks() {
     let activity = Arc::new(mirri_core::turn_flow::ActivityTracker::new(
         compaction.clone(),
     ));
-    let hooks = TurnFlowHooks::new(
+    let hooks = TurnFlowHooks::new(mirri_core::turn_flow::hooks::TurnFlowHooksParts {
         memory,
         compaction,
         steer_buffer,
         deduper,
         injection,
-        TurnFlowHooksConfig {
-            hook_engine: Some(engine),
-            ..TurnFlowHooksConfig::default()
-        },
-        Arc::new(DummyLlm),
-        Some(pm),
-        None,
-        None,
-        Some(callback),
-        None,
-        None,
-        None,
+        config: TurnFlowHooksConfig { hook_engine: Some(engine), ..TurnFlowHooksConfig::default() },
+        llm: Arc::new(DummyLlm),
+        permission_manager: Some(pm),
+        goal_manager: None,
+        telemetry: None,
+        reverse_rpc_callback: Some(callback),
+        tool_result_truncator: None,
+        task_manager: None,
+        event_bus: None,
         activity,
-        None,
-    );
+        wait_registry: None,
+    });
 
     let args = serde_json::json!({"command": "ls"});
     let display = ToolInputDisplay::Generic {
@@ -16759,19 +16704,17 @@ async fn should_fire_pre_tool_use_hook_once_when_permission_manager_is_wired() {
 
     // When a turn with a tool call runs
     turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "Hello".to_string(),
-            }],
-            PromptOrigin::User,
-            memory,
-            &tools,
-            Arc::new(FixedLlmResolver::new(Arc::new(llm))),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "Hello".to_string(), }],
+        origin: PromptOrigin::User,
+        memory,
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(llm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("turn should succeed");
 
@@ -16859,27 +16802,24 @@ fn make_hooks_with_permission_callback_and_kernel(
     let activity = Arc::new(mirri_core::turn_flow::ActivityTracker::new(
         compaction.clone(),
     ));
-    TurnFlowHooks::new(
+    TurnFlowHooks::new(mirri_core::turn_flow::hooks::TurnFlowHooksParts {
         memory,
         compaction,
         steer_buffer,
         deduper,
         injection,
-        TurnFlowHooksConfig {
-            interaction_kernel,
-            ..TurnFlowHooksConfig::default()
-        },
-        Arc::new(DummyLlm),
-        pm,
-        None,
-        None,
+        config: TurnFlowHooksConfig { interaction_kernel, ..TurnFlowHooksConfig::default() },
+        llm: Arc::new(DummyLlm),
+        permission_manager: pm,
+        goal_manager: None,
+        telemetry: None,
         reverse_rpc_callback,
-        None,
-        None,
-        None,
+        tool_result_truncator: None,
+        task_manager: None,
+        event_bus: None,
         activity,
-        None,
-    )
+        wait_registry: None,
+    })
 }
 
 /// A test grant sink recording every `(dir, persist)` application.
@@ -17358,27 +17298,24 @@ fn hooks_with_recorded_ask(
     let compaction = Arc::new(Mutex::new(FullCompaction::new(
         CompactionStrategy::default(),
     )));
-    TurnFlowHooks::new(
+    TurnFlowHooks::new(mirri_core::turn_flow::hooks::TurnFlowHooksParts {
         memory,
-        compaction.clone(),
-        Arc::new(Mutex::new(SteerBuffer::new())),
-        Arc::new(Mutex::new(ToolCallDeduplicator::new())),
-        Arc::new(InjectionManager::new()),
-        TurnFlowHooksConfig {
-            interaction_kernel,
-            ..TurnFlowHooksConfig::default()
-        },
-        Arc::new(DummyLlm),
-        Some(pm),
-        None,
-        None,
-        Some(Arc::clone(&callback) as Arc<dyn mirri_core::reverse_rpc::ReverseRpcCallback>),
-        None,
-        None,
-        None,
-        Arc::new(ActivityTracker::new(compaction)),
-        None,
-    )
+        compaction: compaction.clone(),
+        steer_buffer: Arc::new(Mutex::new(SteerBuffer::new())),
+        deduper: Arc::new(Mutex::new(ToolCallDeduplicator::new())),
+        injection: Arc::new(InjectionManager::new()),
+        config: TurnFlowHooksConfig { interaction_kernel, ..TurnFlowHooksConfig::default() },
+        llm: Arc::new(DummyLlm),
+        permission_manager: Some(pm),
+        goal_manager: None,
+        telemetry: None,
+        reverse_rpc_callback: Some(Arc::clone(&callback) as Arc<dyn mirri_core::reverse_rpc::ReverseRpcCallback>),
+        tool_result_truncator: None,
+        task_manager: None,
+        event_bus: None,
+        activity: Arc::new(ActivityTracker::new(compaction)),
+        wait_registry: None,
+    })
 }
 
 /// Given a Bash approval ask, when the live ask payload is built, then it
@@ -17992,17 +17929,17 @@ async fn should_carry_approval_metadata_into_execution_context_when_gate_approve
         "prepare_tool_call must keep the gate's metadata"
     );
 
-    let results = execute_tool_batch(
-        vec![ready],
-        vec![],
-        vec![],
-        "1",
-        1,
-        &cancel,
-        None,
-        &hooks,
-        None,
-    )
+    let results = execute_tool_batch(mirri_core::tool_registry::execution::ExecuteToolBatchInputs {
+        ready: vec![ready],
+        blocked: vec![],
+        synthetic: vec![],
+        turn_id: "1",
+        step: 1,
+        cancel: &cancel,
+        live_callback: None,
+        hooks: &hooks,
+        wait_registry: None,
+    })
     .await;
     assert_eq!(results.len(), 1);
     assert!(!results[0].1.is_error, "the echo call must succeed");
@@ -18033,24 +17970,24 @@ fn make_hooks_with_goal(
     let activity = Arc::new(mirri_core::turn_flow::ActivityTracker::new(
         compaction.clone(),
     ));
-    TurnFlowHooks::new(
+    TurnFlowHooks::new(mirri_core::turn_flow::hooks::TurnFlowHooksParts {
         memory,
         compaction,
         steer_buffer,
         deduper,
         injection,
-        TurnFlowHooksConfig::default(),
-        Arc::new(DummyLlm),
-        None,
-        gm,
-        None,
-        None,
-        None,
-        None,
-        None,
+        config: TurnFlowHooksConfig::default(),
+        llm: Arc::new(DummyLlm),
+        permission_manager: None,
+        goal_manager: gm,
+        telemetry: None,
+        reverse_rpc_callback: None,
+        tool_result_truncator: None,
+        task_manager: None,
+        event_bus: None,
         activity,
-        None,
-    )
+        wait_registry: None,
+    })
 }
 
 /// Like `make_hooks_with_goal` but also returns the shared steer buffer so
@@ -18068,24 +18005,24 @@ fn make_hooks_with_goal_and_steer(
     let activity = Arc::new(mirri_core::turn_flow::ActivityTracker::new(
         compaction.clone(),
     ));
-    let hooks = TurnFlowHooks::new(
+    let hooks = TurnFlowHooks::new(mirri_core::turn_flow::hooks::TurnFlowHooksParts {
         memory,
         compaction,
-        steer_buffer.clone(),
+        steer_buffer: steer_buffer.clone(),
         deduper,
         injection,
-        TurnFlowHooksConfig::default(),
-        Arc::new(DummyLlm),
-        None,
-        gm,
-        None,
-        None,
-        None,
-        None,
-        None,
+        config: TurnFlowHooksConfig::default(),
+        llm: Arc::new(DummyLlm),
+        permission_manager: None,
+        goal_manager: gm,
+        telemetry: None,
+        reverse_rpc_callback: None,
+        tool_result_truncator: None,
+        task_manager: None,
+        event_bus: None,
         activity,
-        None,
-    );
+        wait_registry: None,
+    });
     (hooks, steer_buffer)
 }
 
@@ -18106,28 +18043,24 @@ fn make_hooks_with_goal_and_steer_and_recorder(
     let activity = Arc::new(mirri_core::turn_flow::ActivityTracker::new(
         compaction.clone(),
     ));
-    let hooks = TurnFlowHooks::new(
+    let hooks = TurnFlowHooks::new(mirri_core::turn_flow::hooks::TurnFlowHooksParts {
         memory,
         compaction,
-        steer_buffer.clone(),
+        steer_buffer: steer_buffer.clone(),
         deduper,
         injection,
-        TurnFlowHooksConfig {
-            wire_recorder: Some(Arc::new(CollectingWireRecorder(recorded))
-                as Arc<dyn WireOpRecorder>),
-            ..TurnFlowHooksConfig::default()
-        },
-        Arc::new(DummyLlm),
-        None,
-        gm,
-        None,
-        None,
-        None,
-        None,
-        None,
+        config: TurnFlowHooksConfig { wire_recorder: Some(Arc::new(CollectingWireRecorder(recorded)) as Arc<dyn WireOpRecorder>), ..TurnFlowHooksConfig::default() },
+        llm: Arc::new(DummyLlm),
+        permission_manager: None,
+        goal_manager: gm,
+        telemetry: None,
+        reverse_rpc_callback: None,
+        tool_result_truncator: None,
+        task_manager: None,
+        event_bus: None,
         activity,
-        None,
-    );
+        wait_registry: None,
+    });
     (hooks, steer_buffer)
 }
 
@@ -18149,29 +18082,24 @@ fn make_hooks_with_goal_and_steer_and_recorder_and_todo(
     let activity = Arc::new(mirri_core::turn_flow::ActivityTracker::new(
         compaction.clone(),
     ));
-    let hooks = TurnFlowHooks::new(
+    let hooks = TurnFlowHooks::new(mirri_core::turn_flow::hooks::TurnFlowHooksParts {
         memory,
         compaction,
-        steer_buffer.clone(),
+        steer_buffer: steer_buffer.clone(),
         deduper,
         injection,
-        TurnFlowHooksConfig {
-            wire_recorder: Some(Arc::new(CollectingWireRecorder(recorded))
-                as Arc<dyn WireOpRecorder>),
-            todo_list: Some(todo_list),
-            ..TurnFlowHooksConfig::default()
-        },
-        Arc::new(DummyLlm),
-        None,
-        gm,
-        None,
-        None,
-        None,
-        None,
-        None,
+        config: TurnFlowHooksConfig { wire_recorder: Some(Arc::new(CollectingWireRecorder(recorded)) as Arc<dyn WireOpRecorder>), todo_list: Some(todo_list), ..TurnFlowHooksConfig::default() },
+        llm: Arc::new(DummyLlm),
+        permission_manager: None,
+        goal_manager: gm,
+        telemetry: None,
+        reverse_rpc_callback: None,
+        tool_result_truncator: None,
+        task_manager: None,
+        event_bus: None,
         activity,
-        None,
-    );
+        wait_registry: None,
+    });
     (hooks, steer_buffer)
 }
 
@@ -18567,19 +18495,17 @@ async fn should_activate_permission_gate_when_permission_manager_set_on_turn_flo
     let cancel = CancelToken::new();
 
     let result = turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "Hello".to_string(),
-            }],
-            PromptOrigin::User,
-            memory.clone(),
-            &tools,
-            Arc::new(FixedLlmResolver::new(Arc::new(llm))),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "Hello".to_string(), }],
+        origin: PromptOrigin::User,
+        memory: memory.clone(),
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(llm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("turn should succeed");
 
@@ -18644,19 +18570,17 @@ async fn should_activate_goal_tracking_when_goal_manager_set_on_turn_flow() {
     let cancel = CancelToken::new();
 
     let result = turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "Hello".to_string(),
-            }],
-            PromptOrigin::User,
-            memory,
-            &tools,
-            Arc::new(FixedLlmResolver::new(Arc::new(llm))),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "Hello".to_string(), }],
+        origin: PromptOrigin::User,
+        memory,
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(llm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("turn should succeed");
 
@@ -18700,19 +18624,17 @@ async fn should_fire_user_prompt_submit_hook_when_turn_runs() {
 
     // When a user turn runs
     let result = turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "Hello".to_string(),
-            }],
-            PromptOrigin::User,
-            memory,
-            &tools,
-            Arc::new(FixedLlmResolver::new(Arc::new(llm))),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "Hello".to_string(), }],
+        origin: PromptOrigin::User,
+        memory,
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(llm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("turn should succeed");
 
@@ -18745,19 +18667,17 @@ async fn should_not_fire_user_prompt_submit_hook_when_origin_is_not_user() {
 
     // When a non-user-origin prompt runs the turn
     let result = turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "System trigger".to_string(),
-            }],
-            PromptOrigin::SystemTrigger,
-            memory,
-            &tools,
-            Arc::new(FixedLlmResolver::new(Arc::new(llm))),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "System trigger".to_string(), }],
+        origin: PromptOrigin::SystemTrigger,
+        memory,
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(llm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("turn should succeed");
 
@@ -18783,19 +18703,17 @@ async fn should_skip_turn_when_user_prompt_submit_hook_blocks() {
 
     // When a user turn runs
     let result = turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "Hello".to_string(),
-            }],
-            PromptOrigin::User,
-            memory.clone(),
-            &tools,
-            Arc::new(FixedLlmResolver::new(Arc::new(llm))),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "Hello".to_string(), }],
+        origin: PromptOrigin::User,
+        memory: memory.clone(),
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(llm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("blocked turn should return a result, not an error");
 
@@ -18831,19 +18749,17 @@ async fn should_inject_additional_context_before_user_prompt_when_hook_returns_i
 
     // When a user turn runs
     let result = turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "Hello".to_string(),
-            }],
-            PromptOrigin::User,
-            memory.clone(),
-            &tools,
-            Arc::new(FixedLlmResolver::new(Arc::new(llm))),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "Hello".to_string(), }],
+        origin: PromptOrigin::User,
+        memory: memory.clone(),
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(llm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("turn should succeed");
 
@@ -18912,19 +18828,17 @@ async fn should_render_and_publish_the_hook_result_when_a_passing_hook_outputs_a
 
     // When a user turn runs
     let result = turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "Hello".to_string(),
-            }],
-            PromptOrigin::User,
-            memory.clone(),
-            &tools,
-            Arc::new(FixedLlmResolver::new(Arc::new(llm))),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "Hello".to_string(), }],
+        origin: PromptOrigin::User,
+        memory: memory.clone(),
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(llm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("turn should succeed");
 
@@ -19010,19 +18924,17 @@ async fn should_render_the_block_message_as_an_assistant_message_and_publish_blo
 
     // When a user turn runs
     let result = turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "Hello".to_string(),
-            }],
-            PromptOrigin::User,
-            memory.clone(),
-            &tools,
-            Arc::new(FixedLlmResolver::new(Arc::new(llm))),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "Hello".to_string(), }],
+        origin: PromptOrigin::User,
+        memory: memory.clone(),
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(llm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("blocked turn should return a result, not an error");
 
@@ -19087,19 +18999,17 @@ async fn should_prefer_the_deny_message_over_the_reason_and_trim_when_a_hook_den
 
     // When a user turn runs
     let result = turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "Hello".to_string(),
-            }],
-            PromptOrigin::User,
-            memory.clone(),
-            &tools,
-            Arc::new(FixedLlmResolver::new(Arc::new(llm))),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "Hello".to_string(), }],
+        origin: PromptOrigin::User,
+        memory: memory.clone(),
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(llm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("blocked turn should return a result, not an error");
 
@@ -19134,19 +19044,17 @@ async fn should_fall_back_to_the_default_block_message_when_a_blocking_hook_is_s
 
     // When a user turn runs
     let result = turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "Hello".to_string(),
-            }],
-            PromptOrigin::User,
-            memory.clone(),
-            &tools,
-            Arc::new(FixedLlmResolver::new(Arc::new(llm))),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "Hello".to_string(), }],
+        origin: PromptOrigin::User,
+        memory: memory.clone(),
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(llm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("blocked turn should return a result, not an error");
 
@@ -19177,19 +19085,17 @@ async fn should_not_inject_additional_context_when_hook_returns_empty_context() 
 
     // When a user turn runs
     turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "Hello".to_string(),
-            }],
-            PromptOrigin::User,
-            memory.clone(),
-            &tools,
-            Arc::new(FixedLlmResolver::new(Arc::new(llm))),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "Hello".to_string(), }],
+        origin: PromptOrigin::User,
+        memory: memory.clone(),
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(llm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("turn should succeed");
 
@@ -19229,19 +19135,17 @@ async fn should_inject_additional_context_and_block_when_multiple_hooks_disagree
 
     // When a user turn runs
     let result = turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "Hello".to_string(),
-            }],
-            PromptOrigin::User,
-            memory.clone(),
-            &tools,
-            Arc::new(FixedLlmResolver::new(Arc::new(llm))),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "Hello".to_string(), }],
+        origin: PromptOrigin::User,
+        memory: memory.clone(),
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(llm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("blocked turn should return a result, not an error");
 
@@ -19295,19 +19199,17 @@ async fn should_skip_hook_additional_context_when_undoing() {
     let cancel = CancelToken::new();
 
     turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "Hello".to_string(),
-            }],
-            PromptOrigin::User,
-            memory.clone(),
-            &tools,
-            Arc::new(FixedLlmResolver::new(Arc::new(llm))),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "Hello".to_string(), }],
+        origin: PromptOrigin::User,
+        memory: memory.clone(),
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(llm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("turn should succeed");
 
@@ -19405,19 +19307,17 @@ async fn should_truncate_oversized_tool_result_when_truncator_is_configured() {
 
     // When a turn runs with a tool that produces oversized output
     let result = turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "Hello".to_string(),
-            }],
-            PromptOrigin::User,
-            memory.clone(),
-            &tools,
-            Arc::new(FixedLlmResolver::new(Arc::new(llm))),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "Hello".to_string(), }],
+        origin: PromptOrigin::User,
+        memory: memory.clone(),
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(llm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("turn should succeed");
 
@@ -19475,19 +19375,17 @@ async fn should_not_truncate_tool_result_when_no_truncator_configured() {
 
     // When a turn runs with a tool that produces oversized output
     turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "Hello".to_string(),
-            }],
-            PromptOrigin::User,
-            memory.clone(),
-            &tools,
-            Arc::new(FixedLlmResolver::new(Arc::new(llm))),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "Hello".to_string(), }],
+        origin: PromptOrigin::User,
+        memory: memory.clone(),
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(llm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("turn should succeed");
 
@@ -19542,19 +19440,17 @@ async fn should_preserve_truncation_when_tool_call_is_duplicated_by_dedup() {
 
     // When a turn runs with two identical oversized tool calls
     let result = turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "Hello".to_string(),
-            }],
-            PromptOrigin::User,
-            memory.clone(),
-            &tools,
-            Arc::new(FixedLlmResolver::new(Arc::new(llm))),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "Hello".to_string(), }],
+        origin: PromptOrigin::User,
+        memory: memory.clone(),
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(llm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("turn should succeed");
 
@@ -19639,19 +19535,17 @@ async fn should_record_loop_events_and_usage_when_wire_recorder_installed() {
 
     // When a turn runs
     turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "Hello".to_string(),
-            }],
-            PromptOrigin::User,
-            memory,
-            &tools,
-            Arc::new(FixedLlmResolver::new(Arc::new(llm))),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "Hello".to_string(), }],
+        origin: PromptOrigin::User,
+        memory,
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(llm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("turn should succeed");
 
@@ -19731,19 +19625,17 @@ async fn should_record_usage_only_goal_update_when_a_goal_is_active() {
 
     // When a turn runs
     turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "Hello".to_string(),
-            }],
-            PromptOrigin::User,
-            memory,
-            &tools,
-            Arc::new(FixedLlmResolver::new(Arc::new(llm))),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "Hello".to_string(), }],
+        origin: PromptOrigin::User,
+        memory,
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(llm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("turn should succeed");
 
@@ -19823,19 +19715,17 @@ async fn should_not_record_goal_update_when_no_goal_is_active() {
     turn_flow.set_goal_manager(Arc::clone(&gm));
 
     turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "Hello".to_string(),
-            }],
-            PromptOrigin::User,
-            memory,
-            &tools,
-            Arc::new(FixedLlmResolver::new(Arc::new(llm))),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "Hello".to_string(), }],
+        origin: PromptOrigin::User,
+        memory,
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(llm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("turn should succeed");
 
@@ -19882,19 +19772,17 @@ async fn should_not_record_goal_update_or_advance_usage_after_the_goal_is_comple
 
     // When a turn runs under the active goal
     turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "Hello".to_string(),
-            }],
-            PromptOrigin::User,
-            Arc::new(Mutex::new(ContextMemory::new())),
-            &tools,
-            Arc::new(FixedLlmResolver::new(Arc::clone(&llm))),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "Hello".to_string(), }],
+        origin: PromptOrigin::User,
+        memory: Arc::new(Mutex::new(ContextMemory::new())),
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::clone(&llm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("turn should succeed");
 
@@ -19909,19 +19797,17 @@ async fn should_not_record_goal_update_or_advance_usage_after_the_goal_is_comple
         .unwrap_or_else(|e| e.into_inner())
         .clear();
     turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "More".to_string(),
-            }],
-            PromptOrigin::User,
-            Arc::new(Mutex::new(ContextMemory::new())),
-            &tools,
-            Arc::new(FixedLlmResolver::new(Arc::clone(&llm))),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "More".to_string(), }],
+        origin: PromptOrigin::User,
+        memory: Arc::new(Mutex::new(ContextMemory::new())),
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::clone(&llm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("turn should succeed");
 
@@ -20021,19 +19907,17 @@ async fn should_grant_one_grace_step_with_budget_stop_reminder_when_budget_hits_
 
     // When the turn runs and the first step exhausts the budget
     let result = turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "Hello".to_string(),
-            }],
-            PromptOrigin::User,
-            memory.clone(),
-            &tools,
-            Arc::new(FixedLlmResolver::new(Arc::new(llm))),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "Hello".to_string(), }],
+        origin: PromptOrigin::User,
+        memory: memory.clone(),
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(llm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("turn should succeed");
 
@@ -20149,19 +20033,17 @@ async fn should_force_stop_without_second_reminder_when_budget_hits_again_after_
 
     // When the turn runs
     let result = turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "Hello".to_string(),
-            }],
-            PromptOrigin::User,
-            memory.clone(),
-            &tools,
-            Arc::new(FixedLlmResolver::new(Arc::new(llm))),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "Hello".to_string(), }],
+        origin: PromptOrigin::User,
+        memory: memory.clone(),
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(llm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("turn should succeed");
 
@@ -20240,19 +20122,17 @@ async fn should_stop_immediately_without_re_granted_grace_when_a_new_turn_runs_u
         MockResponse::end_turn("Final status: one tool call done"),
     ]);
     let result = turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "Hello".to_string(),
-            }],
-            PromptOrigin::User,
-            memory.clone(),
-            &tools,
-            Arc::new(FixedLlmResolver::new(Arc::new(turn1_llm))),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "Hello".to_string(), }],
+        origin: PromptOrigin::User,
+        memory: memory.clone(),
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(turn1_llm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("turn 1 should succeed");
     assert_eq!(result.steps, 2, "turn 1: grace step should run");
@@ -20275,19 +20155,17 @@ async fn should_stop_immediately_without_re_granted_grace_when_a_new_turn_runs_u
         MockResponse::end_turn("Unreachable"),
     ]);
     let result = turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "Hello again".to_string(),
-            }],
-            PromptOrigin::User,
-            memory.clone(),
-            &tools,
-            Arc::new(FixedLlmResolver::new(Arc::new(turn2_llm))),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "Hello again".to_string(), }],
+        origin: PromptOrigin::User,
+        memory: memory.clone(),
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(turn2_llm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("turn 2 should succeed");
 
@@ -20358,19 +20236,17 @@ async fn should_mark_goal_blocked_when_budget_reached_even_on_non_tool_stop() {
 
     // When the turn runs
     let result = turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "Hello".to_string(),
-            }],
-            PromptOrigin::User,
-            memory.clone(),
-            &tools,
-            Arc::new(FixedLlmResolver::new(Arc::new(llm))),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "Hello".to_string(), }],
+        origin: PromptOrigin::User,
+        memory: memory.clone(),
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(llm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("turn should succeed");
 
@@ -20429,19 +20305,17 @@ async fn should_carry_cache_buckets_when_wire_recorder_installed() {
 
     // When a turn runs
     turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "Hello".to_string(),
-            }],
-            PromptOrigin::User,
-            memory,
-            &tools,
-            Arc::new(FixedLlmResolver::new(Arc::new(llm))),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "Hello".to_string(), }],
+        origin: PromptOrigin::User,
+        memory,
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(llm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("turn should succeed");
 
@@ -20548,19 +20422,17 @@ async fn should_fire_stop_failure_hook_when_turn_fails_with_non_abort_error() {
 
     // When the turn fails with a non-abort error
     let result = turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "Hello".to_string(),
-            }],
-            PromptOrigin::User,
-            memory,
-            &tools,
-            Arc::new(FixedLlmResolver::new(llm)),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "Hello".to_string(), }],
+        origin: PromptOrigin::User,
+        memory,
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(llm)),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await;
 
     // Then the error propagates and StopFailure fired with the error payload
@@ -20602,19 +20474,17 @@ async fn should_fire_interrupt_hook_when_turn_is_cancelled_by_user() {
 
     // When the turn runs with the user-cancelled token
     let result = turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "Hello".to_string(),
-            }],
-            PromptOrigin::User,
-            memory,
-            &tools,
-            Arc::new(FixedLlmResolver::new(llm)),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "Hello".to_string(), }],
+        origin: PromptOrigin::User,
+        memory,
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(llm)),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("user-cancelled turn should return Ok with Aborted stop reason");
 
@@ -20656,19 +20526,17 @@ async fn should_not_fire_interrupt_hook_when_turn_is_aborted_programmatically() 
 
     // When the turn runs with the programmatically-aborted token
     let result = turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "Hello".to_string(),
-            }],
-            PromptOrigin::User,
-            memory,
-            &tools,
-            Arc::new(FixedLlmResolver::new(llm)),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "Hello".to_string(), }],
+        origin: PromptOrigin::User,
+        memory,
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(llm)),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("aborted turn should return Ok with Aborted stop reason");
 
@@ -20710,19 +20578,17 @@ async fn should_deliver_interruption_reminder_and_wire_ops_when_turn_cancelled_b
 
     // When the turn runs with the user-cancelled token
     let result = turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "Hello".to_string(),
-            }],
-            PromptOrigin::User,
-            Arc::clone(&memory),
-            &tools,
-            Arc::new(FixedLlmResolver::new(llm)),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "Hello".to_string(), }],
+        origin: PromptOrigin::User,
+        memory: Arc::clone(&memory),
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(llm)),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("user-cancelled turn should return Ok with Aborted stop reason");
 
@@ -20891,19 +20757,17 @@ async fn should_not_deliver_interruption_reminder_when_cancelled_by_system() {
 
     // When the turn runs with the system-cancelled token
     let result = turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "Hello".to_string(),
-            }],
-            PromptOrigin::User,
-            Arc::clone(&memory),
-            &tools,
-            Arc::new(FixedLlmResolver::new(llm)),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "Hello".to_string(), }],
+        origin: PromptOrigin::User,
+        memory: Arc::clone(&memory),
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(llm)),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("system-cancelled turn should return Ok with Aborted stop reason");
 
@@ -21013,19 +20877,17 @@ async fn should_fire_interrupt_hook_when_user_cancels_mid_turn() {
 
     // When the turn runs and the tool cancels it mid-step
     let result = turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "Hello".to_string(),
-            }],
-            PromptOrigin::User,
-            memory,
-            &tm,
-            Arc::new(FixedLlmResolver::new(llm)),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "Hello".to_string(), }],
+        origin: PromptOrigin::User,
+        memory,
+        tools: &tm,
+        llm_resolver: Arc::new(FixedLlmResolver::new(llm)),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("user-cancelled turn should return Ok with Aborted stop reason");
 
@@ -21079,19 +20941,17 @@ async fn should_deliver_interruption_reminder_and_wire_ops_when_user_cancels_mid
 
     // When the turn runs and the tool cancels it mid-step
     let result = turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "Hello".to_string(),
-            }],
-            PromptOrigin::User,
-            Arc::clone(&memory),
-            &tm,
-            Arc::new(FixedLlmResolver::new(llm)),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "Hello".to_string(), }],
+        origin: PromptOrigin::User,
+        memory: Arc::clone(&memory),
+        tools: &tm,
+        llm_resolver: Arc::new(FixedLlmResolver::new(llm)),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("mid-turn user-cancelled turn should return Ok with Aborted");
 
@@ -21300,19 +21160,17 @@ async fn should_make_a_summarizer_call_when_pressure_lives_in_old_tool_results()
 
     // When a turn runs
     let result = turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "What did the old tool return?".to_string(),
-            }],
-            PromptOrigin::User,
-            Arc::clone(&memory),
-            &tools,
-            Arc::new(FixedLlmResolver::new(Arc::new(llm))),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "What did the old tool return?".to_string(), }],
+        origin: PromptOrigin::User,
+        memory: Arc::clone(&memory),
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(llm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("turn should succeed");
 
@@ -21388,19 +21246,17 @@ async fn should_close_the_interrupted_turn_when_a_stream_error_races_cancel_befo
 
     // When a turn runs against an LLM that cancels then errors mid-stream
     let result = turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "Hello".to_string(),
-            }],
-            PromptOrigin::User,
-            Arc::clone(&memory),
-            &tools,
-            Arc::new(FixedLlmResolver::new(Arc::new(CancelRacingLlm))),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "Hello".to_string(), }],
+        origin: PromptOrigin::User,
+        memory: Arc::clone(&memory),
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(CancelRacingLlm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("the aborted turn must return Ok(Aborted), not an error");
 
@@ -21538,19 +21394,19 @@ async fn should_close_the_interrupted_turn_at_the_loop_top_when_a_cancelled_turn
     let recorded = Arc::new(Mutex::new(Vec::new()));
     let recorder = CollectingWireRecorder(Arc::clone(&recorded));
 
-    let result = run_turn(
-        RunTurnConfig::new("seeded-turn"),
-        &FixedLlmResolver::new(Arc::clone(&llm) as Arc<dyn Llm>),
-        &hooks,
-        &tools,
-        &mut validators,
-        Arc::clone(&memory),
-        &cancel,
-        &message_builders,
-        None,
-        None,
-        Some(&recorder),
-    )
+    let result = run_turn(mirri_core::loop_engine::run_turn::RunTurnInputs {
+        config: RunTurnConfig::new("seeded-turn"),
+        llm_resolver: &FixedLlmResolver::new(Arc::clone(&llm) as Arc<dyn Llm>),
+        hooks: &hooks,
+        tools: &tools,
+        validators: &mut validators,
+        memory: Arc::clone(&memory),
+        cancel: &cancel,
+        message_builders: &message_builders,
+        live_callback: None,
+        record_step_usage: None,
+        wire_recorder: Some(&recorder),
+    })
     .await
     .expect("the aborted turn must return Ok(Aborted), not an error");
 
@@ -21629,19 +21485,17 @@ async fn should_record_steer_flush_marker_when_parked_steer_flushes() {
 
     // When the turn runs (the first before_step flushes the parked steer)
     turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "original question".to_string(),
-            }],
-            PromptOrigin::User,
-            Arc::clone(&memory),
-            &tools,
-            Arc::new(FixedLlmResolver::new(Arc::new(llm))),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "original question".to_string(), }],
+        origin: PromptOrigin::User,
+        memory: Arc::clone(&memory),
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(llm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("turn should succeed");
 
@@ -21704,19 +21558,17 @@ async fn should_flush_parked_steer_into_memory_when_no_wire_recorder_installed()
 
     // When the turn runs
     turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "prompt".to_string(),
-            }],
-            PromptOrigin::User,
-            Arc::clone(&memory),
-            &tools,
-            Arc::new(FixedLlmResolver::new(Arc::new(llm))),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "prompt".to_string(), }],
+        origin: PromptOrigin::User,
+        memory: Arc::clone(&memory),
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(llm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("turn should succeed without a recorder");
 
@@ -21820,17 +21672,17 @@ async fn should_name_capable_profiles_in_gap_injection_when_catalog_wired() {
 
     // When a turn runs on an image-bearing user prompt
     turn_flow
-        .run_one_turn(
-            image_prompt(),
-            PromptOrigin::User,
-            Arc::clone(&memory),
-            &tools,
-            Arc::new(FixedLlmResolver::new(Arc::new(llm))),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: image_prompt(),
+        origin: PromptOrigin::User,
+        memory: Arc::clone(&memory),
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(llm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("turn should succeed");
 
@@ -21866,17 +21718,17 @@ async fn should_not_name_profiles_when_catalog_absent() {
 
     // When a turn runs on an image-bearing user prompt
     turn_flow
-        .run_one_turn(
-            image_prompt(),
-            PromptOrigin::User,
-            Arc::clone(&memory),
-            &tools,
-            Arc::new(FixedLlmResolver::new(Arc::new(llm))),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: image_prompt(),
+        origin: PromptOrigin::User,
+        memory: Arc::clone(&memory),
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(llm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("turn should succeed");
 
@@ -21938,19 +21790,17 @@ async fn should_not_inject_tools_added_when_disclosure_is_disabled() {
 
     // When a turn runs
     turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "hi".to_string(),
-            }],
-            PromptOrigin::User,
-            memory.clone(),
-            &tools,
-            Arc::new(FixedLlmResolver::new(Arc::new(llm))),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "hi".to_string(), }],
+        origin: PromptOrigin::User,
+        memory: memory.clone(),
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(llm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("turn should succeed");
 
@@ -21982,19 +21832,17 @@ async fn should_announce_only_dynamic_tools_when_disclosure_is_enabled() {
 
     // When a turn runs
     turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "hi".to_string(),
-            }],
-            PromptOrigin::User,
-            memory.clone(),
-            &tools,
-            Arc::new(FixedLlmResolver::new(Arc::new(llm))),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "hi".to_string(), }],
+        origin: PromptOrigin::User,
+        memory: memory.clone(),
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(llm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("turn should succeed");
 
@@ -22065,19 +21913,17 @@ async fn should_continue_turn_once_with_reason_injected_when_stop_hook_blocks() 
 
     // When a user turn runs
     let result = turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "Hello".to_string(),
-            }],
-            PromptOrigin::User,
-            memory.clone(),
-            &tools,
-            Arc::new(FixedLlmResolver::new(Arc::new(llm))),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "Hello".to_string(), }],
+        origin: PromptOrigin::User,
+        memory: memory.clone(),
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(llm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("turn should succeed");
 
@@ -22151,19 +21997,17 @@ async fn should_stop_normally_when_stop_hook_passes() {
 
     // When a user turn runs
     let result = turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "Hello".to_string(),
-            }],
-            PromptOrigin::User,
-            memory.clone(),
-            &tools,
-            Arc::new(FixedLlmResolver::new(Arc::new(llm))),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "Hello".to_string(), }],
+        origin: PromptOrigin::User,
+        memory: memory.clone(),
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(llm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("turn should succeed");
 
@@ -22221,19 +22065,17 @@ async fn should_inject_additional_context_when_pre_tool_use_hook_passes() {
 
     // When a turn with a tool call runs
     let result = turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "Hello".to_string(),
-            }],
-            PromptOrigin::User,
-            memory.clone(),
-            &tools,
-            Arc::new(FixedLlmResolver::new(Arc::new(llm))),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "Hello".to_string(), }],
+        origin: PromptOrigin::User,
+        memory: memory.clone(),
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(llm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("turn should succeed");
 
@@ -22287,19 +22129,17 @@ async fn should_block_tool_and_still_inject_context_when_pre_tool_use_hook_denie
 
     // When a turn with a tool call runs
     turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "Hello".to_string(),
-            }],
-            PromptOrigin::User,
-            memory.clone(),
-            &tools,
-            Arc::new(FixedLlmResolver::new(Arc::new(llm))),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "Hello".to_string(), }],
+        origin: PromptOrigin::User,
+        memory: memory.clone(),
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(llm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("turn should succeed");
 
@@ -22405,19 +22245,17 @@ async fn should_execute_tool_with_rewritten_args_when_pre_tool_use_hook_returns_
 
     // When a turn with a tool call runs
     turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "Hello".to_string(),
-            }],
-            PromptOrigin::User,
-            memory.clone(),
-            &tools,
-            Arc::new(FixedLlmResolver::new(Arc::new(llm))),
-            &cancel,
-            &mut validators,
-            Some(live_callback),
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "Hello".to_string(), }],
+        origin: PromptOrigin::User,
+        memory: memory.clone(),
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(llm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: Some(live_callback),
+        with_skills: None,
+    })
         .await
         .expect("turn should succeed");
 
@@ -22492,19 +22330,17 @@ async fn should_execute_tool_with_original_args_when_pre_tool_use_hook_returns_u
 
     // When a turn with a tool call runs
     turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "Hello".to_string(),
-            }],
-            PromptOrigin::User,
-            memory.clone(),
-            &tools,
-            Arc::new(FixedLlmResolver::new(Arc::new(llm))),
-            &cancel,
-            &mut validators,
-            Some(live_callback),
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "Hello".to_string(), }],
+        origin: PromptOrigin::User,
+        memory: memory.clone(),
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(llm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: Some(live_callback),
+        with_skills: None,
+    })
         .await
         .expect("turn should succeed");
 
@@ -22580,19 +22416,17 @@ async fn should_execute_tool_with_rewritten_args_when_flag_enabled_via_config_la
 
     // When a turn with a tool call runs
     turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "Hello".to_string(),
-            }],
-            PromptOrigin::User,
-            memory.clone(),
-            &tools,
-            Arc::new(FixedLlmResolver::new(Arc::new(llm))),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "Hello".to_string(), }],
+        origin: PromptOrigin::User,
+        memory: memory.clone(),
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(llm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("turn should succeed");
 
@@ -22678,19 +22512,17 @@ async fn should_fire_only_post_tool_use_with_input_and_output_when_tool_succeeds
 
     // When a turn with a tool call runs
     turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "Hello".to_string(),
-            }],
-            PromptOrigin::User,
-            memory,
-            &tools,
-            Arc::new(FixedLlmResolver::new(Arc::new(llm))),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "Hello".to_string(), }],
+        origin: PromptOrigin::User,
+        memory,
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(llm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("turn should succeed");
 
@@ -22745,19 +22577,17 @@ async fn should_fire_only_post_tool_use_failure_when_tool_result_is_error() {
 
     // When a turn with a tool call runs
     turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "Hello".to_string(),
-            }],
-            PromptOrigin::User,
-            memory,
-            &tools,
-            Arc::new(FixedLlmResolver::new(Arc::new(llm))),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "Hello".to_string(), }],
+        origin: PromptOrigin::User,
+        memory,
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(llm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("turn should succeed");
 
@@ -22811,19 +22641,17 @@ async fn should_draw_turn_ids_from_the_shared_session_counter_when_one_is_wired(
         let memory = Arc::new(Mutex::new(ContextMemory::new()));
         let mut validators = ValidatorCache::new();
         let llm = MockLlm::new(vec![MockResponse::end_turn("reply")]);
-        futures::executor::block_on(flow.run_one_turn(
-            vec![ContentPart::Text {
-                text: "Hello".to_string(),
-            }],
-            PromptOrigin::User,
-            memory,
-            &tools,
-            Arc::new(FixedLlmResolver::new(Arc::new(llm))),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        ))
+        futures::executor::block_on(flow.run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "Hello".to_string(), }],
+        origin: PromptOrigin::User,
+        memory,
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(llm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    }))
         .expect("turn should succeed")
         .turn_id
     };
@@ -22853,19 +22681,17 @@ async fn should_keep_the_local_turn_id_counter_when_no_source_is_wired() {
         let llm = MockLlm::new(vec![MockResponse::end_turn("reply")]);
         let memory = Arc::new(Mutex::new(ContextMemory::new()));
         let mut validators = ValidatorCache::new();
-        futures::executor::block_on(flow.run_one_turn(
-            vec![ContentPart::Text {
-                text: "Hello".to_string(),
-            }],
-            PromptOrigin::User,
-            memory,
-            &tools,
-            Arc::new(FixedLlmResolver::new(Arc::new(llm))),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        ))
+        futures::executor::block_on(flow.run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "Hello".to_string(), }],
+        origin: PromptOrigin::User,
+        memory,
+        tools: &tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(llm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    }))
         .expect("turn should succeed")
         .turn_id
     };
@@ -22931,19 +22757,17 @@ async fn run_flush_turn(
     let mut validators = ValidatorCache::new();
     let cancel = CancelToken::new();
     turn_flow
-        .run_one_turn(
-            vec![ContentPart::Text {
-                text: "Hello".to_string(),
-            }],
-            PromptOrigin::User,
-            memory,
-            tools,
-            Arc::new(FixedLlmResolver::new(Arc::new(llm))),
-            &cancel,
-            &mut validators,
-            None,
-            None,
-        )
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text { text: "Hello".to_string(), }],
+        origin: PromptOrigin::User,
+        memory,
+        tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(llm))),
+        cancel: &cancel,
+        validators: &mut validators,
+        live_callback: None,
+        with_skills: None,
+    })
         .await
         .expect("turn should succeed");
 }

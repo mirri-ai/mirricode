@@ -1,5 +1,6 @@
 //! Shared server state handed to every transport handler.
 
+use crate::rpc::BuildTransportRegistryInputs;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -225,16 +226,16 @@ impl ServerState {
                 Arc::clone(&session_manager),
                 Some(restore_hook),
             ));
-        let rpc_registry = Arc::new(build_transport_registry(
-            Arc::clone(&engine),
-            Arc::clone(&session_manager),
-            server_id.clone(),
-            Arc::clone(&session_event_channels),
-            Arc::clone(&in_flight_turns),
-            Arc::clone(&session_routing),
-            Arc::clone(&config),
-            file_index.clone(),
-        ));
+        let rpc_registry = Arc::new(build_transport_registry(BuildTransportRegistryInputs {
+        engine: Arc::clone(&engine),
+        session_manager: Arc::clone(&session_manager),
+        server_id: server_id.clone(),
+        session_event_channels: Arc::clone(&session_event_channels),
+        in_flight_turns: Arc::clone(&in_flight_turns),
+        routing: Arc::clone(&session_routing),
+        config: Arc::clone(&config),
+        file_index: file_index.clone(),
+    }));
         Self {
             session_manager,
             session_routing,
@@ -276,16 +277,16 @@ impl ServerState {
     /// default). Rebuilds the transport registry so its handlers share the
     /// new routing.
     pub fn with_session_routing(mut self, routing: Arc<dyn crate::rpc::SessionRouting>) -> Self {
-        self.rpc_registry = Arc::new(build_transport_registry(
-            Arc::clone(&self.engine),
-            Arc::clone(&self.session_manager),
-            self.server_id.clone(),
-            Arc::clone(&self.session_event_channels),
-            Arc::clone(&self.in_flight_turns),
-            Arc::clone(&routing),
-            Arc::clone(&self.config),
-            self.file_index.clone(),
-        ));
+        self.rpc_registry = Arc::new(build_transport_registry(BuildTransportRegistryInputs {
+        engine: Arc::clone(&self.engine),
+        session_manager: Arc::clone(&self.session_manager),
+        server_id: self.server_id.clone(),
+        session_event_channels: Arc::clone(&self.session_event_channels),
+        in_flight_turns: Arc::clone(&self.in_flight_turns),
+        routing: Arc::clone(&routing),
+        config: Arc::clone(&self.config),
+        file_index: self.file_index.clone(),
+    }));
         self.session_routing = routing;
         self
     }
@@ -498,16 +499,16 @@ impl ServerState {
     ) -> Self {
         self.config = config;
         self.config_path = config_path;
-        self.rpc_registry = Arc::new(build_transport_registry(
-            Arc::clone(&self.engine),
-            Arc::clone(&self.session_manager),
-            self.server_id.clone(),
-            Arc::clone(&self.session_event_channels),
-            Arc::clone(&self.in_flight_turns),
-            Arc::clone(&self.session_routing),
-            Arc::clone(&self.config),
-            self.file_index.clone(),
-        ));
+        self.rpc_registry = Arc::new(build_transport_registry(BuildTransportRegistryInputs {
+        engine: Arc::clone(&self.engine),
+        session_manager: Arc::clone(&self.session_manager),
+        server_id: self.server_id.clone(),
+        session_event_channels: Arc::clone(&self.session_event_channels),
+        in_flight_turns: Arc::clone(&self.in_flight_turns),
+        routing: Arc::clone(&self.session_routing),
+        config: Arc::clone(&self.config),
+        file_index: self.file_index.clone(),
+    }));
         self
     }
 
