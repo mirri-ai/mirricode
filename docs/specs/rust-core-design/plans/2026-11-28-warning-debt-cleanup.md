@@ -42,7 +42,7 @@ cargo fmt --all --check
 | base64 0.22 / 0.23 | 三个 crate 各自写 `0.22`，0.23 已由 reqwest / hyper-util 引入 | 自身落后 | 升 0.23（axum 侧等上游） |
 | nix 0.28 / 0.29 / 0.31 | mirri-os 直接写 0.29；0.28 来自 portable-pty；0.31 来自 zip | 自身落后 | 升 0.31 |
 | getrandom 0.2 / 0.3 / 0.4 | mirri-mcp 写 0.2、mirri-server 写 0.3（兄弟 crate 自身不一致）；0.4 来自 uuid / tempfile / zip | 自身落后 | 统一 0.3 |
-| thiserror 1 / thiserror-impl 1 / bitflags 1 / cfg_aliases 0.1 / nix 0.28 | 全部由 `portable-pty 0.9` 单条链带入 | 单一依赖拖 5 个旧代 | 收敛到 mirri-os 的 PtyProvider 适配层，后续评估替换 |
+| thiserror 1 / thiserror-impl 1 / bitflags 1 / cfg_aliases 0.1 / nix 0.28 | 全部由 `portable-pty 0.9` 单条链带入 | 单一依赖拖 5 个旧代 | ✅ 已收敛（2026-11-28）：PtyProvider 落地、portable-pty 整链摘除 |
 | windows-sys 0.52 / 0.61、core-foundation 0.9 / 0.10、hashbrown 0.16 / 0.17、miniz_oxide 0.8 / 0.9、shlex 1 / 2、syn 2 / 3、rand 0.9 / 0.10、bit-set、quick-error | ring / system-configuration / libflate / png / bindgen / cc / 生态换代进行中 | 上游滞后 | 无法消除，只能台账 + 单调收敛 |
 
 结构性观察：base64 / toml / getrandom 三条之所以漂移，是因为它们**不在 `[workspace.dependencies]`**，被各 crate 各写一遍。
@@ -86,7 +86,7 @@ cargo fmt --all --check
 
 - 第一批（自身 pin）：`sha2` 0.10→0.11、`toml` 0.8→0.9、`base64` 0.22→0.23、mirri-os `nix` 0.29→0.31、`getrandom` 统一 0.3，并把 base64 / toml / getrandom 收进 `[workspace.dependencies]`。
 - 第二批（棘轮）：`multiple-versions` 由 warn 升 deny，配 skip 台账（沿用 `advisories.ignore` 的 `reason` + review 日期约定），gate 断言台账条目数只减不增。
-- portable-pty 单独记账：其带入的 5 个旧代短期无法消除，代码侧收敛到 PtyProvider 适配层，保留替换退路。
+- ~~portable-pty 单独记账~~ → ✅ **已替换**（2026-11-28，B2 收尾批）：`mirri-os::pty` 改为原生后端（Unix：`libc::openpty` + std `Command` + pre-exec 会话设置；Windows：ConPTY `CreatePseudoConsole` + `CreateProcessW`，均自 portable-pty 0.9.0（MIT）同构移植、行为对齐点记录在模块头），`portable-pty` 依赖整链摘除——台账 49 → 39（bitflags / nix / cfg_aliases / thiserror / thiserror-impl 五簇十条全消）。退出码语义对齐（signal 死亡 → code 1）、`EIO` 即 EOF、kill 幂等、控制终端建立均保留；Unix 侧由 mirri-os all_group + mirri-core terminal_misc_group（88 例真实 PTY）背书，Windows 侧 `cargo check/clippy --target x86_64-pc-windows-msvc` 编译/lint 验证、无真机运行覆盖（portable-pty 时代同样没有）。
 
 验收：`cargo deny check` exit 0 且重复条目数等于台账条目数；新增任一重复则门禁红。
 

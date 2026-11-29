@@ -74,25 +74,12 @@ allow = [
 # `unmatched` warnings for those rows — expected, warning-level only.
 #
 # How to shrink: each entry records who pins the old side and what has to
-# happen for the pair to converge. Two known clusters are ours to finish:
-#   - portable-pty 0.9 chain (bitflags 1 / nix 0.28 / cfg_aliases 0.1 /
-#     thiserror 1 + thiserror-impl 1): converges when PtyProvider replaces
-#     portable-pty (plan B2 second batch).
-#   - everything else is upstream-held; converge when the named holder moves.
+# happen for the pair to converge. The portable-pty chain (bitflags 1 /
+# nix 0.28 / cfg_aliases 0.1 / thiserror 1 + thiserror-impl 1) converged
+# when PtyProvider replaced portable-pty (2026-11-28) — ten entries gone.
+# Everything left is upstream-held; converge when the named holder moves.
 multiple-versions = "deny"
 skip = [
-    # --- portable-pty 0.9 chain (one dep, five legacy majors) ---------------
-    { name = "bitflags", version = "1", reason = "portable-pty 0.9 direct dep; pair converges when portable-pty is replaced (PtyProvider); revisit by 2027-06-30" },
-    { name = "bitflags", version = "2", reason = "mainline (bindgen / napi / nix 0.31 / notify); pair converges when portable-pty is replaced; revisit by 2027-06-30" },
-    { name = "nix", version = "0.28", reason = "portable-pty 0.9 chain; pair converges when portable-pty is replaced (PtyProvider); revisit by 2027-06-30" },
-    { name = "nix", version = "0.31", reason = "ours (mirri-os) + zip; pair converges when portable-pty is replaced; revisit by 2027-06-30" },
-    { name = "cfg_aliases", version = "0.1", reason = "nix 0.28 chain (portable-pty); revisit by 2027-06-30" },
-    { name = "cfg_aliases", version = "0.2", reason = "nix 0.31 / borsh / quinn chain; revisit by 2027-06-30" },
-    { name = "thiserror", version = "1", reason = "filedescriptor 0.8 chain (portable-pty); revisit by 2027-06-30" },
-    { name = "thiserror", version = "2", reason = "ours + jni; pair converges when portable-pty is replaced; revisit by 2027-06-30" },
-    { name = "thiserror-impl", version = "1", reason = "thiserror 1 chain (portable-pty); revisit by 2027-06-30" },
-    { name = "thiserror-impl", version = "2", reason = "thiserror 2 chain; revisit by 2027-06-30" },
-
     # --- RustCrypto digest split: sha1 0.10 (axum / tungstenite) vs 0.11 (zip);
     # --- our own pins are unified on 0.11 (sha2 0.11) ------------------------
     { name = "sha1", version = "0.10", reason = "axum 0.8 + tungstenite 0.29 pin; upstream; revisit by 2027-06-30" },

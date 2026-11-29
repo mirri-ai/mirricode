@@ -40,8 +40,9 @@ const lockPath = argValue('--lock') ?? join(ROOT, 'rust', 'Cargo.lock');
 const denyPath = argValue('--deny') ?? join(ROOT, 'rust', 'deny.toml');
 
 // Shrink-only ceiling over the ledger entry count (see rule 4). The current
-// ledger holds 49 entries (24 duplicate names; getrandom has three cohorts).
-const MAX_LEDGER_ENTRIES = 49;
+// ledger holds 39 entries (19 duplicate names; getrandom has three cohorts).
+// Lowered 49 -> 39 when the portable-pty chain converged (2026-11-28).
+const MAX_LEDGER_ENTRIES = 39;
 
 /** All (name, version) pairs from a Cargo.lock's [[package]] blocks. */
 function parseLockPackages(text) {

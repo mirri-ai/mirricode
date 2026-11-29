@@ -57,9 +57,9 @@ const WHITELIST = [
       "the spawn-hygiene helpers themselves construct the raw Command",
   },
   {
-    file: "rust/crates/mirri-os/src/pty.rs",
+    file: "rust/crates/mirri-os/src/pty/unix.rs",
     reason:
-      "portable-pty CommandBuilder spawns through the pty slave, not std Command",
+      "the PTY child must be spawned onto the pty slave via pre-exec (setsid + TIOCSCTTY), not as a plain detached process",
   },
 ];
 

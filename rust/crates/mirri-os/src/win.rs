@@ -67,6 +67,14 @@ pub struct JobHandle {
     handle: windows_sys::Win32::Foundation::HANDLE,
 }
 
+// SAFETY: a job object handle is usable from any thread — the Win32 handle
+// APIs (`TerminateJobObject`, `CloseHandle`) are thread-safe and the type
+// carries no thread-affine state.
+#[cfg(windows)]
+unsafe impl Send for JobHandle {}
+#[cfg(windows)]
+unsafe impl Sync for JobHandle {}
+
 #[cfg(windows)]
 impl JobHandle {
     /// Create a Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` and
