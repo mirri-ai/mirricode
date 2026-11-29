@@ -1,5 +1,11 @@
 # Changelog
 
+## 3.5.1
+
+### Patch Changes
+
+- [#245](https://github.com/mirri-ai/mirricode/pull/245) [`94bfa12`](https://github.com/mirri-ai/mirricode/commit/94bfa12ee9b2e09604c7c5dbdf8fb624126d4de2) Thanks [@im-bravo](https://github.com/im-bravo)! - Fix closing a terminal leaving its shell alive until its current foreground command finished. Closing a terminal now stops the shell immediately, and terminal shells no longer inherit stray server file descriptors.
+
 ## 3.5.0
 
 ### Minor Changes
