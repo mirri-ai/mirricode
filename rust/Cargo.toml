@@ -25,7 +25,7 @@ members = [
 
 [workspace.package]
 edition = "2024"
-version = "3.5.1"
+version = "3.6.0"
 license = "Apache-2.0"
 
 # 全 workspace 的 lint 基线（crate 侧统一 `[lints] workspace = true` 继承）。
