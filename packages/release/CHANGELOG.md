@@ -1,5 +1,15 @@
 # Changelog
 
+## 3.6.0
+
+### Minor Changes
+
+- [#251](https://github.com/mirri-ai/mirricode/pull/251) [`ce6231d`](https://github.com/mirri-ai/mirricode/commit/ce6231ddfad74a4fdbf43f79a0b7c5d522dbac98) Thanks [@im-bravo](https://github.com/im-bravo)! - Make command matching quote-aware and converge protected-path spelling (Windows spellings, cloud-redirected home dirs, quoted cd targets), and add Windows system protected categories.
+
+### Patch Changes
+
+- [#249](https://github.com/mirri-ai/mirricode/pull/249) [`4356ab5`](https://github.com/mirri-ai/mirricode/commit/4356ab541f88f7960fb864b5d972019ee79267a9) Thanks [@im-bravo](https://github.com/im-bravo)! - Remove the non-functional `bash_auto_background_on_timeout` config key. Foreground Bash commands that hit the timeout always continue in the background; the key was accepted but never had any effect.
+
 ## 3.5.1
 
 ### Patch Changes
