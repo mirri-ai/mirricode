@@ -1,5 +1,47 @@
 # Changelog
 
+## 3.6.0
+
+### Minor Changes
+
+- [#252](https://github.com/mirri-ai/mirricode/pull/252) [`88acca7`](https://github.com/mirri-ai/mirricode/commit/88acca758d57b12e9fe24a49e9fd675fbee83d72) Thanks [@im-bravo](https://github.com/im-bravo)! - Subagent activity now lives on its own surface inside the conversation instead
+  of a side panel. A tab strip under the header names each delegation batch; a
+  surface shows the batch's members, the focused member's work log, and the
+  actions that apply to it, at the same width as the conversation itself.
+
+  - A batch keeps a tab across switching away and back, and the reading position
+    is restored exactly where it was.
+  - Closing a tab is remembered for the session; the tab returns only when
+    something actually changes for that batch — a member starts waiting on you,
+    the batch finishes, or it starts running again — never for routine activity.
+  - The right-hand detail slot no longer carries subagents, so a member's file
+    and diff entries open beside it instead of replacing it.
+  - Member tool cards now respond: file references open, and diffs resolve
+    against the member's own calls rather than the main transcript, which is why
+    those entries used to do nothing.
+  - A member with no delegation record gets its own "unclassified" surface
+    instead of disappearing.
+
+- [#252](https://github.com/mirri-ai/mirricode/pull/252) [`88acca7`](https://github.com/mirri-ai/mirricode/commit/88acca758d57b12e9fe24a49e9fd675fbee83d72) Thanks [@im-bravo](https://github.com/im-bravo)! - Add the foreground output contract to Bash and PowerShell: model-visible output now lands as a bounded head+tail view with an elision notice, and settled results carry the task id + log path so the full output stays retrievable. The tool descriptions now state this contract; the Bash description additionally discourages truncating pipes.
+
+- [#252](https://github.com/mirri-ai/mirricode/pull/252) [`88acca7`](https://github.com/mirri-ai/mirricode/commit/88acca758d57b12e9fe24a49e9fd675fbee83d72) Thanks [@im-bravo](https://github.com/im-bravo)! - Add an opt-in OS-level command fence (macOS): Bash foreground commands can run with file writes confined to the workspace's authorized directories (root + granted additional dirs), enforced by the operating system rather than command-text inspection. Off by default; enable with the `MIRRI_COMMAND_FENCE` environment variable. In yolo and manual permission modes, outside writes fail; in auto mode they are allowed. This is the M0 prototype batch of the adjudicated sandbox proposal — approval prompts, background commands, PowerShell, and other platforms arrive in later batches.
+
+- [#251](https://github.com/mirri-ai/mirricode/pull/251) [`ce6231d`](https://github.com/mirri-ai/mirricode/commit/ce6231ddfad74a4fdbf43f79a0b7c5d522dbac98) Thanks [@im-bravo](https://github.com/im-bravo)! - Make command matching quote-aware and converge protected-path spelling (Windows spellings, cloud-redirected home dirs, quoted cd targets), and add Windows system protected categories.
+
+- [#252](https://github.com/mirri-ai/mirricode/pull/252) [`88acca7`](https://github.com/mirri-ai/mirricode/commit/88acca758d57b12e9fe24a49e9fd675fbee83d72) Thanks [@im-bravo](https://github.com/im-bravo)! - The surface tab strip now leads with a pinned Chat tab whenever it is visible,
+  so returning to the main conversation from a subagent surface is always one
+  click. The tab carries no status, count, badge, or close button — it is pure
+  navigation, and the strip still disappears entirely when no delegation is
+  running.
+
+### Patch Changes
+
+- [#249](https://github.com/mirri-ai/mirricode/pull/249) [`4356ab5`](https://github.com/mirri-ai/mirricode/commit/4356ab541f88f7960fb864b5d972019ee79267a9) Thanks [@im-bravo](https://github.com/im-bravo)! - Remove the non-functional `bash_auto_background_on_timeout` config key. Foreground Bash commands that hit the timeout always continue in the background; the key was accepted but never had any effect.
+
+- [#252](https://github.com/mirri-ai/mirricode/pull/252) [`88acca7`](https://github.com/mirri-ai/mirricode/commit/88acca758d57b12e9fe24a49e9fd675fbee83d72) Thanks [@im-bravo](https://github.com/im-bravo)! - web: Split a finished subagent's tool calls into one collapsible group per engine step, instead of collapsing the whole run into a single group. A subagent that made many tool calls without narrative in between now shows its timeline the way the main conversation does — each step's batch grouped, batches in execution order.
+
+- [#252](https://github.com/mirri-ai/mirricode/pull/252) [`88acca7`](https://github.com/mirri-ai/mirricode/commit/88acca758d57b12e9fe24a49e9fd675fbee83d72) Thanks [@im-bravo](https://github.com/im-bravo)! - Fix a subagent's live activity panel collapsing repeated tool calls into a single card: when a provider reused the same tool-call id, every later call replaced the previous card instead of appearing as its own timeline entry, so only the latest call was visible while the member ran. The engine now mints a unique id per call before it reaches the UI, so the panel shows the full timeline like the main conversation.
+
 ## 3.5.1
 
 ### Patch Changes
