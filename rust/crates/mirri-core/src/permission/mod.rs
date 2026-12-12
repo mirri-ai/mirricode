@@ -734,7 +734,7 @@ impl PermissionManager {
 // Default policy chain
 // ---------------------------------------------------------------------------
 
-/// Create the default ordered policy chain (22 policies).
+/// Create the default ordered policy chain (23 policies).
 ///
 /// Order matters — the first non-`Pass` result wins. The `services` provide
 /// optional engine state (plan mode, hooks, swarm mode) to the policies that
@@ -752,6 +752,13 @@ fn create_default_policies(services: &PermissionServices) -> Vec<Box<dyn Permiss
         // ordering it after the mode policies would let Auto/Yolo approve
         // it first.
         Box::new(policies::CreateScheduledTaskNeverAutoApprovePolicy),
+        // M1 command fence (ADR-002): the directory-grant application sits
+        // at the head next to the cron ask — a fence widening in yolo mode
+        // must still reach the user, and an approval memory for the bare
+        // tool name must never hand out a new directory. Auto mode is
+        // denied here (the tool registers unconditionally; the policy
+        // carries the mode gate).
+        Box::new(policies::RequestDirectoryGrantAskPolicy),
         Box::new(policies::AgentSwarmExclusiveDenyPolicy::new(
             services.swarm_mode.clone(),
         )),
@@ -1795,6 +1802,198 @@ mod never_auto_approve_matrix_tests {
                 "the legacy ask-deny rejection lands: {reason}"
             ),
             other => panic!("unattended cell translated to {other:?}"),
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // RequestDirectoryGrantAskPolicy (M1 command fence upgrade loop)
+    // ------------------------------------------------------------------
+
+    /// Evaluate one RequestDirectoryGrant call over the PRODUCTION chain
+    /// with `args`. The manager owns the rules/approvals the context
+    /// borrows — the bundle outlives the single evaluation.
+    fn evaluate_grant_application(
+        manager: &PermissionManager,
+        mode: PermissionMode,
+        args: &serde_json::Value,
+    ) -> PermissionPolicyResult {
+        let bundle = crate::permission::tests::CtxBundle::new();
+        let rules = manager.effective_rules();
+        let approvals: HashSet<String> = manager.all_session_approvals().into_iter().collect();
+        let ctx = PermissionPolicyContext {
+            tool_name: "RequestDirectoryGrant",
+            tool_call_id: "call-grant",
+            args,
+            approval_rule: "RequestDirectoryGrant",
+            display: &bundle.display,
+            accesses: &[],
+            mode,
+            rules: &rules,
+            session_approvals: &approvals,
+            cancel: &bundle.cancel,
+            net_class: None,
+            turn_origin: TurnOriginContext::Interactive,
+            command_text: None,
+        };
+        manager.evaluate(&ctx)
+    }
+
+    /// Given a manual-mode session and an application for an existing
+    /// outside directory, when the production chain evaluates it, then the
+    /// answer is the grant ask — grant_dir is that directory's canonical
+    /// form, never auto-approvable, the justification riding the reason.
+    #[test]
+    fn should_ask_with_the_grant_dir_when_a_manual_application_names_an_existing_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = PermissionManager::new(PermissionMode::Manual, vec![]);
+        match evaluate_grant_application(
+            &manager,
+            PermissionMode::Manual,
+            &serde_json::json!({
+                "path": dir.path().display().to_string(),
+                "justification": "the build cache lives here"
+            }),
+        ) {
+            PermissionPolicyResult::Ask {
+                reason,
+                grant_dir,
+                never_auto_approve,
+                deny_when_unattended,
+                ..
+            } => {
+                assert_eq!(
+                    grant_dir.as_deref(),
+                    Some(dir.path().canonicalize().unwrap().as_path()),
+                    "the ask must carry the applied directory as the grant target"
+                );
+                assert!(!never_auto_approve, "the grant loop is session/persist");
+                assert!(!deny_when_unattended);
+                assert_eq!(reason.as_deref(), Some("the build cache lives here"));
+            }
+            other => panic!("expected the grant ask, got {other:?}"),
+        }
+    }
+
+    /// Given a yolo-mode session (no auto-approve arm may swallow the
+    /// application), when it is evaluated, then the grant ask still lands —
+    /// the user decides on a fence widening in every fenced mode.
+    #[test]
+    fn should_ask_with_the_grant_dir_in_yolo_mode_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = PermissionManager::new(PermissionMode::Yolo, vec![]);
+        match evaluate_grant_application(
+            &manager,
+            PermissionMode::Yolo,
+            &serde_json::json!({
+                "path": dir.path().display().to_string(),
+                "justification": "needed for the build"
+            }),
+        ) {
+            PermissionPolicyResult::Ask { grant_dir, .. } => assert_eq!(
+                grant_dir.as_deref(),
+                Some(dir.path().canonicalize().unwrap().as_path()),
+                "yolo must not auto-approve the application away"
+            ),
+            other => panic!("expected the grant ask in yolo, got {other:?}"),
+        }
+    }
+
+    /// Given auto mode, when an application is evaluated, then the chain
+    /// denies with the closed-channel message — no approval card exists in
+    /// auto mode (the deviation recorded in ADR-002: registered, denied).
+    #[test]
+    fn should_deny_with_the_closed_channel_message_when_auto_mode() {
+        let manager = PermissionManager::new(PermissionMode::Auto, vec![]);
+        match evaluate_grant_application(
+            &manager,
+            PermissionMode::Auto,
+            &serde_json::json!({
+                "path": "/tmp/elsewhere",
+                "justification": "fixture"
+            }),
+        ) {
+            PermissionPolicyResult::Deny { message, .. } => assert_eq!(
+                message.as_deref(),
+                Some(
+                    crate::tools::request_directory_grant::AUTO_MODE_CHANNEL_CLOSED_MESSAGE
+                ),
+                "auto mode must answer the closed-channel text"
+            ),
+            other => panic!("auto mode must deny the channel, got {other:?}"),
+        }
+    }
+
+    /// Given a session approval remembering the bare tool name (the
+    /// pre-M1 window, or a hand-written always-allow rule), when an
+    /// application for a NEW directory is evaluated, then the chain still
+    /// asks — a remembered rule can never hand out a different directory.
+    #[test]
+    fn should_still_ask_when_the_session_already_approved_the_tool_name() {
+        let manager = PermissionManager::new(PermissionMode::Manual, vec![]);
+        manager.record_approval("RequestDirectoryGrant".to_string());
+        match evaluate_grant_application(
+            &manager,
+            PermissionMode::Manual,
+            &serde_json::json!({
+                "path": "/tmp/elsewhere",
+                "justification": "a second directory"
+            }),
+        ) {
+            PermissionPolicyResult::Ask { grant_dir, .. } => {
+                assert_eq!(grant_dir.as_deref(), Some(std::path::Path::new("/tmp/elsewhere")));
+            }
+            other => panic!("a remembered tool-name approval must not grant, got {other:?}"),
+        }
+    }
+
+    /// Given a malformed application (relative path), when it is
+    /// evaluated, then the policy has no opinion and the chain falls
+    /// through to the ordinary ask — the tool's own validation refuses it
+    /// with the actionable message, never a grant card.
+    #[test]
+    fn should_not_raise_a_grant_ask_for_a_relative_path() {
+        let manager = PermissionManager::new(PermissionMode::Manual, vec![]);
+        match evaluate_grant_application(
+            &manager,
+            PermissionMode::Manual,
+            &serde_json::json!({ "path": "build/cache", "justification": "x" }),
+        ) {
+            PermissionPolicyResult::Ask { grant_dir, .. } => assert!(
+                grant_dir.is_none(),
+                "a relative path must not become a grant target"
+            ),
+            other => panic!("expected the fallback ask, got {other:?}"),
+        }
+    }
+
+    /// Given any other tool, when the production chain evaluates it, then
+    /// the new policy has no opinion — the existing chains keep deciding.
+    #[test]
+    fn should_pass_for_every_other_tool() {
+        let policy = policies::RequestDirectoryGrantAskPolicy;
+        let manager = PermissionManager::new(PermissionMode::Manual, vec![]);
+        let bundle = super::tests::CtxBundle::new();
+        let rules = manager.effective_rules();
+        for tool in ["Bash", "Read", "CreateScheduledTask", "Write"] {
+            let ctx = PermissionPolicyContext {
+                tool_name: tool,
+                tool_call_id: "call-passthrough",
+                args: &bundle.args,
+                approval_rule: tool,
+                display: &bundle.display,
+                accesses: &[],
+                mode: PermissionMode::Manual,
+                rules: &rules,
+                session_approvals: &HashSet::new(),
+                cancel: &bundle.cancel,
+                net_class: None,
+                turn_origin: TurnOriginContext::Interactive,
+                command_text: None,
+            };
+            assert!(
+                matches!(policy.evaluate(&ctx), PermissionPolicyResult::Pass),
+                "{tool} must not be touched by the grant policy"
+            );
         }
     }
 }

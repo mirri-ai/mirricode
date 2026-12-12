@@ -27,6 +27,7 @@ pub mod enter_plan_mode;
 pub mod exit_plan_mode;
 pub mod fetch_url;
 pub mod file_mutation_guard;
+pub mod fence_policy;
 pub mod get_goal;
 pub mod glob;
 pub mod grep;
@@ -35,6 +36,7 @@ pub mod path_security;
 pub mod powershell;
 pub mod read;
 pub mod read_media;
+pub mod request_directory_grant;
 pub mod select_tools;
 pub mod set_goal_budget;
 pub mod skill;
@@ -74,6 +76,7 @@ pub(crate) use path_security::{classify_tool_path, escape_tool_error};
 pub use powershell::PowerShellTool;
 pub use read::ReadTool;
 pub use read_media::ReadMediaFileTool;
+pub use request_directory_grant::RequestDirectoryGrantTool;
 pub use select_tools::SelectToolsTool;
 pub use set_goal_budget::SetGoalBudgetTool;
 pub use skill::SkillTool;
@@ -268,6 +271,16 @@ pub struct BuiltinToolServices {
     /// `approval.ask`. `None` keeps `CreateScheduledTask` in its pure
     /// form (the draft rides the tool output).
     pub scheduled_task_creator: Option<Arc<dyn create_scheduled_task::ScheduledTaskCreator>>,
+    /// The agent's permission manager, consumed by the Bash tool's
+    /// command-fence policy (P-006 M0): the mode is read at call time, so a
+    /// runtime `agent.setPermission` applies to the next run. `None`
+    /// (directly-constructed scopes, tests) leaves the fence dark.
+    pub permission_manager: Option<Arc<crate::permission::PermissionManager>>,
+    /// The `[command-fence]` section the fence decisions read (P-006 M1).
+    /// `None` (the default — section absent, tests) means the resolver sees
+    /// the default configuration: dark, with the ADR-002 pre-authorized
+    /// list; the `MIRRI_COMMAND_FENCE` env flag still decides on its own.
+    pub command_fence_config: Option<Arc<crate::config::CommandFenceConfig>>,
 }
 
 impl std::fmt::Debug for BuiltinToolServices {
@@ -300,6 +313,11 @@ impl std::fmt::Debug for BuiltinToolServices {
             .field("max_swarm_items", &self.max_swarm_items)
             .field("workspace_id", &self.workspace_id)
             .field("scheduled_task_creator", &self.scheduled_task_creator.is_some())
+            .field("permission_manager", &self.permission_manager.is_some())
+            .field(
+                "command_fence_config",
+                &self.command_fence_config.as_deref(),
+            )
             .finish()
     }
 }
@@ -310,7 +328,7 @@ impl std::fmt::Debug for BuiltinToolServices {
 /// visible to the LLM loop once the host enables them via
 /// [`ToolManager::set_active_tools`](crate::tool_registry::ToolManager::set_active_tools).
 pub fn register_builtin_tools(tool_manager: &mut ToolManager, services: &BuiltinToolServices) {
-    tool_manager.register_builtin(Arc::new(BashTool::new(
+    let mut bash = BashTool::new(
         Arc::clone(&services.tasks),
         services.agent_id.clone(),
         services.session_id.clone(),
@@ -322,21 +340,53 @@ pub fn register_builtin_tools(tool_manager: &mut ToolManager, services: &Builtin
             .workspace_paths
             .as_ref()
             .map(|workspace| workspace.root().to_path_buf()),
-    )));
+    );
+    // The command fence needs both the live permission mode and the session
+    // sandbox; a host that supplies only one gets an unfenced (dark) tool.
+    if let (Some(permission_manager), Some(workspace)) =
+        (&services.permission_manager, &services.workspace_paths)
+    {
+        bash = bash.with_command_fence(
+            Arc::clone(permission_manager),
+            Arc::clone(workspace),
+            services.command_fence_config.clone(),
+        );
+        // M1 (ADR-002): the upgrade-request loop exists exactly where the
+        // fence can produce a denial — the same two inputs. Registration is
+        // unconditional on the mode: auto mode is denied at the policy
+        // layer with the closed-channel receipt (registration is a static
+        // set, ADR-002's recorded deviation).
+        tool_manager.register_builtin(Arc::new(RequestDirectoryGrantTool::new()));
+    }
+    tool_manager.register_builtin(Arc::new(bash));
     // The PowerShell tool is Windows-only (WO3-R4): the native shell face for
     // Windows hosts. Non-Windows hosts never see it; the static catalog still
     // carries its row unconditionally (ADR-WO3-5).
     #[cfg(windows)]
-    tool_manager.register_builtin(Arc::new(PowerShellTool::new(
-        Arc::clone(&services.tasks),
-        services.agent_id.clone(),
-        services.session_id.clone(),
-        Arc::clone(&services.io.process),
-        services
-            .workspace_paths
-            .as_ref()
-            .map(|workspace| workspace.root().to_path_buf()),
-    )));
+    {
+        let mut powershell = PowerShellTool::new(
+            Arc::clone(&services.tasks),
+            services.agent_id.clone(),
+            services.session_id.clone(),
+            Arc::clone(&services.io.process),
+            services
+                .workspace_paths
+                .as_ref()
+                .map(|workspace| workspace.root().to_path_buf()),
+        );
+        // The fence needs the same two live inputs the Bash tool holds
+        // (P-006 M1 Task 3); without both the tool stays unfenced.
+        if let (Some(permission_manager), Some(workspace)) =
+            (&services.permission_manager, &services.workspace_paths)
+        {
+            powershell = powershell.with_command_fence(
+                Arc::clone(permission_manager),
+                Arc::clone(workspace),
+                services.command_fence_config.clone(),
+            );
+        }
+        tool_manager.register_builtin(Arc::new(powershell));
+    }
     tool_manager.register_builtin(Arc::new(ReadTool::new(
         services.workspace_paths.clone(),
         Arc::clone(&services.io.fs),
@@ -538,6 +588,7 @@ pub const BUILTIN_TOOL_NAMES: &[&str] = &[
     "PowerShell",
     "Read",
     "ReadMediaFile",
+    "RequestDirectoryGrant",
     "select_tools",
     "SetGoalBudget",
     "Skill",
@@ -634,6 +685,10 @@ pub const BUILTIN_TOOL_CATALOG: &[(&str, &str)] = &[
     (
         "ReadMediaFile",
         "Read an image or media file from the local filesystem.",
+    ),
+    (
+        "RequestDirectoryGrant",
+        "Apply for a directory grant when the command fence denies an outside write.",
     ),
     (
         "select_tools",

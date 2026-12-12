@@ -1,4 +1,4 @@
-//! The 22 default permission policies.
+//! The 23 default permission policies.
 //!
 //! Each policy is a zero-sized struct implementing [`PermissionPolicy`] (or
 //! holds an `Arc` to a service it consults). The policies are evaluated in
@@ -12,33 +12,37 @@
 //!
 //! ## Chain order (highest priority first)
 //!
-//! 1.  `AgentSwarmExclusiveDenyPolicy` — swarm mode: deny the `Agent` tool.
-//! 2.  `AutoModeAskUserQuestionDenyPolicy` — auto mode + AskUserQuestion → deny.
-//! 3.  `PlanModeGuardDenyPolicy` — plan mode: deny everything except the
+//! 1.  `CreateScheduledTaskNeverAutoApprovePolicy` — workspace task
+//!     creation → never-auto-approve ask.
+//! 2.  `RequestDirectoryGrantAskPolicy` — the fence upgrade application →
+//!     grant ask (auto mode → deny; ADR-002).
+//! 3.  `AgentSwarmExclusiveDenyPolicy` — swarm mode: deny the `Agent` tool.
+//! 4.  `AutoModeAskUserQuestionDenyPolicy` — auto mode + AskUserQuestion → deny.
+//! 5.  `PlanModeGuardDenyPolicy` — plan mode: deny everything except the
 //!     read-only / plan-control allow-list.
-//! 4.  `UserConfiguredDenyPolicy` — user deny rule → deny.
-//! 5.  `PrivateNetworkFetchDenyPolicy` — FetchURL to a cloud metadata
+//! 6.  `UserConfiguredDenyPolicy` — user deny rule → deny.
+//! 7.  `PrivateNetworkFetchDenyPolicy` — FetchURL to a cloud metadata
 //!     endpoint → deny (ADR-010).
-//! 6.  `PrivateNetworkFetchAskPolicy` — FetchURL to a private-network
+//! 8.  `PrivateNetworkFetchAskPolicy` — FetchURL to a private-network
 //!     target → ask (ADR-010; fires in every mode).
-//! 7.  `AutoModeApprovePolicy` — auto mode → approve.
-//! 8.  `BashExecutionDirectoryAskPolicy` — explicit Bash `cwd` / `cd`
+//! 9.  `AutoModeApprovePolicy` — auto mode → approve.
+//! 10. `BashExecutionDirectoryAskPolicy` — explicit Bash `cwd` / `cd`
 //!     target outside the sandbox → ask (before any approval-based
 //!     auto-grant, US-BH10).
-//! 9.  `SessionApprovalHistoryPolicy` — "approve for session" memory → approve.
-//! 10. `UserConfiguredAskPolicy` — user ask rule → ask.
-//! 11. `UserConfiguredAllowPolicy` — user allow rule → approve.
-//! 12. `ExitPlanModeReviewAskPolicy` — ExitPlanMode review → ask.
-//! 13. `GoalStartReviewAskPolicy` — CreateGoal start → ask.
-//! 14. `PlanModeToolApprovePolicy` — EnterPlanMode/ExitPlanMode → approve.
-//! 15. `SensitiveFileAccessAskPolicy` — sensitive file access → ask.
-//! 16. `GitControlPathAccessAskPolicy` — `.git/` access → ask.
-//! 17. `YoloModeApprovePolicy` — yolo mode → approve.
-//! 18. `SwarmModeAgentSwarmApprovePolicy` — swarm mode + AgentSwarm → ask.
-//! 19. `WorkspaceBoundaryPolicy` — outside-sandbox paths → ask / `path:` rules.
-//! 20. `DefaultToolApprovePolicy` — default-approve tool list → approve.
-//! 21. `GitCwdWriteApprovePolicy` — write to `.git/` → ask.
-//! 22. `FallbackAskPolicy` — fallback → ask.
+//! 11. `SessionApprovalHistoryPolicy` — "approve for session" memory → approve.
+//! 12. `UserConfiguredAskPolicy` — user ask rule → ask.
+//! 13. `UserConfiguredAllowPolicy` — user allow rule → approve.
+//! 14. `ExitPlanModeReviewAskPolicy` — ExitPlanMode review → ask.
+//! 15. `GoalStartReviewAskPolicy` — CreateGoal start → ask.
+//! 16. `PlanModeToolApprovePolicy` — EnterPlanMode/ExitPlanMode → approve.
+//! 17. `SensitiveFileAccessAskPolicy` — sensitive file access → ask.
+//! 18. `GitControlPathAccessAskPolicy` — `.git/` access → ask.
+//! 19. `YoloModeApprovePolicy` — yolo mode → approve.
+//! 20. `SwarmModeAgentSwarmApprovePolicy` — swarm mode + AgentSwarm → ask.
+//! 21. `WorkspaceBoundaryPolicy` — outside-sandbox paths → ask / `path:` rules.
+//! 22. `DefaultToolApprovePolicy` — default-approve tool list → approve.
+//! 23. `GitCwdWriteApprovePolicy` — write to `.git/` → ask.
+//! 24. `FallbackAskPolicy` — fallback → ask.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -1671,8 +1675,76 @@ impl PermissionPolicy for CreateScheduledTaskNeverAutoApprovePolicy {
     }
 }
 
-pub struct FallbackAskPolicy;
-impl PermissionPolicy for FallbackAskPolicy {
+// ---------------------------------------------------------------------------
+// Policy 20: RequestDirectoryGrant → the directory-grant application ask
+// ---------------------------------------------------------------------------
+
+/// `RequestDirectoryGrant` (M1 command fence, ADR-002): the model's
+/// application for a fence widening is itself an ask — the chain head
+/// turns every call of the tool into the grant ask the existing approval
+/// pipeline understands.
+///
+/// - `Manual` / `Yolo` → `Ask { grant_dir: <applied directory> }`: the
+///   approval card lands on the session's approval gate, and an approval
+///   with `session` / `persist` scope flows through `approval.decide` to
+///   `apply_grant` (the directory grant). `never_auto_approve: false` —
+///   unlike the cron creation, a grant is the adjudicated memory and its
+///   scope semantics are the ordinary once/session/persist ones.
+/// - `Auto` → `Deny` with the closed-channel message: auto mode has no
+///   approval card to land the application on (ADR-002's registered-always
+///   deviation — registration is a static set, so the policy carries the
+///   mode gate the ADR originally put on registration).
+///
+/// The policy answers only for this tool name, before the mode approvals:
+/// in yolo mode it runs ahead of `YoloModeApprovePolicy` (the application
+/// must still reach a human) and in manual mode ahead of every
+/// approval-memory / default-approve arm (a remembered "always allow" for
+/// the bare tool name must never hand out a NEW directory — the grant
+/// itself is the memory).
+///
+/// The ask carries NO parameter facet: `approval_rule` is the bare tool
+/// name, and the ask path never memorizes a grant-carrying ask as a
+/// session rule (`turn_flow::hooks`' plan-D3 rule), so no "always allow"
+/// card response can pre-approve future applications.
+pub struct RequestDirectoryGrantAskPolicy;
+impl PermissionPolicy for RequestDirectoryGrantAskPolicy {
+    fn name(&self) -> &str {
+        "request-directory-grant-ask"
+    }
+    fn evaluate(&self, ctx: &PermissionPolicyContext) -> PermissionPolicyResult {
+        if ctx.tool_name != crate::tools::request_directory_grant::REQUEST_DIRECTORY_GRANT_TOOL_NAME
+        {
+            return PermissionPolicyResult::Pass;
+        }
+        match ctx.mode {
+            PermissionMode::Auto => PermissionPolicyResult::Deny {
+                reason: Some("request-directory-grant:auto-mode".into()),
+                message: Some(
+                    crate::tools::request_directory_grant::AUTO_MODE_CHANNEL_CLOSED_MESSAGE.into(),
+                ),
+            },
+            PermissionMode::Manual | PermissionMode::Yolo => {
+                // The tool's own validation is authoritative: a malformed
+                // application (relative / blank) gets no grant card — the
+                // tool refuses it with the actionable message.
+                let Ok(application) =
+                    crate::tools::request_directory_grant::parse_application(ctx.args)
+                else {
+                    return PermissionPolicyResult::Pass;
+                };
+                PermissionPolicyResult::Ask {
+                    reason: Some(application.justification),
+                    grant_dir: Some(application.path),
+                    hint: None,
+                    deny_when_unattended: false,
+                    never_auto_approve: false,
+                }
+            }
+        }
+    }
+}
+
+pub struct FallbackAskPolicy;impl PermissionPolicy for FallbackAskPolicy {
     fn name(&self) -> &str {
         "fallback-ask"
     }

@@ -55,6 +55,8 @@ fn fresh_services() -> BuiltinToolServices {
         question_channel_wait: std::time::Duration::from_secs(300),
         workspace_id: None,
         scheduled_task_creator: None,
+        permission_manager: None,
+        command_fence_config: None,
     }
 }
 
@@ -278,6 +280,149 @@ fn should_expose_create_scheduled_task_to_the_llm_under_the_agent_profile_whitel
             .iter()
             .any(|def| def.name == "CreateScheduledTask"),
         "CreateScheduledTask must be visible to the LLM under the agent profile whitelist"
+    );
+}
+
+// ===========================================================================
+// RequestDirectoryGrant (M1 command fence upgrade loop)
+// ===========================================================================
+
+/// Given a fence-enabled registry (permission manager + sandbox) in yolo
+/// mode, when the model applies for an outside directory and the asked
+/// approval resolves, then the call returns the receipt and widens nothing
+/// — the root widening is `approval.decide`'s grant pipeline (the policy
+/// chain's ask carries the directory; the hook layer above proves that).
+#[tokio::test]
+async fn should_pass_the_approved_application_through_without_widening_any_root() {
+    use mirri_core::permission::{PermissionManager, PermissionMode};
+
+    // Given: regrant prep — a fence-enabled yolo session.
+    let mut env = mirri_test_support::env::async_lock().await;
+    env.set("MIRRI_COMMAND_FENCE", "1");
+    let ws = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let workspace = Arc::new(WorkspacePaths::new(ws.path().to_path_buf()));
+    let mut services = fresh_services();
+    services.permission_manager = Some(Arc::new(PermissionManager::new(
+        PermissionMode::Yolo,
+        vec![],
+    )));
+    services.workspace_paths = Some(Arc::clone(&workspace));
+    let tools = Arc::new(parking_lot::RwLock::new(ToolManager::new()));
+    register_builtin_tools(&mut tools.write(), &services);
+    let mut validators = ValidatorCache::new();
+
+    // When: the call executes (the approval path is the hook layer, which
+    // the tool-level harness does not run).
+    let result = call_tool(
+        &tools,
+        "RequestDirectoryGrant",
+        serde_json::json!({
+            "path": outside.path().display().to_string(),
+            "justification": "the build cache lives outside the workspace"
+        }),
+        &mut validators,
+    )
+    .await;
+
+    // Then: the receipt names the granted directory; no root moved yet.
+    assert!(!result.is_error, "{}", output_text(&result));
+    let payload: serde_json::Value =
+        serde_json::from_str(&output_text(&result)).expect("receipt is JSON");
+    assert_eq!(
+        payload["grantDir"],
+        outside.path().canonicalize().unwrap().display().to_string()
+    );
+    assert!(
+        workspace.additional().is_empty(),
+        "execute must not widen a root — approval.decide's grant pipeline does"
+    );
+}
+
+/// Given a blank justification, when the model applies, then the call is
+/// refused before any approval card is shown.
+#[tokio::test]
+async fn should_reject_a_blank_justification_without_showing_an_approval_card() {
+    use mirri_core::permission::{PermissionManager, PermissionMode};
+
+    let ws = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let mut services = fresh_services();
+    services.permission_manager = Some(Arc::new(PermissionManager::new(
+        PermissionMode::Manual,
+        vec![],
+    )));
+    services.workspace_paths = Some(Arc::new(WorkspacePaths::new(ws.path().to_path_buf())));
+    let tools = Arc::new(parking_lot::RwLock::new(ToolManager::new()));
+    register_builtin_tools(&mut tools.write(), &services);
+    let mut validators = ValidatorCache::new();
+
+    let result = call_tool(
+        &tools,
+        "RequestDirectoryGrant",
+        serde_json::json!({
+            "path": outside.path().display().to_string(),
+            "justification": "   "
+        }),
+        &mut validators,
+    )
+    .await;
+
+    assert!(result.is_error, "{}", output_text(&result));
+    assert!(
+        output_text(&result).contains("justification"),
+        "{}",
+        output_text(&result)
+    );
+}
+
+/// Given the tool table, when registered with and without fence inputs,
+/// then the tool appears exactly where the fence can produce a denial — and
+/// is visible to the LLM under the builtin `agent` profile whitelist.
+#[test]
+fn should_register_request_directory_grant_only_when_the_fence_inputs_exist() {
+    use mirri_core::permission::{PermissionManager, PermissionMode};
+
+    // Given: a host with neither the permission manager nor the workspace.
+    let without = fresh_tool_manager();
+    assert!(
+        without.read().find_tool("RequestDirectoryGrant").is_none(),
+        "dark hosts keep the tool out of the table"
+    );
+
+    // When: only one of the two inputs is present.
+    let ws = tempfile::tempdir().unwrap();
+    let mut half = fresh_services();
+    half.workspace_paths = Some(Arc::new(WorkspacePaths::new(ws.path().to_path_buf())));
+    let half_tools = Arc::new(parking_lot::RwLock::new(ToolManager::new()));
+    register_builtin_tools(&mut half_tools.write(), &half);
+    assert!(
+        half_tools.read().find_tool("RequestDirectoryGrant").is_none(),
+        "neither input alone can produce a fenced denial"
+    );
+
+    // When: both fence inputs are present.
+    let mut services = fresh_services();
+    services.permission_manager = Some(Arc::new(PermissionManager::new(
+        PermissionMode::Manual,
+        vec![],
+    )));
+    services.workspace_paths = Some(Arc::new(WorkspacePaths::new(ws.path().to_path_buf())));
+    let tools = Arc::new(parking_lot::RwLock::new(ToolManager::new()));
+    register_builtin_tools(&mut tools.write(), &services);
+
+    // Then: it is registered, and the unrestricted activation path (the
+    // host default when no profile whitelist is pinned) exposes it to the
+    // LLM table.
+    assert!(tools.read().find_tool("RequestDirectoryGrant").is_some());
+    tools.write().enable_all_registered();
+    assert!(
+        tools
+            .read()
+            .loop_tools()
+            .iter()
+            .any(|def| def.name == "RequestDirectoryGrant"),
+        "the upgrade loop must be reachable by the model when the fence is live"
     );
 }
 
@@ -4733,9 +4878,11 @@ async fn should_share_arc_pointers_when_accessing_agent_components_from_full_sco
         let guard = cm1.lock().unwrap();
         assert!(guard.history().is_empty(), "ContextMemory should be empty");
     }
+    // 28 always-registered builtins + the fence-gated
+    // `RequestDirectoryGrant` (every agent scope wires the fence inputs).
     assert_eq!(
         tm1.read().all_tool_names().len(),
-        28,
+        29,
         "ToolManager should have all built-in tools registered"
     );
     assert_eq!(
@@ -6349,7 +6496,9 @@ async fn should_have_all_engine_components_initialized_when_agent_scope_is_newly
     let tm = agent.tool_manager();
     {
         let guard = tm.read();
-        assert_eq!(guard.all_tool_names().len(), 28);
+        // 28 always-registered builtins + the fence-gated
+        // `RequestDirectoryGrant`.
+        assert_eq!(guard.all_tool_names().len(), 29);
         assert!(
             !guard.enabled_tools().is_empty(),
             "default config should enable all registered tools"

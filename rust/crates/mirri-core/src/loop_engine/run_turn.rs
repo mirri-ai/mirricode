@@ -17,6 +17,7 @@ use crate::error::{EngineError, EngineResult};
 use crate::hooks::{ContinueAfterStopContext, LoopHooks};
 use crate::llm::{Llm, LlmResolver, LlmUsage};
 use crate::loop_engine::events::{LiveEvent, LiveEventCallback};
+use crate::loop_engine::tool_call_batch::ToolCallIdRegistry;
 use crate::loop_engine::turn_step::{TurnStepDeps, execute_loop_step, record_loop_event_wire};
 use crate::loop_engine::{
     MessageBuilders, RecordStepUsageFn, RunTurnConfig, StepRetryDecision, StepStopReason,
@@ -85,6 +86,11 @@ pub async fn run_turn(inputs: RunTurnInputs<'_>) -> EngineResult<TurnResult> {
     let mut steps: u32 = 0;
     let mut media_degraded_active = false;
     let mut media_stripped_active = false;
+    // The turn's tool-call id registry: shared across every step so a
+    // provider that reuses an id across LLM rounds (or within one batch)
+    // gets a distinct engine-minted identity per call (see
+    // `ToolCallIdRegistry`).
+    let mut seen_tool_call_ids = ToolCallIdRegistry::default();
 
     loop {
         // --- (A) Abort check ---
@@ -201,6 +207,7 @@ pub async fn run_turn(inputs: RunTurnInputs<'_>) -> EngineResult<TurnResult> {
                 turn_abort_guard: config.turn_abort_guard.clone(),
                 cache_root_id: config.cache_root_id.clone(),
                 wait_registry: config.wait_registry.clone(),
+                seen_tool_call_ids: &mut seen_tool_call_ids,
             })
             .await
             {

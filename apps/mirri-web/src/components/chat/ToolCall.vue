@@ -17,8 +17,8 @@ const props = withDefaults(
 const emit = defineEmits<{
   openMedia: [media: ToolMedia];
   openFile: [target: FilePreviewRequest];
-  openToolDiff: [id: string];
-  openAgent: [toolCallId: string, memberId?: string];
+  openToolDiff: [tool: ToolCall];
+  openSurface: [batchKey: string, memberId?: string];
   detach: [toolCallId: string];
 }>();
 
@@ -36,7 +36,7 @@ const Renderer = computed(() => resolveToolRenderer(props.tool));
     @open-media="emit('openMedia', $event)"
     @open-file="emit('openFile', $event)"
     @open-tool-diff="emit('openToolDiff', $event)"
-    @open-agent="(id: string, mid?: string) => emit('openAgent', id, mid)"
+    @open-surface="(id: string, mid?: string) => emit('openSurface', id, mid)"
     @detach="emit('detach', $event)"
   />
 </template>

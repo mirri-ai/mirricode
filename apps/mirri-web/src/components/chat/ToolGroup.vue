@@ -5,7 +5,7 @@ import { useI18n } from 'vue-i18n';
 import ToolCall from './ToolCall.vue';
 import { toolStackKey, toolStackPosition } from '../chatTurnRendering';
 import type { ToolStackItem } from '../chatTurnRendering';
-import type { FilePreviewRequest, ToolMedia } from '../../types';
+import type { FilePreviewRequest, ToolCall as ToolCallData, ToolMedia } from '../../types';
 import Icon from '../ui/Icon.vue';
 import StatusDot from '../ui/StatusDot.vue';
 
@@ -21,8 +21,8 @@ const props = withDefaults(
 const emit = defineEmits<{
   openMedia: [media: ToolMedia];
   openFile: [target: FilePreviewRequest];
-  openToolDiff: [id: string];
-  openAgent: [toolCallId: string, memberId?: string];
+  openToolDiff: [tool: ToolCallData];
+  openSurface: [batchKey: string, memberId?: string];
   detach: [toolCallId: string];
 }>();
 
@@ -82,7 +82,7 @@ function onHeadClick(): void {
           @open-media="emit('openMedia', $event)"
           @open-file="emit('openFile', $event)"
           @open-tool-diff="emit('openToolDiff', $event)"
-          @open-agent="(id: string, mid?: string) => emit('openAgent', id, mid)"
+          @open-surface="(id: string, mid?: string) => emit('openSurface', id, mid)"
           @detach="emit('detach', $event)"
         />
       </div>

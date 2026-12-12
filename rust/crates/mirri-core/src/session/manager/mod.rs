@@ -429,6 +429,13 @@ pub fn session_scope_config_from(server_config: &ServerConfig) -> SessionScopeCo
             .as_ref()
             .map(|bash| bash.env_allowlist.clone())
             .unwrap_or_default(),
+        // P-006 M1: the `[command-fence]` section the command faces decide
+        // against. Absent → the resolver reads the default (dark) config, so
+        // the section is only materialized when the file carries one.
+        command_fence_config: server_config
+            .command_fence
+            .clone()
+            .map(std::sync::Arc::new),
         // D-34: the user-level `[[permission.rules]]` ride the session from
         // construction — every agent the session creates is stamped with
         // them (see SessionScope::create_agent).

@@ -755,8 +755,9 @@ describe('subagent structured live steps (ADR-009)', () => {
     expect(created).toBeDefined();
     if (created?.type === 'taskCreated') {
       expect(created.task.steps).toEqual([
-        // ADR-011: the step carries its arrival-order seq alongside the card data.
-        { id: 'tc_1', name: 'Read', arg: JSON.stringify({ path: 'a.ts' }), status: 'running', outputLines: [], seq: 0 },
+        // ADR-011: the step carries its arrival-order seq alongside the card
+        // data; stepIndex 0 — no boundary frame arrived before this call.
+        { id: 'tc_1', name: 'Read', arg: JSON.stringify({ path: 'a.ts' }), status: 'running', outputLines: [], seq: 0, stepIndex: 0 },
       ]);
     }
   });

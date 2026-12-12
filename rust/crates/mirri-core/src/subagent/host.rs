@@ -1235,6 +1235,14 @@ impl SubagentHost for SessionSubagentHost {
                         let mut turn_flow = turn_flow_handle.lock().await;
 
                         // Wire services from the child AgentScope.
+                        // P-006 M1: the same fence inputs the child's Bash
+                        // tool holds, so an auto-mode command run admitted
+                        // unconfined is reported to telemetry.
+                        turn_flow.set_command_fence_from(
+                            agent.permission_manager(),
+                            session.workspace_paths(),
+                            agent.command_fence_config(),
+                        );
                         turn_flow.set_permission_manager(agent.permission_manager());
                         turn_flow.set_external_hooks(agent.hook_engine(), HashMap::new());
                         if let Some(registry) = &flag_registry {
@@ -1948,6 +1956,14 @@ impl SubagentHost for SessionSubagentHost {
                     let turn_body = async {
                         let mut turn_flow = turn_flow_handle.lock().await;
 
+                        // P-006 M1: the same fence inputs the child's Bash
+                        // tool holds, so an auto-mode command run admitted
+                        // unconfined is reported to telemetry.
+                        turn_flow.set_command_fence_from(
+                            agent.permission_manager(),
+                            session.workspace_paths(),
+                            agent.command_fence_config(),
+                        );
                         turn_flow.set_permission_manager(agent.permission_manager());
                         turn_flow.set_external_hooks(agent.hook_engine(), HashMap::new());
                         if let Some(registry) = &flag_registry {

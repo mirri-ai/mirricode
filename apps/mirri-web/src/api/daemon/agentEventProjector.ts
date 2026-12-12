@@ -19,7 +19,7 @@
 // 字段消费语义表（ADR-011 ②，投影层与归一化层通信的唯一契约）：
 //   | 字段                  | 写者                       | 读者                              | 语义                                  |
 //   |-----------------------|----------------------------|-----------------------------------|---------------------------------------|
-//   | AppTask.segments      | reducer（经 taskProgress） | MemberFocus 归一化、活动行派生、折叠态时间线派生（DelegationCard 成员行，呈现层消费面——ADR-012） | 按 seq 排序的叙事段（live 权威）      |
+//   | AppTask.segments      | reducer（经 taskProgress） | MemberWorklog 归一化、活动行派生、折叠态时间线派生（DelegationCard 成员行，呈现层消费面——ADR-012） | 按 seq 排序的叙事段（live 权威）      |
 //   | NarrativeSegment.seq  | 投影层                     | 归一化、折叠态时间线派生（呈现层消费面——ADR-012） | 段在成员事件流中的到达序（编码 generation：reset 后恒大于旧代，见 nextSeq） |
 //   | AgentStep.seq         | 投影层                     | 归一化、折叠态时间线派生（DelegationCard 成员行，呈现层消费面——ADR-012） | 步骤在成员事件流中的到达序（同上编码 generation） |
 //   | AppTask.stepSegMark   | reducer（步边界）          | reducer（重试截断）               | 步起点段记账——重试截断回退锚点        |
@@ -224,6 +224,12 @@ export interface SessionState {
   // The member's currently open segment id, if any. A boundary frame closes
   // it, so the next delta mints a new segment instead of extending the old one.
   subagentOpenSeg: Map<string, string>;
+  // The member's current LLM step number (from `turn.step.started` frames,
+  // 1-based) — stamps new AgentSteps with `stepIndex` so the render plan can
+  // split consecutive tool cards into per-step stacks (matches the journal
+  // path's assistant-message seams). Absent until the first boundary frame —
+  // steps seen before then carry 0 (one undivided run, the legacy shape).
+  subagentStepIndex: Map<string, number>;
 
   // Bubble cleared by turn.step.retrying, to be reused by the retried
   // step.started (same turn) instead of stacking a new bubble.
@@ -256,6 +262,7 @@ function createSessionState(): SessionState {
     subagentSeq: new Map(),
     segmentGeneration: 0,
     subagentOpenSeg: new Map(),
+    subagentStepIndex: new Map(),
     retryReuseMsgId: undefined,
   };
 }
@@ -448,7 +455,9 @@ function nextSeq(state: SessionState, agentId: string): number {
 /** Append a new running step for the member's tool call (ADR-009): the
  *  projector keeps one step per tool call id; a duplicate started frame for
  *  the same id (reconnect replay) refreshes the arg in place instead of
- *  stacking a second card. */
+ *  stacking a second card. `stepIndex` carries the member's LLM step the
+ *  call belongs to (bumped by `turn.step.started` frames), so the render
+ *  plan can split consecutive tool cards into per-step stacks. */
 function startStep(state: SessionState, agentId: string, toolCallId: unknown, name: unknown, args: unknown): void {
   if (typeof toolCallId !== 'string' || toolCallId.length === 0) return;
   const steps = state.subagentSteps.get(agentId) ?? [];
@@ -460,6 +469,7 @@ function startStep(state: SessionState, agentId: string, toolCallId: unknown, na
     status: 'running',
     outputLines: [],
     seq: existing >= 0 ? steps[existing]!.seq : nextSeq(state, agentId),
+    stepIndex: existing >= 0 ? steps[existing]!.stepIndex : (state.subagentStepIndex.get(agentId) ?? 0),
   };
   if (existing >= 0) steps[existing] = step;
   else steps.push(step);
@@ -682,6 +692,16 @@ function projectSubagentProgress(
     // ADR-011 ① 段边界：四类边界帧统一关段且不截断——这一段到此为止，下一个
     // delta 自然铸造新段；重试截断归 reducer（ADR-015 a 的段化）。
     closeOpenSegment(state, subagentId);
+    // A step started: stamp the member's current step number so tool calls
+    // arriving before the NEXT boundary carry it (per-step stack grouping at
+    // render time). Retrying re-runs the SAME step — it starts a new batch
+    // for the render plan too, so it increments as well.
+    if (rawType === 'turn.step.started' || rawType === 'turn.step.retrying') {
+      state.subagentStepIndex.set(
+        subagentId,
+        (state.subagentStepIndex.get(subagentId) ?? 0) + 1,
+      );
+    }
     return [
       {
         type: 'subagentStepBoundary',

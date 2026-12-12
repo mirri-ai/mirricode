@@ -1331,7 +1331,7 @@ describe('subagentStepBoundary reduction (ADR-015)', () => {
     state.tasksBySession['s1'] = [
       subagentTask({
         id: 'sa-1',
-        steps: [{ id: 'tc-1', name: 'Read', arg: 'a.ts', status: 'ok', outputLines: ['body'], seq: 0 }],
+        steps: [{ id: 'tc-1', name: 'Read', arg: 'a.ts', status: 'ok', outputLines: ['body'], seq: 0, stepIndex: 0 }],
         segments: [{ id: 'seg-1', kind: 'thinking', text: 'reasoning so far', seq: 1 }],
         stepSegMark: { count: 1, openLen: 9 },
         truncatedSegmentIds: ['seg-dropped'],

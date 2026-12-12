@@ -50,6 +50,25 @@ describe('process orchestrator (journey scenarios)', () => {
     }
   }, 60_000);
 
+  it('should inject extraEnv into the spawned process without touching the runner', async () => {
+    // 假如：一个用例需要进程级开关（如 MIRRI_COMMAND_FENCE=1）
+    // 当：通过 extraEnv 启动 serve
+    // 那么：子进程环境带该变量（隔离 home 的 MIRRICODE_HOME 重映射仍在），
+    //       而测试运行器自身环境不被污染 —— 每用例零共享
+    delete process.env['MIRRI_SERVER_E2E_PROBE'];
+    const proc = await startServe({ extraEnv: { MIRRI_SERVER_E2E_PROBE: 'injected-value' } });
+    procs.push(proc);
+
+    const pid = proc.child.pid;
+    expect(pid).toBeTypeOf('number');
+    // `ps eww` prints the process environment — reading the CHILD's proves
+    // the injection reached the spawn (nothing in-process can read it back).
+    const psEnv = execFileSync('ps', ['eww', '-p', String(pid)], { encoding: 'utf8' });
+    expect(psEnv).toContain('MIRRI_SERVER_E2E_PROBE=injected-value');
+    expect(psEnv).toContain(`MIRRICODE_HOME=${proc.homeDir}`);
+    expect(process.env['MIRRI_SERVER_E2E_PROBE']).toBeUndefined();
+  }, 60_000);
+
   it('should boot a fresh serve process and create home directories', async () => {
     // 假如：一台全新机器（空 MIRRICODE_HOME、无 config.toml）
     // 当：用户第一次启动 mirri serve
@@ -135,6 +154,3 @@ describe('process orchestrator (journey scenarios)', () => {
     expect(result.stdout).toContain('Mirri doctor');
   }, 30_000);
 });
-
-// Keep execFileSync referenced for parity with tsx-run scenarios (no unused import lint)
-void execFileSync;

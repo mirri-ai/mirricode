@@ -13,12 +13,14 @@ import {
   groupAssistantRuns,
   rendersToolCard,
   renderBlockKey,
+  renderBlocksFromBlocks,
   runFinalText,
   toolStackPosition,
   turnBlocks,
   turnFinalText,
   turnToMarkdown,
 } from '../src/components/chatTurnRendering';
+import { blockStreamKinds } from '../src/lib/blockStreamContract';
 
 function tool(id: string, over: Partial<ToolCall> = {}): ToolCall {
   return { id, name: 'read', arg: `· ${id}.ts`, status: 'ok', ...over };
@@ -512,5 +514,34 @@ describe('live tool timers (US3.8)', () => {
     // When a card runs with a start anchor, the live time wins over the frozen timing
     expect(genericToolSrc).toContain("'runningToolTick'");
     expect(genericToolSrc).toContain('liveTime ?? tool.timing');
+  });
+});
+
+describe('BlockStream contract', () => {
+  // BlockStream is the single render point for a content-block list (the main
+  // transcript and a member's narrative both go through it). This suite has no
+  // component runner, so it pins the input contract the template branches on:
+  // every kind it renders IS a render-plan kind, and the plan's own output is
+  // passed through unchanged.
+  it('should cover every render block kind when compared with the render plan vocabulary', () => {
+    expect([...blockStreamKinds].sort()).toEqual(['notification', 'text', 'thinking', 'tool', 'tool-stack', 'userSteer'].sort());
+  });
+
+  it('should keep the kind sequence identical when the same blocks feed the render plan', () => {
+    // Given a thinking block followed by a text block
+    const blocks = renderBlocksFromBlocks([{ kind: 'thinking', thinking: 'a' }, textBlock('b')]);
+    // When the plan is consumed as BlockStream blocks
+    const viaContract = blocks.map((b) => b.kind);
+    // Then the order and kinds are untouched
+    expect(viaContract).toEqual(['thinking', 'text']);
+  });
+
+  it('should key every block stably when source indices repeat kinds', () => {
+    // Given two text blocks at different source indices
+    const blocks = renderBlocksFromBlocks([textBlock('a'), textBlock('b')]);
+    // When renderBlockKey is asked for each
+    const keys = blocks.map((b, i) => renderBlockKey(b, i));
+    // Then the keys differ — no duplicate-key remounts
+    expect(new Set(keys).size).toBe(blocks.length);
   });
 });

@@ -6,12 +6,12 @@
 // the live path instead of bailing on the node test environment.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { nextTick, ref, type Ref } from 'vue';
+import { nextTick, ref } from 'vue';
 import { useTerminal } from '../src/composables/useTerminal';
 import { useDetailPanel } from '../src/composables/useDetailPanel';
 import type { DetailTarget } from '../src/composables/useFilePreview';
 import type { useMirriWebClient } from '../src/composables/useMirriWebClient';
-import type { AppTask, AppTerminal, TerminalEventSinks } from '../src/api/types';
+import type { AppTerminal, TerminalEventSinks } from '../src/api/types';
 
 type MirriWebClient = ReturnType<typeof useMirriWebClient>;
 
@@ -21,7 +21,6 @@ const apiMock = vi.hoisted(() => ({
   closeTerminal: vi.fn(),
   connectEvents: vi.fn(),
   connectTerminalEvents: vi.fn(),
-  listMessages: vi.fn(),
 }));
 
 vi.mock('../src/api', () => ({
@@ -352,115 +351,5 @@ describe('terminal detail-panel wiring', () => {
     await nextTick();
 
     expect(detailTarget.value).toBeNull();
-  });
-});
-
-describe('subagent detail-panel history loading', () => {
-  /** The panel's client only reads these fields for the agent panel path:
-   * activeAppTasks (live member lookup + history fetch gating),
-   * swarmMembersByToolCallId, activeSessionId and the api for journal fetches. */
-  function createAgentPanelClient(activeAppTasks: Ref<AppTask[]>) {
-    return {
-      turns: ref([]),
-      activeAppTasks,
-      swarmMembersByToolCallId: ref(new Map<string, never[]>()),
-      activeSessionId: ref<string | null>('sess_1'),
-      sideChatVisible: ref(false),
-      cancelTask: vi.fn(),
-      loadGitStatus: vi.fn(),
-      clearFileDiff: vi.fn(),
-      openSideChat: vi.fn(),
-      closeSideChat: vi.fn(),
-    } as unknown as MirriWebClient;
-  }
-
-  function makeSubagentTask(overrides: Partial<AppTask> = {}): AppTask {
-    return {
-      id: 'agent_1',
-      sessionId: 'sess_1',
-      kind: 'subagent',
-      description: 'Explore the codebase',
-      status: 'cancelled',
-      subagentPhase: 'aborted',
-      createdAt: '2026-10-14T00:00:00.000Z',
-      parentToolCallId: 'tc_1',
-      agentId: 'agent_1',
-      ...overrides,
-    };
-  }
-
-  function flushMicrotasks(): Promise<void> {
-    return new Promise((resolve) => setTimeout(resolve, 0));
-  }
-
-  it('should fetch the member history once for an aborted member while unrelated task events keep refreshing the task list', async () => {
-    // Given an aborted subagent task and an unrelated running sibling that
-    // keeps streaming (its taskProgress events rebuild the tasks array on
-    // every frame), the panel must fetch the journal once — not once per
-    // refresh. (Regression guard: the panel used to flicker because each
-    // rebuilt task object re-triggered the history watch and re-fetched.)
-    const tasks = ref<AppTask[]>([
-      makeSubagentTask(),
-      makeSubagentTask({ id: 'agent_2', agentId: 'agent_2', status: 'running', subagentPhase: 'working' }),
-    ]);
-    const client = createAgentPanelClient(tasks);
-    const detailTarget = ref<DetailTarget | null>(null);
-    apiMock.listMessages.mockResolvedValue({ items: [], hasMore: false });
-
-    const panel = useDetailPanel({
-      client,
-      sideWidth: ref(240),
-      detailTarget,
-      closeFilePreview: vi.fn(),
-    });
-    panel.openAgentPanel('tc_1');
-    await flushMicrotasks();
-
-    expect(apiMock.listMessages).toHaveBeenCalledTimes(1);
-
-    // When the sibling keeps streaming: the tasks array is rebuilt many times
-    // a second (eventReducer clones the whole tasksBySession map per event),
-    // but the aborted member's identity did not change.
-    for (let i = 0; i < 10; i += 1) {
-      tasks.value = tasks.value.map((t) => ({ ...t }));
-      await nextTick();
-    }
-
-    // Then the panel must not have re-fetched the member's journal.
-    expect(apiMock.listMessages).toHaveBeenCalledTimes(1);
-    expect(panel.agentPanelHistoryLoading.value).toBe(false);
-  });
-
-  it('should re-fetch the member history when the focused member actually changes', async () => {
-    // Given two aborted members in the same delegation, switching the focused
-    // member must fetch the new member's journal.
-    const tasks = ref<AppTask[]>([
-      makeSubagentTask(),
-      makeSubagentTask({ id: 'agent_2', agentId: 'agent_2' }),
-    ]);
-    const client = createAgentPanelClient(tasks);
-    const detailTarget = ref<DetailTarget | null>(null);
-    apiMock.listMessages.mockResolvedValue({ items: [], hasMore: false });
-
-    const panel = useDetailPanel({
-      client,
-      sideWidth: ref(240),
-      detailTarget,
-      closeFilePreview: vi.fn(),
-    });
-    panel.openAgentPanel('tc_1');
-    await flushMicrotasks();
-    expect(apiMock.listMessages).toHaveBeenCalledTimes(1);
-
-    // When the user selects the other member.
-    panel.selectPanelMember('agent_2');
-    await flushMicrotasks();
-
-    // Then the new member's journal is fetched.
-    expect(apiMock.listMessages).toHaveBeenCalledTimes(2);
-    expect(apiMock.listMessages).toHaveBeenLastCalledWith(
-      'sess_1',
-      { agentId: 'agent_2' },
-    );
   });
 });

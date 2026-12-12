@@ -49,6 +49,14 @@ export interface ServeOptions {
   tokenMode?: 'bypass' | 'file';
   /** Written to <homeDir>/config.toml BEFORE spawn (use fakeProviderConfigToml). */
   configToml?: string;
+  /**
+   * Extra environment variables for the serve process only (e.g. the
+   * `MIRRI_COMMAND_FENCE` opt-in flag). Merged over the inherited
+   * environment after the isolated-home remap, so a case can opt the
+   * process into a behavior without touching the test runner's own env —
+   * the explicit injection seam that keeps cases sharing nothing.
+   */
+  extraEnv?: Record<string, string>;
 }
 
 /** Grab a free TCP port (bind 0, read, close). */
@@ -119,7 +127,7 @@ export async function startServe(opts: ServeOptions): Promise<ProcHandle> {
     // resolves from `$HOME/.mirri-code/mcp.json`, so without the remap a
     // developer's real MCP servers leak into the "fresh machine" journey
     // environment (global constraint: zero sharing between cases).
-    env: { ...process.env, MIRRICODE_HOME: homeDir, HOME: homeDir },
+    env: { ...process.env, MIRRICODE_HOME: homeDir, HOME: homeDir, ...opts.extraEnv },
   });
   let stderrTail = '';
   child.stderr?.on('data', (chunk: Buffer) => {

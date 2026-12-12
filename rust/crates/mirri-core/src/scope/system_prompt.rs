@@ -524,6 +524,27 @@ mod tests {
         );
     }
 
+    /// Given the rendered base prompt, When the command-fence guidance is
+    /// inspected, Then it names the upgrade tool and the marker that leads
+    /// to it — the model's correct invocation depends on this copy (ADR-002).
+    #[test]
+    fn should_name_the_fence_upgrade_tool_in_the_base_prompt() {
+        let rendered = render_fixed_part(&fixed_vars());
+
+        assert!(
+            rendered.contains("RequestDirectoryGrant"),
+            "the fence guidance must name the upgrade tool"
+        );
+        assert!(
+            rendered.contains("[command-fence]"),
+            "the guidance must name the marker the denial text carries"
+        );
+        assert!(
+            rendered.contains("absolute directory"),
+            "the guidance must state what the application takes"
+        );
+    }
+
     /// Given a fixed-part render, When applying the workspace part, Then the
     /// template's section order holds — the language directive
     /// precedes the AGENTS.md section (the same order the TS prompt uses).

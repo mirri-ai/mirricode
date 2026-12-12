@@ -39,7 +39,7 @@ pub use step_retry::{
     is_retryable_error,
 };
 pub use tool_call_batch::{
-    derive_step_stop_reason, execute_tool_calls, record_unexecuted_tool_calls,
+    ToolCallIdRegistry, derive_step_stop_reason, execute_tool_calls, record_unexecuted_tool_calls,
 };
 pub use turn_step::{TurnStepDeps, execute_loop_step};
 

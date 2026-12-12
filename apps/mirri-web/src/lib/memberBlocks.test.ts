@@ -17,7 +17,7 @@ function seg(overrides: Partial<NarrativeSegment> & Pick<NarrativeSegment, 'id' 
 }
 
 function step(overrides: Partial<AgentStep> & Pick<AgentStep, 'id' | 'seq'>): AgentStep {
-  return { name: 'Read', arg: 'a.ts', status: 'ok', outputLines: [], ...overrides };
+  return { name: 'Read', arg: 'a.ts', status: 'ok', outputLines: [], stepIndex: 0, ...overrides };
 }
 
 describe('memberBlocksFromLive — interleaved live narrative (ADR-011 ①)', () => {
@@ -86,6 +86,66 @@ describe('memberBlocksFromLive — interleaved live narrative (ADR-011 ①)', ()
     // settled fallback treats as authoritative when the journal is empty.
     expect(memberBlocksFromLive(undefined, undefined)).toEqual([]);
   });
+
+  it('should emit a step boundary between tool cards of different steps when the run spans multiple steps', () => {
+    // Given a tool-only member whose calls span three engine steps (the
+    // journal's shape for the 29-calls-in-one-stack regression)
+    const blocks = memberBlocksFromLive(undefined, [
+      step({ id: 'tc-1', seq: 0, stepIndex: 1 }),
+      step({ id: 'tc-2', seq: 1, stepIndex: 1 }),
+      step({ id: 'tc-3', seq: 2, stepIndex: 2 }),
+      step({ id: 'tc-4', seq: 3, stepIndex: 3 }),
+    ]);
+
+    // Then the step seams appear as boundaries: same-step cards stay
+    // adjacent, a step change mints one
+    expect(blocks.map((b) => b.kind)).toEqual([
+      'tool', 'tool', 'stepBoundary', 'tool', 'stepBoundary', 'tool',
+    ]);
+  });
+
+  it('should keep one undivided run when steps carry no step index (legacy engine rows)', () => {
+    // Given steps from an engine/row that predates stepIndex stamping
+    const blocks = memberBlocksFromLive(undefined, [
+      step({ id: 'tc-1', seq: 0, stepIndex: 0 }),
+      step({ id: 'tc-2', seq: 1, stepIndex: 0 }),
+    ]);
+
+    // Then no boundary is minted — the legacy shape renders as before
+    expect(blocks.map((b) => b.kind)).toEqual(['tool', 'tool']);
+  });
+
+  it('should not mint a boundary before the first tool card even when text separates steps', () => {
+    // Given narrative text ahead of the first tool of a new step
+    const blocks = memberBlocksFromLive(
+      [seg({ id: 's0', kind: 'text', text: 'Reading.', seq: 0 })],
+      [step({ id: 'tc-1', seq: 1, stepIndex: 2 })],
+    );
+
+    // Then no leading boundary — text already breaks any tool run
+    expect(blocks.map((b) => b.kind)).toEqual(['text', 'tool']);
+  });
+
+  it('should render one tool stack per engine step, not one run-long mega-stack', () => {
+    // Given a tool-only member run of three steps (two calls, one call,
+    // one call) — the settled-journal shape the render plan consumes
+    const blocks = memberBlocksFromLive(undefined, [
+      step({ id: 'tc-1', seq: 0, stepIndex: 1 }),
+      step({ id: 'tc-2', seq: 1, stepIndex: 1 }),
+      step({ id: 'tc-3', seq: 2, stepIndex: 2 }),
+      step({ id: 'tc-4', seq: 3, stepIndex: 3 }),
+    ]);
+
+    // When the render plan is built
+    const rendered = renderBlocksFromBlocks(blocks);
+
+    // Then each engine step groups into its own stack: [2-tools] [1] [1],
+    // never one merged 4-tool stack
+    const stacks = rendered.filter((b) => b.kind === 'tool-stack');
+    expect(stacks).toHaveLength(1);
+    expect((stacks[0] as { tools: unknown[] }).tools).toHaveLength(2);
+    expect(rendered.filter((b) => b.kind === 'tool')).toHaveLength(2);
+  });
 });
 
 describe('liveOpenSegmentId — the streaming block anchor (ADR-011 ③)', () => {
@@ -149,7 +209,7 @@ describe('liveTextTail — the activity-line derivation (ADR-011 ②)', () => {
   });
 });
 
-describe('liveStreamingView — the MemberFocus streaming decision (ADR-011 ③)', () => {
+describe('liveStreamingView — the member streaming decision (ADR-011 ③)', () => {
   it('should mark the last non-tool block as streaming when the member is live with an open segment', () => {
     // Given a live member whose narrative ends in a growing text block
     const segments: NarrativeSegment[] = [
@@ -219,8 +279,8 @@ describe('settle structural equivalence (ADR-011 / P6-4 acceptance anchor)', () 
       seg({ id: 's4', kind: 'text', text: 'Now editing.', seq: 4 }),
     ];
     const steps: AgentStep[] = [
-      step({ id: 'tc-1', name: 'Read', arg: 'a.ts', seq: 2, status: 'ok', outputLines: ['read body'] }),
-      step({ id: 'tc-2', name: 'Edit', arg: 'a.ts old new', seq: 3, status: 'error', outputLines: ['boom'] }),
+      step({ id: 'tc-1', name: 'Read', arg: 'a.ts', seq: 2, status: 'ok', outputLines: ['read body'], stepIndex: 1 }),
+      step({ id: 'tc-2', name: 'Edit', arg: 'a.ts old new', seq: 3, status: 'error', outputLines: ['boom'], stepIndex: 2 }),
     ];
     const messages: AppMessage[] = [
       {
@@ -265,13 +325,16 @@ describe('settle structural equivalence (ADR-011 / P6-4 acceptance anchor)', () 
     const settled = memberBlocksFromMessages(messages);
 
     // Then the block structure is equivalent — kind sequence, text content
-    // and tool-card pairing all match, so settle swaps the source without a
-    // visible re-layout
+    // and tool-card pairing all match (including the step seam: the journal
+    // has two assistant messages, the live steps carry stepIndex 1 and 2,
+    // so BOTH normalizations emit one boundary between the tool cards), so
+    // settle swaps the source without a visible re-layout
     const shape = (blocks: TurnBlock[]) =>
       blocks.map((b) => {
         if (b.kind === 'thinking') return { kind: b.kind, text: b.thinking };
         if (b.kind === 'text') return { kind: b.kind, text: b.text };
         if (b.kind === 'tool') return { kind: b.kind, tool: { id: b.tool.id, name: b.tool.name, arg: b.tool.arg, status: b.tool.status, output: b.tool.output } };
+        if (b.kind === 'stepBoundary') return { kind: b.kind };
         throw new Error(`unexpected block kind: ${b.kind}`);
       });
     expect(shape(live)).toEqual(shape(settled));
@@ -306,6 +369,81 @@ describe('memberBlocksFromMessages — settled journal normalization', () => {
       kind: 'tool',
       tool: { id: 'tc-1', name: 'Read', status: 'ok', output: ['file body'] },
     });
+  });
+
+  it('should emit a step boundary at each assistant message seam so per-step tool batches stack separately', () => {
+    // Given the tool-only member shape (the 29-calls-in-one-stack
+    // regression): three assistant messages each carrying its own tool
+    // batch, tool results between them
+    const messages: AppMessage[] = [
+      {
+        id: 'm1',
+        sessionId: 's1',
+        role: 'assistant',
+        createdAt: '2026-01-01T00:00:00Z',
+        content: [
+          { type: 'text', text: 'start' },
+          { type: 'toolUse', toolCallId: 'tc-1', toolName: 'Bash', input: { command: 'ls' } },
+        ],
+      },
+      {
+        id: 'm2',
+        sessionId: 's1',
+        role: 'tool',
+        createdAt: '2026-01-01T00:00:01Z',
+        content: [{ type: 'toolResult', toolCallId: 'tc-1', output: 'a b', isError: false }],
+      },
+      {
+        id: 'm3',
+        sessionId: 's1',
+        role: 'assistant',
+        createdAt: '2026-01-01T00:00:02Z',
+        content: [
+          { type: 'toolUse', toolCallId: 'tc-2', toolName: 'Read', input: { path: 'a' } },
+          { type: 'toolUse', toolCallId: 'tc-3', toolName: 'Read', input: { path: 'b' } },
+        ],
+      },
+      {
+        id: 'm4',
+        sessionId: 's1',
+        role: 'tool',
+        createdAt: '2026-01-01T00:00:03Z',
+        content: [
+          { type: 'toolResult', toolCallId: 'tc-2', output: 'x', isError: false },
+          { type: 'toolResult', toolCallId: 'tc-3', output: 'y', isError: false },
+        ],
+      },
+      {
+        id: 'm5',
+        sessionId: 's1',
+        role: 'assistant',
+        createdAt: '2026-01-01T00:00:04Z',
+        content: [{ type: 'toolUse', toolCallId: 'tc-4', toolName: 'Grep', input: { pattern: 'z' } }],
+      },
+      {
+        id: 'm6',
+        sessionId: 's1',
+        role: 'tool',
+        createdAt: '2026-01-01T00:00:05Z',
+        content: [{ type: 'toolResult', toolCallId: 'tc-4', output: 'z', isError: false }],
+      },
+    ];
+
+    // When normalized
+    const blocks = memberBlocksFromMessages(messages);
+
+    // Then the seams exist as boundary blocks: [text, tool] | [tool, tool] | [tool]
+    expect(blocks.map((b) => b.kind)).toEqual([
+      'text', 'tool', 'stepBoundary', 'tool', 'tool', 'stepBoundary', 'tool',
+    ]);
+
+    // And the render plan groups each engine step's batch into its own
+    // stack — never one merged run-long stack
+    const rendered = renderBlocksFromBlocks(blocks);
+    const stacks = rendered.filter((b) => b.kind === 'tool-stack');
+    expect(stacks).toHaveLength(1);
+    expect((stacks[0] as { tools: unknown[] }).tools).toHaveLength(2);
+    expect(rendered.filter((b) => b.kind === 'tool')).toHaveLength(2);
   });
 
   it('should drop an orphan toolResult with no open tool card', () => {

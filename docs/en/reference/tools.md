@@ -47,6 +47,13 @@ File tools handle reading, writing, and searching the local filesystem — the f
 
 Foreground mode blocks the current turn until the command completes or times out, and the UI streams stdout and stderr into the running `Bash` tool card while the command is still active. Background mode returns a task ID immediately and automatically notifies the Agent when the task finishes. stdin is always closed — interactive commands receive EOF immediately. A two-phase termination strategy (SIGTERM → 5-second grace period → SIGKILL) ensures reliable process cleanup after a timeout. On Windows, the Bash tool runs through Git Bash (erroring with actionable guidance when unavailable); a separate PowerShell tool covers native Windows commands.
 
+**Long output** behaves the same way for `PowerShell` (Windows only): both tools return results to the Agent under one output contract.
+
+- **Bounded result**: a single command can return at most 16 KiB to the model. Beyond that, the first 8 KiB and the last 8 KiB are kept with an elision notice in between (`[Output elided: …]`, naming the original total in bytes). The head usually carries context and the tail the failure summary, so both ends survive; to reach the middle, page through the log or task ID below. Output within 16 KiB comes back unchanged, with no trimming.
+- **Full output is archived, and the result says how to get it**: when a foreground command finishes normally and its output was written to disk, the result ends with `Output saved: {n} bytes. Retrieve with TaskOutput id: {task_id} (log: {path}).` — the bytes actually saved, a task ID that `TaskOutput` can read, and the full log path on disk (pageable with `Read`). The line is absent when the command produced no output, the write failed, or no persistence layer is attached.
+- **Timeout moved to background**: when a foreground command times out and moves to the background, the captured output in the returned result follows the same 16 KiB view, and the elision notice points at the still-running task ID for a later `TaskOutput`.
+- **Don't truncate inside the command**: the tool description tells the Agent not to append truncating pipes such as `tail`, `head`, or `sed -n`. Such a pipe makes the tool report the exit code of the pipe's last stage rather than the command's own, and the output before the pipe cannot be recovered from the result. To look for something, redirect to a file and inspect it with `Read` or `Grep`.
+
 ## Web Tools
 
 | Tool | Default Approval | Description |
@@ -110,7 +117,7 @@ Background task tools manage tasks started via `Bash`, `Agent`, or `AskUserQuest
 
 **`TaskList`** returns the list of background tasks. Optional parameters: `active_only` (defaults to true; lists only running tasks) and `limit` (defaults to 20; range 1–100).
 
-**`TaskOutput`** returns the status and output of a task given its `task_id`. The inline preview includes at most the most recent 32 KB of content; the full log is saved to disk, and the tool also returns an `output_path` with a suggestion to use `Read` for paginated access. Optional `block` (defaults to false) and `timeout` (seconds to wait; defaults to 30; range 0–3600) parameters allow waiting for the task to complete before returning.
+**`TaskOutput`** returns the status and output of a task given its `task_id`. The inline preview includes at most the most recent 32 KB of content; the full log is saved to disk, and the tool also returns an `output_path` with a suggestion to use `Read` for paginated access. Optional `block` (defaults to false) and `timeout` (seconds to wait; defaults to 30; range 0–3600) parameters allow waiting for the task to complete before returning. A settled foreground `Bash`/`PowerShell` command names its task ID directly in the result (see "Long output" above).
 
 **`TaskStop`** accepts a `task_id` and optional `reason` (defaults to `Stopped by TaskStop`). Safe to call on tasks that are already in a terminal state.
 

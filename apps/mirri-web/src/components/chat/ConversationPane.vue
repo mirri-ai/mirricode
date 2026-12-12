@@ -2,29 +2,40 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, provide, ref, watch, type ComponentPublicInstance } from 'vue';
 import { useI18n } from 'vue-i18n';
-import type { ActivationBadges, ApprovalBlock, ChatTurn, ConversationStatus, FilePreviewRequest, PermissionMode, QueuedPromptView, SearchFilesResult, TaskItem, TodoView, ToolMedia, TurnAttachment, UIQuestion, WorkspaceView } from '../../types';
-import type { AppGoal, AppModel, AppSessionUsage, AppSkill, AppWarning, PromptReference, QuestionResponse, ThinkingLevel, TurnUsage } from '../../api/types';
+import type { ActivationBadges, ApprovalBlock, ChatTurn, ConversationStatus, FilePreviewRequest, PermissionMode, QueuedPromptView, SearchFilesResult, TaskItem, TodoView, ToolCall, ToolMedia, TurnAttachment, UIQuestion, WorkspaceView } from '../../types';
+import type { AppGoal, AppModel, AppSessionUsage, AppSkill, AppTask, AppWarning, PromptReference, QuestionResponse, ThinkingLevel, TurnUsage } from '../../api/types';
 import type { PromptAttachment } from '../../composables/useMirriWebClient';
 import ChatPane from './ChatPane.vue';
 import ChatHeader from './ChatHeader.vue';
 import Composer from './Composer.vue';
 import ChatDock from './ChatDock.vue';
 import ConversationToc, { type ConversationTocItem } from './ConversationToc.vue';
+import SurfaceHost from './SurfaceHost.vue';
+import SurfaceTabs from './SurfaceTabs.vue';
+import AgentSurface from './AgentSurface.vue';
 import Icon from '../ui/Icon.vue';
 import IconButton from '../ui/IconButton.vue';
 import Spinner from '../ui/Spinner.vue';
 import { pickGreeting } from './greetings';
 import { resolveModelDisplayName } from '../../lib/modelDisplayName';
 import { safeRemove, STORAGE_KEYS } from '../../lib/storage';
-import { isMacosDesktop } from '../../lib/desktopFlag';
+import { isDesktop, isMacosDesktop } from '../../lib/desktopFlag';
 import { forkAnchorOf } from '../chatTurnRendering';
+import { MAIN_SURFACE_ID, useConversationSurfaces } from '../../composables/useConversationSurfaces';
+import { useAgentSurfaceData } from '../../composables/useAgentSurfaceData';
+import type { SwarmMember } from '../../composables/swarmGroups';
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   turns: ChatTurn[];
   sessionId?: string;
   approvals?: { approvalId: string; block: ApprovalBlock; agentName?: string }[];
   gitInfo?: { branch: string; ahead: number; behind: number } | null;
   tasks: TaskItem[];
+  /** The raw task rows behind `tasks` — the ONLY source of a member's
+   *  narrative (`segments` / `steps` / `subagentPhase`), which the display
+   *  projection drops. Distinct from `tasks` on purpose: one is the dock and
+   *  card shape, the other is the surface's data. */
+  appTasks?: AppTask[];
   /** Model-maintained todo list (TodoList tool) — shown as a floating card. */
   todos?: TodoView[];
   goal?: AppGoal | null;
@@ -133,7 +144,7 @@ const props = defineProps<{
   /** Turn-failure notices for the dock's bottom one-line error bar
    *  (routed away from the corner toast stack by channel). */
   turnFailure?: AppWarning[];
-}>();
+}>(), { appTasks: () => [] });
 
 /** Parse the daemon's durable per-turn key (`turn-<n>`, the usage fold's
  * wire-id key over completed turns) into the numeric turn id
@@ -171,10 +182,16 @@ const emit = defineEmits<{
   openMedia: [media: ToolMedia];
   openThinking: [target: { turnId: string; blockIndex: number }];
   openCompaction: [target: { turnId: string }];
-  openAgent: [toolCallId: string, memberId?: string];
+  /** The delegation card asked to open (or focus) an agent surface, keyed by
+   *  the spawning `Agent` tool-call id; `memberId` focuses that member. */
+  openSurface: [batchKey: string, memberId?: string];
+  /** Stop one member of an agent surface (the surface's action band). */
+  stopMember: [memberId: string];
   /** B7 W6 — move a running Bash tool call to the background. */
   detach: [toolCallId: string];
-  openToolDiff: [id: string];
+  /** Equal in shape to the chat's `openToolDiff`; the cards here are a
+   *  member's and live outside the main transcript. */
+  openToolDiff: [tool: ToolCall];
   /** Chat header / files pane: focus the diff detail layer and refresh git status. */
   openChanges: [];
   dismissTurnFailure: [index: number];
@@ -1258,6 +1275,32 @@ function onKeyDown(event: KeyboardEvent): void {
     event.preventDefault();
     handleInterrupt();
   }
+  onSurfaceHotkey(event);
+}
+
+/** Surface shortcuts. Deliberately narrow:
+ *
+ *  - Cmd/Ctrl+1 always returns to the main session — the one action that must
+ *    never be unavailable.
+ *  - Cmd/Ctrl+W closes the visible agent surface on DESKTOP only. A browser
+ *    owns that chord (it closes the tab), so installing it there would fight
+ *    the host instead of serving the user.
+ *
+ *  Escape is NOT bound to closing a surface: it already means "dismiss the
+ *  transient thing", and losing a work view to a reflex key press costs more
+ *  than the convenience is worth (ADR-013 §5.4). */
+function onSurfaceHotkey(event: KeyboardEvent): void {
+  if (!(event.metaKey || event.ctrlKey) || event.altKey) return;
+  if (event.key === '1') {
+    if (activeSurfaceId.value === MAIN_SURFACE_ID) return;
+    event.preventDefault();
+    activateSurface(MAIN_SURFACE_ID);
+    return;
+  }
+  if (event.key === 'w' && isDesktop && activeSurfaceId.value !== MAIN_SURFACE_ID) {
+    event.preventDefault();
+    closeSurface(activeSurfaceId.value);
+  }
 }
 
 // When the on-screen keyboard opens, browsers without interactive-widget support
@@ -1343,7 +1386,107 @@ function showStaleFileReferenceDialog(
   (dockedComposerRef.value ?? emptyComposerRef.value)?.handleStaleFileReferences(invalid, payload);
 }
 
-defineExpose({ loadComposerForEdit, focusComposer, focusApproval, showStaleFileReferenceDialog });
+// ---------------------------------------------------------------------------
+// Agent surfaces (ADR-013, revised by SDR-012/ADR-014 for the pinned main
+// tab): the pane owns surface routing because it only serves this view; App
+// reaches it through the expose list below.
+// ---------------------------------------------------------------------------
+const surfaceTasks = computed(() => props.appTasks);
+const surfaceSessionId = computed(() => props.sessionId);
+
+const {
+  surfaces: agentSurfaces,
+  activeId: activeSurfaceId,
+  tabItems: surfaceTabItems,
+  activate: activateSurface,
+  close: closeSurface,
+  maybeAutoActivate,
+} = useConversationSurfaces(surfaceTasks, surfaceSessionId);
+
+const surfaceData = useAgentSurfaceData(surfaceTasks, surfaceSessionId);
+
+/** Surfaces the user has visited, in first-visit order. Visited surfaces stay
+ *  mounted behind v-show so their scroll and collapse state survive a switch
+ *  (ADR-013 ②); a surface whose batch leaves the data is dropped here too, so
+ *  a recycled batch key cannot resurrect a stale instance. */
+const mountedSurfaceIds = ref<string[]>([]);
+watch(
+  [activeSurfaceId, agentSurfaces],
+  ([active, surfaces]) => {
+    const alive = new Set(surfaces.map((s) => s.id));
+    const next = mountedSurfaceIds.value.filter((id) => alive.has(id));
+    if (active !== MAIN_SURFACE_ID && alive.has(active) && !next.includes(active)) next.push(active);
+    if (
+      next.length !== mountedSurfaceIds.value.length ||
+      next.some((id, i) => id !== mountedSurfaceIds.value[i])
+    ) {
+      mountedSurfaceIds.value = next;
+    }
+  },
+  { immediate: true },
+);
+
+/** A surface's candidate — what its header renders. */
+function surfaceOf(surfaceId: string) {
+  return agentSurfaces.value.find((s) => s.id === surfaceId);
+}
+
+/** The surface's members in swarmIndex order (the same list its rail shows).
+ *  Read through the data composable, so the surface never derives its own. */
+function surfaceMembers(surfaceId: string): SwarmMember[] {
+  return surfaceData.membersBySurface.value.get(surfaceId) ?? [];
+}
+
+/** The task record behind the surface's focused member — the only carrier of
+ *  the task's original text and the engine's waiting phase (`SwarmMember`
+ *  holds neither). */
+function focusedTask(surfaceId: string): AppTask | undefined {
+  const memberId = surfaceData.focusedMemberId(surfaceId);
+  if (!memberId) return undefined;
+  return props.appTasks.find((task) => task.id === memberId);
+}
+
+/** Once on the main surface, land on the approval card in the bottom dock.
+ *  Switching the surface is what retires the member view, so no separate
+ *  close call is needed (the approval card lives only on the main surface). */
+function focusApprovalFromSurface(): void {
+  activateSurface(MAIN_SURFACE_ID);
+  void nextTick(() => focusApproval());
+}
+
+/** Called by the host right after the user issues a command, for the one case
+ *  where a new surface should take focus (ADR-013 ⑦). `mainIdle` is read here
+ *  so the host does not have to know this pane's props. */
+function focusSurfaceIfMainIsIdle(batchId: string): void {
+  maybeAutoActivate(batchId, !props.turnActive && !props.working);
+}
+
+function selectSurfaceMember(surfaceId: string, memberId: string): void {
+  surfaceData.selectMember(surfaceId, memberId);
+}
+
+/** Whether a batch currently has a surface to show. The host's entry wiring
+ *  checks this before routing a click: a delegation whose task is gone (a
+ *  foreground subagent after a refresh) has no surface, and activating a key
+ *  that does not exist would strand the host on the main surface (the active
+ *  id silently falls back) while the click looked like it did something. */
+function hasSurface(surfaceId: string): boolean {
+  return agentSurfaces.value.some((s) => s.id === surfaceId);
+}
+
+// One expose list: a second `defineExpose` would replace this one and silently
+// break App.vue's existing calls.
+defineExpose({
+  loadComposerForEdit,
+  focusComposer,
+  focusApproval,
+  showStaleFileReferenceDialog,
+  activateSurface,
+  closeSurface,
+  selectSurfaceMember,
+  hasSurface,
+  focusSurfaceIfMainIsIdle,
+});
 </script>
 
 <template>
@@ -1423,219 +1566,260 @@ defineExpose({ loadComposerForEdit, focusComposer, focusApproval, showStaleFileR
       @select="scrollToTurn"
     />
 
-    <div class="chat-layout">
-      <div
-        :ref="bindChatPane"
-        class="panes chat-scroll"
-        :class="{
-          'is-following': following,
-          'history-prepending': historyLoadInProgress,
-        }"
-        @scroll.passive="onPanesScroll"
-        @wheel.passive="onPanesWheel"
-        @pointerdown.passive="onPanesPointerDown"
-        @touchstart.passive="onPanesTouchStart"
-        @touchmove.passive="onPanesTouchMove"
-      >
-        <div class="content-wrap" :class="[mobile ? 'align-mobile' : 'align-center']">
-          <template v-if="turns.length === 0 && !sessionLoading">
-            <!-- Empty session: Composer rendered in the centre of the pane -->
-            <div class="empty-spacer" />
-            <div class="empty-hero">
-              <!-- The product mark, large, with the greeting overlapping its
-                   lower third. The mark is painted TWICE at the same size — a
-                   sharp copy and a blurred copy — and their masks cross over, so
-                   it stays crisp on top and dissolves into blur exactly where
-                   the greeting covers it. That is what keeps a mark this large
-                   from competing with the words: it loses focus, not just
-                   contrast.
-                   The soft copy fades back out at the bottom; leaving it at full
-                   strength would drag a grey smear under the greeting.
-                   Inlined rather than <img src>, because an <img> is an isolated
-                   document — its currentColor never sees the page's colour, so
-                   it would paint black in the dark theme. -->
-              <div v-if="!starting" class="mark-figure" aria-hidden="true">
-                <div class="mk mk-sharp">
-                  <svg xmlns="http://www.w3.org/2000/svg" viewBox="471 471 594 578" fill="none">
-                    <g stroke="currentColor" stroke-width="9" stroke-linejoin="miter">
-                      <polygon points="480,480 480,1040 768,868" />
-                      <polygon points="768,700 1056,480 1056,1040 768,868" />
-                    </g>
-                  </svg>
+    <!-- Surface tab strip (ADR-013 ⑧, revised by SDR-012/ADR-014): the strip
+         appears only when a delegation batch is visible, and the pinned main
+         tab leads it — one click back to the conversation from any surface.
+         With no delegation the strip does not render at all (zero extra
+         chrome, unchanged). -->
+    <SurfaceTabs
+      v-if="surfaceTabItems.length > 0"
+      :items="surfaceTabItems"
+      :active-id="activeSurfaceId"
+      @activate="activateSurface"
+      @close="closeSurface"
+    />
+
+    <SurfaceHost :active-id="activeSurfaceId" :mounted-ids="mountedSurfaceIds">
+      <template #main>
+        <div class="chat-layout">
+          <div
+            :ref="bindChatPane"
+            class="panes chat-scroll"
+            :class="{
+              'is-following': following,
+              'history-prepending': historyLoadInProgress,
+            }"
+            @scroll.passive="onPanesScroll"
+            @wheel.passive="onPanesWheel"
+            @pointerdown.passive="onPanesPointerDown"
+            @touchstart.passive="onPanesTouchStart"
+            @touchmove.passive="onPanesTouchMove"
+          >
+            <div class="content-wrap" :class="[mobile ? 'align-mobile' : 'align-center']">
+              <template v-if="turns.length === 0 && !sessionLoading">
+                <!-- Empty session: Composer rendered in the centre of the pane -->
+                <div class="empty-spacer" />
+                <div class="empty-hero">
+                  <!-- The product mark, large, with the greeting overlapping its
+                       lower third. The mark is painted TWICE at the same size — a
+                       sharp copy and a blurred copy — and their masks cross over, so
+                       it stays crisp on top and dissolves into blur exactly where
+                       the greeting covers it. That is what keeps a mark this large
+                       from competing with the words: it loses focus, not just
+                       contrast.
+                       The soft copy fades back out at the bottom; leaving it at full
+                       strength would drag a grey smear under the greeting.
+                       Inlined rather than <img src>, because an <img> is an isolated
+                       document — its currentColor never sees the page's colour, so
+                       it would paint black in the dark theme. -->
+                  <div v-if="!starting" class="mark-figure" aria-hidden="true">
+                    <div class="mk mk-sharp">
+                      <svg xmlns="http://www.w3.org/2000/svg" viewBox="471 471 594 578" fill="none">
+                        <g stroke="currentColor" stroke-width="9" stroke-linejoin="miter">
+                          <polygon points="480,480 480,1040 768,868" />
+                          <polygon points="768,700 1056,480 1056,1040 768,868" />
+                        </g>
+                      </svg>
+                    </div>
+                    <div class="mk mk-soft">
+                      <svg xmlns="http://www.w3.org/2000/svg" viewBox="471 471 594 578" fill="none">
+                        <g stroke="currentColor" stroke-width="9" stroke-linejoin="miter">
+                          <polygon points="480,480 480,1040 768,868" />
+                          <polygon points="768,700 1056,480 1056,1040 768,868" />
+                        </g>
+                      </svg>
+                    </div>
+                  </div>
+                  <h1 v-if="starting" class="empty-starting">
+                    <Spinner size="sm" />
+                    <span>{{ t('conversation.starting') }}</span>
+                  </h1>
+                  <h1 v-else class="greeting">{{ greeting }}</h1>
                 </div>
-                <div class="mk mk-soft">
-                  <svg xmlns="http://www.w3.org/2000/svg" viewBox="471 471 594 578" fill="none">
-                    <g stroke="currentColor" stroke-width="9" stroke-linejoin="miter">
-                      <polygon points="480,480 480,1040 768,868" />
-                      <polygon points="768,700 1056,480 1056,1040 768,868" />
-                    </g>
-                  </svg>
-                </div>
-              </div>
-              <h1 v-if="starting" class="empty-starting">
-                <Spinner size="sm" />
-                <span>{{ t('conversation.starting') }}</span>
-              </h1>
-              <h1 v-else class="greeting">{{ greeting }}</h1>
+                <Composer
+                  ref="emptyComposerRef"
+                  class="empty-composer"
+                  landing
+                  :session-id="sessionId"
+                  :running="running"
+                  :queued="queued"
+                  :search-files="searchFiles"
+                  :upload-image="uploadImage"
+                  :status="status"
+                  :thinking="thinking"
+                  :plan-mode="planMode"
+                  :swarm-mode="swarmMode"
+                  :collaboration-mode="collaborationMode"
+                  :collaboration-supported="collaborationSupported"
+                  :goal-mode="goalMode"
+                  :activation-badges="activationBadges"
+                  :models="models"
+                  :starred-ids="starredIds"
+                  :skills="skills"
+                  :starting="starting"
+                  :supports-file-references="supportsFileReferences"
+                  :workspaces="workspaces ?? []"
+                  :active-workspace-id="activeWorkspaceId"
+                  :workspace-name="workspaceName"
+                  hide-context
+                  @submit="handleComposerSubmit"
+                  @steer="emit('steer', $event)"
+                  @command="emit('command', $event)"
+                  @open-file="emit('openFile', $event)"
+                  @interrupt="handleInterrupt"
+                  @unqueue="emit('unqueue', $event)"
+                  @edit-queued="emit('editQueued', $event)"
+                  @set-permission="emit('setPermission', $event)"
+                  @set-thinking="emit('setThinking', $event)"
+                  @toggle-plan="emit('togglePlan')"
+                  @toggle-swarm="emit('toggleSwarm')"
+                  @toggle-collaboration="emit('toggleCollaboration')"
+                  @toggle-goal="emit('toggleGoal')"
+                  @open-btw="emit('command', '/btw')"
+                  @create-goal="emit('createGoal', $event)"
+                  @control-goal="emit('controlGoal', $event)"
+                  @focus-goal="focusGoal"
+                  @compact="emit('compact')"
+                  @pick-model="emit('pickModel')"
+                  @select-model="emit('selectModel', $event)"
+                  @select-workspace="emit('selectWorkspace', $event)"
+                  @add-workspace="emit('addWorkspace')"
+                />
+                <div class="empty-spacer" />
+              </template>
+              <template v-else>
+                <ChatPane
+                  ref="chatPaneRef"
+                  :key="fileReloadKey ?? 'no-session'"
+                  :turns="turns"
+                  :approvals="approvals"
+                  :models="models"
+                  :turn-active="turnActive"
+                  :turn-started-at-ms="turnStartedAt"
+                  :working="working"
+                  :fast-moon="fastMoon"
+                  :session-loading="sessionLoading"
+                  :compaction="compaction"
+                  :has-more-messages="hasMoreMessages"
+                  :loading-more="loadingMore"
+                  :loading-more-error="loadingMoreError"
+                  :is-following="following"
+                  :session-compressed="sessionCompressed === true"
+                  :tool-diff-panel="true"
+                  :queued="queued"
+                  :turn-usage="chatTurnUsage"
+                  @open-file="emit('openFile', $event)"
+                  @open-media="emit('openMedia', $event)"
+                  @copy-conversation-copied="handleCopyConversationCopied"
+                  @open-thinking="emit('openThinking', $event)"
+                  @open-compaction="emit('openCompaction', $event)"
+                  @open-surface="(id: string, mid?: string) => emit('openSurface', id, mid)"
+                  @open-tool-diff="emit('openToolDiff', $event)"
+                  @detach="emit('detach', $event)"
+                  @edit-message="handleEditMessage"
+                  @fork-at-turn="(payload: { promptId: string; turnNo: number }) => emit('forkSessionAtTurn', props.sessionId ?? '', forkTurnIdOf(payload.promptId))"
+                  @load-older-messages="handleLoadOlderMessages"
+                  @unqueue="emit('unqueue', $event)"
+                  @edit-queued="handleEditQueued"
+                  @reorder-queue="handleReorderQueue"
+                />
+              </template>
             </div>
-            <Composer
-              ref="emptyComposerRef"
-              class="empty-composer"
-              landing
-              :session-id="sessionId"
-              :running="running"
-              :queued="queued"
-              :search-files="searchFiles"
-              :upload-image="uploadImage"
-              :status="status"
-              :thinking="thinking"
-              :plan-mode="planMode"
-              :swarm-mode="swarmMode"
-              :collaboration-mode="collaborationMode"
-              :collaboration-supported="collaborationSupported"
-              :goal-mode="goalMode"
-              :activation-badges="activationBadges"
-              :models="models"
-              :starred-ids="starredIds"
-              :skills="skills"
-              :starting="starting"
-              :supports-file-references="supportsFileReferences"
-              :workspaces="workspaces ?? []"
-              :active-workspace-id="activeWorkspaceId"
-              :workspace-name="workspaceName"
-              hide-context
-              @submit="handleComposerSubmit"
-              @steer="emit('steer', $event)"
-              @command="emit('command', $event)"
-              @open-file="emit('openFile', $event)"
-              @interrupt="handleInterrupt"
-              @unqueue="emit('unqueue', $event)"
-              @edit-queued="emit('editQueued', $event)"
-              @set-permission="emit('setPermission', $event)"
-              @set-thinking="emit('setThinking', $event)"
-              @toggle-plan="emit('togglePlan')"
-              @toggle-swarm="emit('toggleSwarm')"
-              @toggle-collaboration="emit('toggleCollaboration')"
-              @toggle-goal="emit('toggleGoal')"
+          </div>
+          <ChatDock
+            v-if="!(turns.length === 0 && !sessionLoading)"
+            :ref="bindChatDock"
+            :style="chatDockStyle"
+            :workspace-names="workspaceNameById"
+            :session-id="sessionId"
+            :usage="sessionUsage"
+            :turn-failure="turnFailure ?? []"
+            :running="running"
+            :starting="starting"
+            :queued="queued"
+            :search-files="searchFiles"
+            :upload-image="uploadImage"
+            :status="status"
+            :supports-file-references="supportsFileReferences"
+            :thinking="thinking"
+            :plan-mode="planMode"
+            :swarm-mode="swarmMode"
+            :collaboration-mode="collaborationMode"
+            :collaboration-supported="collaborationSupported"
+            :goal-mode="goalMode"
+            :activation-badges="activationBadges"
+            :models="models"
+            :starred-ids="starredIds"
+            :skills="skills"
+            :goal="goal"
+            :goal-expand-signal="goalExpandSignal"
+            :dock-panel="dockPanel"
+            :bash-tasks="bashTasks"
+            :subagent-tasks="subagentTasks"
+            :bash-running="bashRunning"
+            :subagent-running="subagentRunning"
+            :todo-done-count="todoDoneCount"
+            :has-dock-work="hasDockWork"
+            :todos="todos"
+            :pending-question="pendingQuestion"
+            :question-busy-kind="questionBusyKind"
+            :pending-approval="pendingApproval"
+            :approval-busy="approvalBusy"
+            :mobile="mobile"
+            @dismiss-turn-failure="(index: number) => emit('dismissTurnFailure', index)"
+            @toggle-dock-panel="toggleDockPanel($event)"
+            @close-dock-panel="closeDockPanel()"
+            @open-surface="(id: string, mid?: string) => emit('openSurface', id, mid)"
+            @answer="handleQuestionAnswer"
+            @dismiss="emit('dismiss', $event)"
+            @approval="handleApproval"
+            @cancel-task="emit('cancelTask', $event)"
+            @control-goal="emit('controlGoal', $event)"
+            @submit="handleComposerSubmit"
+            @steer="emit('steer', $event)"
+            @command="emit('command', $event)"
+            @interrupt="handleInterrupt"
+            @set-permission="emit('setPermission', $event)"
+            @set-thinking="emit('setThinking', $event)"
+            @toggle-plan="emit('togglePlan')"
+            @toggle-swarm="emit('toggleSwarm')"
+            @toggle-collaboration="emit('toggleCollaboration')"
+            @toggle-goal="emit('toggleGoal')"
               @open-btw="emit('command', '/btw')"
               @create-goal="emit('createGoal', $event)"
-              @control-goal="emit('controlGoal', $event)"
               @focus-goal="focusGoal"
               @compact="emit('compact')"
               @pick-model="emit('pickModel')"
               @select-model="emit('selectModel', $event)"
-              @select-workspace="emit('selectWorkspace', $event)"
-              @add-workspace="emit('addWorkspace')"
-            />
-            <div class="empty-spacer" />
-          </template>
-          <template v-else>
-            <ChatPane
-              ref="chatPaneRef"
-              :key="fileReloadKey ?? 'no-session'"
-              :turns="turns"
-              :approvals="approvals"
-              :models="models"
-              :turn-active="turnActive"
-              :turn-started-at-ms="turnStartedAt"
-              :working="working"
-              :fast-moon="fastMoon"
-              :session-loading="sessionLoading"
-              :compaction="compaction"
-              :has-more-messages="hasMoreMessages"
-              :loading-more="loadingMore"
-              :loading-more-error="loadingMoreError"
-              :is-following="following"
-              :session-compressed="sessionCompressed === true"
-              :tool-diff-panel="true"
-              :queued="queued"
-              :turn-usage="chatTurnUsage"
               @open-file="emit('openFile', $event)"
-              @open-media="emit('openMedia', $event)"
-              @copy-conversation-copied="handleCopyConversationCopied"
-              @open-thinking="emit('openThinking', $event)"
-              @open-compaction="emit('openCompaction', $event)"
-              @open-agent="(id: string, mid?: string) => emit('openAgent', id, mid)"
-              @open-tool-diff="emit('openToolDiff', $event)"
-              @detach="emit('detach', $event)"
-              @edit-message="handleEditMessage"
-              @fork-at-turn="(payload: { promptId: string; turnNo: number }) => emit('forkSessionAtTurn', props.sessionId ?? '', forkTurnIdOf(payload.promptId))"
-              @load-older-messages="handleLoadOlderMessages"
-              @unqueue="emit('unqueue', $event)"
-              @edit-queued="handleEditQueued"
-              @reorder-queue="handleReorderQueue"
-            />
-          </template>
+          />
         </div>
-      </div>
-      <ChatDock
-        v-if="!(turns.length === 0 && !sessionLoading)"
-        :ref="bindChatDock"
-        :style="chatDockStyle"
-        :workspace-names="workspaceNameById"
-        :session-id="sessionId"
-        :usage="sessionUsage"
-        :turn-failure="turnFailure ?? []"
-        :running="running"
-        :starting="starting"
-        :queued="queued"
-        :search-files="searchFiles"
-        :upload-image="uploadImage"
-        :status="status"
-        :supports-file-references="supportsFileReferences"
-        :thinking="thinking"
-        :plan-mode="planMode"
-        :swarm-mode="swarmMode"
-        :collaboration-mode="collaborationMode"
-        :collaboration-supported="collaborationSupported"
-        :goal-mode="goalMode"
-        :activation-badges="activationBadges"
-        :models="models"
-        :starred-ids="starredIds"
-        :skills="skills"
-        :goal="goal"
-        :goal-expand-signal="goalExpandSignal"
-        :dock-panel="dockPanel"
-        :bash-tasks="bashTasks"
-        :subagent-tasks="subagentTasks"
-        :bash-running="bashRunning"
-        :subagent-running="subagentRunning"
-        :todo-done-count="todoDoneCount"
-        :has-dock-work="hasDockWork"
-        :todos="todos"
-        :pending-question="pendingQuestion"
-        :question-busy-kind="questionBusyKind"
-        :pending-approval="pendingApproval"
-        :approval-busy="approvalBusy"
-        :mobile="mobile"
-        @dismiss-turn-failure="(index: number) => emit('dismissTurnFailure', index)"
-        @toggle-dock-panel="toggleDockPanel($event)"
-        @close-dock-panel="closeDockPanel()"
-        @open-agent="emit('openAgent', $event)"
-        @answer="handleQuestionAnswer"
-        @dismiss="emit('dismiss', $event)"
-        @approval="handleApproval"
-        @cancel-task="emit('cancelTask', $event)"
-        @control-goal="emit('controlGoal', $event)"
-        @submit="handleComposerSubmit"
-        @steer="emit('steer', $event)"
-        @command="emit('command', $event)"
-        @interrupt="handleInterrupt"
-        @set-permission="emit('setPermission', $event)"
-        @set-thinking="emit('setThinking', $event)"
-        @toggle-plan="emit('togglePlan')"
-        @toggle-swarm="emit('toggleSwarm')"
-        @toggle-collaboration="emit('toggleCollaboration')"
-        @toggle-goal="emit('toggleGoal')"
-          @open-btw="emit('command', '/btw')"
-          @create-goal="emit('createGoal', $event)"
-          @focus-goal="focusGoal"
-          @compact="emit('compact')"
-          @pick-model="emit('pickModel')"
-          @select-model="emit('selectModel', $event)"
+      </template>
+
+      <template #agent="{ surfaceId, visible }">
+        <AgentSurface
+          :surface="surfaceOf(surfaceId)"
+          :members="surfaceMembers(surfaceId)"
+          :focused-member-id="surfaceData.focusedMemberId(surfaceId)"
+          :blocks="surfaceData.blocksFor(surfaceId)"
+          :is-streaming="surfaceData.isStreamingFor(surfaceId)"
+          :history-loading="surfaceData.historyLoadingFor(surfaceId)"
+          :history-failed="surfaceData.historyFailedFor(surfaceId)"
+          :task-text="focusedTask(surfaceId)?.description"
+          :awaits-approval="focusedTask(surfaceId)?.subagentPhase === 'awaiting'"
+          :visible="visible"
+          @close="closeSurface(surfaceId)"
+          @locate-main="activateSurface(MAIN_SURFACE_ID)"
+          @focus-approval="focusApprovalFromSurface"
+          @retry-history="surfaceData.retryJournal(surfaceId)"
+          @select-member="selectSurfaceMember(surfaceId, $event)"
           @open-file="emit('openFile', $event)"
-      />
-    </div>
+          @open-media="emit('openMedia', $event)"
+          @open-tool-diff="emit('openToolDiff', $event)"
+          @stop-member="emit('cancelTask', $event)"
+        />
+      </template>
+    </SurfaceHost>
 
     <!-- "New messages" pill — only visible when scrolled up and new content arrives. -->
     <Transition name="pill">

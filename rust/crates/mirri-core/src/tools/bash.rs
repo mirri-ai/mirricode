@@ -51,11 +51,13 @@ use tokio::sync::mpsc;
 use crate::cancel::CancelToken;
 use crate::error::EngineResult;
 use crate::shell_command::{ShellChunk, pump_stream};
-use crate::task::{ForegroundReleaseReason, TaskKind, TaskManager};
+use crate::task::{AppendOutcome, ForegroundReleaseReason, TaskKind, TaskManager};
 use crate::tool::{
-    AccessKind, AccessOperation, ExecutionPlan, Tool, ToolAccess, ToolExecution, ToolInputDisplay,
-    ToolOutput, ToolProgressHandle, ToolResult, ToolUpdate, ToolUpdateKind,
+    AccessKind, AccessOperation, ExecutableToolContext, ExecutionPlan, Tool, ToolAccess,
+    ToolExecution, ToolFuture, ToolInputDisplay, ToolOutput, ToolProgressHandle, ToolResult,
+    ToolUpdate, ToolUpdateKind,
 };
+use crate::tools::fence_policy::CommandFenceInputs;
 use crate::tools::tool_execution_error;
 
 /// Default command timeout when the model does not specify one (seconds).
@@ -73,6 +75,7 @@ const DEFAULT_BACKGROUND_TIMEOUT_SECS: u64 = 10 * 60;
 /// schema rejects rather than clamps).
 const MAX_BACKGROUND_TIMEOUT_SECS: u64 = 24 * 60 * 60;
 
+// layer: T2 — the fence tests spawn real `sh` children; the rest of the module's cases use injected process doubles.
 /// `Bash` — execute a shell command and capture its output.
 ///
 /// Background runs are tracked through the session-scoped [`TaskManager`] so
@@ -94,7 +97,12 @@ pub struct BashTool {
     default_cwd: Option<PathBuf>,
     /// `[bash] env_allowlist`: names exempt from the credential filter.
     env_allowlist: Vec<String>,
+    /// The command-fence policy inputs (P-006 M1). `None` for every tool
+    /// built without [`BashTool::with_command_fence`] (legacy hosts, unit
+    /// tests) — such a tool never fences.
+    fence: Option<CommandFenceInputs>,
 }
+
 
 impl BashTool {
     /// Create the tool bound to the session-scoped task manager.
@@ -116,7 +124,88 @@ impl BashTool {
             process,
             default_cwd,
             env_allowlist,
+            fence: None,
         }
+    }
+
+    /// Attach the command-fence policy inputs (P-006 M1).
+    ///
+    /// The tool resolves the fence per run through the shared
+    /// [`CommandFenceInputs::command_fence`](crate::tools::fence_policy::CommandFenceInputs::command_fence);
+    /// attaching them changes nothing until the fence is switched on (the
+    /// `[command-fence]` section or the `MIRRI_COMMAND_FENCE` env flag).
+    pub fn with_command_fence(
+        mut self,
+        permission_manager: Arc<crate::permission::PermissionManager>,
+        workspace: Arc<crate::tools::WorkspacePaths>,
+        config: Option<Arc<crate::config::CommandFenceConfig>>,
+    ) -> Self {
+        self.fence = Some(CommandFenceInputs {
+            permission_manager,
+            workspace,
+            config,
+        });
+        self
+    }
+
+    /// The fence decision for one run — the shared
+    /// [`CommandFenceInputs::command_fence`] delegation (P-006 M1: the
+    /// decision was lifted out of this tool so every command face makes the
+    /// same one).
+    fn command_fence(&self) -> Option<mirri_os::fence::CommandFence> {
+        self.fence.as_ref()?.command_fence().fence
+    }
+
+    /// Attach the auto-bypass telemetry seam and the conditional
+    /// fenced-failure marker to a command face's execution closure.
+    ///
+    /// - **Auto-bypass (P-006 M1)**: an auto-mode run with the fence enabled
+    ///   is admitted unconfined by decision — its result carries the
+    ///   telemetry marker on the note (hashed command, never the text), which
+    ///   the turn flow completes and emits.
+    /// - **Conditional failure marker**: a FENCED run that failed is most
+    ///   likely an ordinary failure (a compile error, an exit-1 grep); the
+    ///   fence denial cannot be told apart at this layer, so the marker is
+    ///   conditional and names the remedy only as a possibility.
+    ///
+    /// [`FENCED_FAILURE_MARKER`]: crate::shell_command::FENCED_FAILURE_MARKER
+    fn boxed_face<E>(
+        &self,
+        execute: E,
+        command: &str,
+    ) -> Box<dyn FnOnce(ExecutableToolContext) -> ToolFuture + Send>
+    where
+        E: FnOnce(ExecutableToolContext) -> ToolFuture + Send + 'static,
+    {
+        let fence = self.command_fence();
+        let auto_bypassed = self
+            .fence
+            .as_ref()
+            .is_some_and(|inputs| inputs.command_fence().auto_bypassed);
+        let command = command.to_string();
+        Box::new(move |ctx| {
+            let run = execute(ctx);
+            Box::pin(async move {
+                let mut result = run.await;
+                if fence.is_some() && result.is_error {
+                    crate::shell_command::append_fenced_failure_marker(&mut result);
+                }
+                if auto_bypassed {
+                    let suffix =
+                        crate::turn_flow::command_fence_telemetry::auto_bypass_note_suffix(
+                            crate::turn_flow::command_fence_telemetry::command_hash(&command),
+                        );
+                    match result.note.as_mut() {
+                        Some(note) if !note.is_empty() => {
+                            note.push(' ');
+                            note.push_str(&suffix);
+                        }
+                        _ => result.note = Some(suffix),
+                    }
+                }
+                result
+            }) as ToolFuture
+        })
     }
 }
 
@@ -199,7 +288,15 @@ impl Tool for BashTool {
          \n\
          The dedicated tools resolve paths through the workspace access policy, \
          cap their output, and render in the per-tool approval UI — that is why \
-         they are worth reaching for whenever one fits."
+         they are worth reaching for whenever one fits.\n\n\
+         Long output is safe: the model-visible view is capped (head + tail windows \
+         with an elision notice), the output is saved to a per-command log (when the \
+         command produced output; the retained tail when it overflows the in-memory \
+         cap — the elision notice states which), and the result carries the task id \
+         + log path to page through it. Never pipe a command through \
+         'tail'/'head'/'sed -n' to save context — that hides the real exit code and \
+         makes the pre-pipe output unrecoverable. Redirect to a file and inspect it \
+         (Read/Grep) when you need to find something."
     }
 
     fn parameters(&self) -> &serde_json::Value {
@@ -307,6 +404,10 @@ impl Tool for BashTool {
             description,
         } = input;
 
+        // The auto-bypass telemetry seam (P-006 M1) needs the command digest
+        // after the run; `command` itself moves into the runner below.
+        let command_for_bypass = command.clone();
+
         if run_in_background.unwrap_or(false) {
             // Values above the background cap are rejected (TS parity: the
             // schema's superRefine refuses rather than clamps).
@@ -326,10 +427,11 @@ impl Tool for BashTool {
             let process = Arc::clone(&self.process);
             let agent_id = self.agent_id.clone();
             let env_allowlist = self.env_allowlist.clone();
-            return Ok(ToolExecution::Runnable {
-                plan,
-                execute: Box::new(move |_ctx| {
-                    Box::pin(start_background_command(StartBackgroundCommandInputs {
+            // The background run consults the same policy as the foreground
+            // run, resolved once at dispatch (P-006 M1 Task 3).
+            let fence = self.command_fence();
+            let execute = move |_ctx| {
+                Box::pin(start_background_command(StartBackgroundCommandInputs {
         process,
         command,
         cwd,
@@ -340,8 +442,12 @@ impl Tool for BashTool {
         session_id,
         dispatcher: agent_id,
         env_allowlist,
-    }))
-                }),
+        fence,
+    })) as ToolFuture
+            };
+            return Ok(ToolExecution::Runnable {
+                plan,
+                execute: self.boxed_face(execute, &command_for_bypass),
             });
         }
 
@@ -350,12 +456,11 @@ impl Tool for BashTool {
         let session_id = self.session_id.clone();
         let agent_id = self.agent_id.clone();
         let env_allowlist = self.env_allowlist.clone();
-        Ok(ToolExecution::Runnable {
-            plan,
-            execute: Box::new(move |ctx| {
-                // B7 D-3: the foreground run is a registered (detachable)
-                // foreground task addressed by the model-side tool call id.
-                Box::pin(run_foreground_tracked(RunForegroundTrackedInputs {
+        let fence = self.command_fence();
+        let execute = move |ctx: ExecutableToolContext| {
+            // B7 D-3: the foreground run is a registered (detachable)
+            // foreground task addressed by the model-side tool call id.
+            Box::pin(run_foreground_tracked(RunForegroundTrackedInputs {
         process,
         command,
         cwd,
@@ -369,8 +474,12 @@ impl Tool for BashTool {
         agent_id,
         tool_call_id: ctx.tool_call_id,
         env_allowlist,
-    }))
-            }),
+        fence,
+    })) as ToolFuture
+        };
+        Ok(ToolExecution::Runnable {
+            plan,
+            execute: self.boxed_face(execute, &command_for_bypass),
         })
     }
 }
@@ -840,6 +949,183 @@ impl MergedOutput {
     }
 }
 
+/// The model-visible output budget (US-OC2): one command's result may occupy
+/// at most this many bytes of model context before the view layer elides its
+/// middle. Half goes to the head window and half to the tail, because command
+/// output distributes its value at both ends — headline statistics up front,
+/// the summary at the end — and a failure detail sitting in the middle is
+/// exactly the case a tail-only cut loses.
+///
+/// The view cluster below is consumed by the settled-result pipeline
+/// ([`bounded_disclosed_text`] → [`format_external_result`]): a natural
+/// completion and a detach/timeout conversion both bound what they disclose.
+pub(crate) const FOREGROUND_VIEW_BUDGET: usize = 16 * 1024;
+
+/// A bounded model-visible view of a command's captured output (US-OC2): the
+/// first and last halves of the budget with an elision notice naming the
+/// total, plus the structured pieces so the caller composes the retrieval
+/// handle into the notice — omission and the way back to the full output are
+/// disclosed on the same line. Output within the budget passes through
+/// byte-identical (the view layer is zero-touch there).
+pub(crate) struct BoundedView {
+    /// The composed model-visible text, carrying the notice **without** the
+    /// retrieval handle; [`BoundedView::with_handle`] folds the handle in.
+    pub text: String,
+    /// The head window — empty when the output fits the budget.
+    pub head: String,
+    /// The tail window — empty when the output fits the budget.
+    pub tail: String,
+    /// Bytes between the two windows; 0 when the output fits the budget.
+    pub elided_bytes: usize,
+    /// The view's input length — the total the notice reports.
+    pub total_bytes: usize,
+}
+
+impl BoundedView {
+    /// Compose the final text with the retrieval handle folded into the
+    /// elision notice (`...; saved output: {handle}]`). A `None` handle means
+    /// nothing was retained to point at (no persistence layer, a failed
+    /// append): the notice then states the omission alone and closes on `]` —
+    /// never a dangling `saved output: ` clause promising a read-back that
+    /// does not exist.
+    ///
+    /// Within the budget the text comes back unchanged: the view elided
+    /// nothing, so it has no omission to pair and the handle line stays the
+    /// caller's business.
+    pub(crate) fn with_handle(self, handle: Option<&str>) -> String {
+        if self.elided_bytes == 0 {
+            return self.text;
+        }
+        let notice = elision_notice(self.total_bytes, handle);
+        compose_view(&self.head, &notice, &self.tail)
+    }
+}
+
+/// The elision notice line. It always names the total and the kept halves; a
+/// caller holding a retrieval handle gets it appended inside the same
+/// brackets, so the model never reads an omission without the way back.
+fn elision_notice(total_bytes: usize, handle: Option<&str>) -> String {
+    match handle {
+        Some(handle) => format!(
+            "[Output elided: kept first 8 KiB + last 8 KiB of {total_bytes} bytes; \
+             saved output: {handle}]"
+        ),
+        None => format!("[Output elided: kept first 8 KiB + last 8 KiB of {total_bytes} bytes]"),
+    }
+}
+
+/// Join the head window, the notice line, and the tail window. A head that
+/// already ends on a line boundary is not padded with a second newline, so
+/// line-oriented output reads as whole lines around the notice.
+fn compose_view(head: &str, notice: &str, tail: &str) -> String {
+    let mut text = String::with_capacity(head.len() + notice.len() + tail.len() + 2);
+    text.push_str(head);
+    if !head.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(notice);
+    text.push('\n');
+    text.push_str(tail);
+    text
+}
+
+/// Where the head window ends: the first `half` bytes floored to a UTF-8
+/// character boundary, then advanced past the next newline so the elided
+/// region begins at a line start rather than mid-line.
+///
+/// Line alignment is best-effort, in two senses: a stream with no newline in
+/// reach keeps the byte-aligned cut (compiler output commonly has none), and
+/// the search never grows the head past the whole budget — otherwise one
+/// pathological long line would swallow the view it is supposed to bound.
+fn head_window_end(total: &str, half: usize) -> usize {
+    let mut end = half.min(total.len());
+    while end > 0 && !total.is_char_boundary(end) {
+        end -= 1;
+    }
+    let search_end = total.len().min(FOREGROUND_VIEW_BUDGET).max(end);
+    match total.as_bytes()[end..search_end]
+        .iter()
+        .position(|&b| b == b'\n')
+    {
+        Some(offset) => end + offset + 1,
+        None => end,
+    }
+}
+
+/// The tail window: the last `half` bytes of `remaining`, floored to a
+/// character boundary by [`crate::task::tail_bytes`], then advanced past its
+/// first newline so the window starts at a line start. Best-effort in the same
+/// sense as [`head_window_end`] — no newline in reach keeps the byte-aligned
+/// cut, and a newline that closes the cut range keeps it too (advancing past
+/// it would empty the window, and an empty tail would silently drop the very
+/// end-of-output detail a tail window exists to keep).
+fn tail_window(remaining: &str, half: usize) -> &str {
+    let tail = crate::task::tail_bytes(remaining, half);
+    match tail.as_bytes().iter().position(|&b| b == b'\n') {
+        Some(offset) if offset + 1 < tail.len() => &tail[offset + 1..],
+        _ => tail,
+    }
+}
+
+/// US-OC2: the disclosed text with the view applied. Output within the
+/// budget passes through untouched; an over-budget capture is replaced by its
+/// head and tail windows plus the elision notice, which names the total and
+/// (when `handle` is present) the way back — see [`BoundedView::with_handle`].
+fn bounded_disclosed_text(text: String, handle: Option<&str>) -> String {
+    bounded_view(&text).with_handle(handle)
+}
+
+/// US-OC1: the handle of a settled natural completion — `Some` only when the
+/// append really landed bytes on disk. A zero-byte persistence result means
+/// the size probe failed (the same outcome as a failed append), and such a
+/// handle would point at nothing.
+pub(crate) fn settled_handle(task_id: &str, outcome: Option<&AppendOutcome>) -> Option<String> {
+    outcome
+        .filter(|outcome| outcome.persisted_bytes > 0)
+        .map(|outcome| output_handle_line(task_id, outcome))
+}
+
+/// US-OC2: build the model-visible view of a command's captured output — head
+/// and tail windows of half the budget each, with an elision notice between
+/// them. A single command therefore cannot flood the context, and whatever it
+/// elides is disclosed with its total size. Output within the budget passes
+/// through byte-identical; the function is pure and idempotent.
+pub(crate) fn bounded_view(total: &str) -> BoundedView {
+    let total_bytes = total.len();
+    let pass_through = |text: &str| BoundedView {
+        text: text.to_string(),
+        head: String::new(),
+        tail: String::new(),
+        elided_bytes: 0,
+        total_bytes,
+    };
+    if total_bytes <= FOREGROUND_VIEW_BUDGET {
+        return pass_through(total);
+    }
+
+    let half = FOREGROUND_VIEW_BUDGET / 2;
+    let head_end = head_window_end(total, half);
+    let remaining = &total[head_end..];
+    // The windows must stay disjoint and the elision must be real: when the
+    // head reaches into what the tail window would take, the two halves
+    // already cover the whole input — there is nothing to elide, and adding a
+    // notice would only make the text longer than its input.
+    if remaining.len() <= half {
+        return pass_through(total);
+    }
+
+    let tail = tail_window(remaining, half);
+    let head = &total[..head_end];
+    let notice = elision_notice(total_bytes, None);
+    BoundedView {
+        text: compose_view(head, &notice, tail),
+        head: head.to_string(),
+        tail: tail.to_string(),
+        elided_bytes: total_bytes - head.len() - tail.len(),
+        total_bytes,
+    }
+}
+
 /// Append a status line to the captured output the way the TS
 /// `ToolResultBuilder` does (result-builder.ts:100-152): an empty body
 /// yields the message alone; a body ending in a newline gets the message
@@ -870,8 +1156,25 @@ fn append_status_line(body: &str, message: &str) -> String {
 /// A foreground timeout never reaches this formatter — the run converts to a
 /// background task instead (ADR-4); the re-armed deadline settles through the
 /// task lifecycle, not the tool result.
-fn format_bash_result(exit_code: i32, merged: String) -> ToolResult {
-    format_external_result(exit_code, merged)
+fn format_bash_result(exit_code: i32, merged: String, handle: Option<&str>) -> ToolResult {
+    format_external_result(exit_code, merged, handle)
+}
+
+/// US-OC1: the retrieval handle that closes a settled foreground result —
+/// `Output saved: {n} bytes. Retrieve with TaskOutput id: {task_id} (log:
+/// {path}).`. It names the persisted byte count, the row TaskOutput reads, and
+/// where the full log lives, so a result that had to elide output (US-OC2) or
+/// whose reader needs the whole capture always discloses the way back.
+pub(crate) fn output_handle_line(task_id: &str, outcome: &AppendOutcome) -> String {
+    let path = outcome
+        .log_path
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "<unavailable>".to_string());
+    format!(
+        "Output saved: {} bytes. Retrieve with TaskOutput id: {task_id} (log: {path}).",
+        outcome.persisted_bytes
+    )
 }
 
 /// Format a settled foreground run of an external shell command (shared by
@@ -888,11 +1191,23 @@ fn format_bash_result(exit_code: i32, merged: String) -> ToolResult {
 ///   code N"` placeholder when empty) plus `"Command failed with exit
 ///   code: N."`.
 ///
+/// The line order is fixed — body → status line → retrieval handle. `handle`
+/// (`Some` only when the output really landed on disk, see
+/// [`output_handle_line`]) closes a **non-empty** result; an empty capture
+/// discloses nothing to retrieve, so its placeholder stands alone.
+///
 /// A foreground timeout never reaches this formatter — the run converts to a
 /// background task instead (ADR-4); the re-armed deadline settles through the
 /// task lifecycle, not the tool result.
-pub(crate) fn format_external_result(exit_code: i32, captured: String) -> ToolResult {
-    let (output, is_error) = if exit_code == 0 {
+pub(crate) fn format_external_result(
+    exit_code: i32,
+    captured: String,
+    handle: Option<&str>,
+) -> ToolResult {
+    // An empty capture leaves the placeholder alone: there is nothing to
+    // retrieve, so no handle may promise a read-back.
+    let handle = if captured.is_empty() { None } else { handle };
+    let (body, is_error) = if exit_code == 0 {
         if captured.is_empty() {
             ("Command executed successfully.".to_string(), false)
         } else {
@@ -913,6 +1228,10 @@ pub(crate) fn format_external_result(exit_code: i32, captured: String) -> ToolRe
             ),
             true,
         )
+    };
+    let output = match handle {
+        Some(handle) => append_status_line(&body, handle),
+        None => body,
     };
     ToolResult {
         output: ToolOutput::text(output),
@@ -943,6 +1262,9 @@ struct RunForegroundTrackedInputs {
     pub agent_id: String,
     pub tool_call_id: String,
     pub env_allowlist: Vec<String>,
+    /// The command fence for this run (`None` when the policy is dark or
+    /// the mode does not fence) — see [`BashTool::command_fence`].
+    pub fence: Option<mirri_os::fence::CommandFence>,
 }
 
 /// Run a foreground command as a registered, detachable foreground task
@@ -981,7 +1303,7 @@ struct RunForegroundTrackedInputs {
 // execution context plus the tracking faces) — same allowance the tool
 // batch executor carries for its context fan-in.
 async fn run_foreground_tracked(inputs: RunForegroundTrackedInputs) -> ToolResult {
-    let RunForegroundTrackedInputs { process, command, cwd, foreground_timeout_secs, background_rearm_secs, lifetime_exempt, cancel, progress, tasks, session_id, agent_id, tool_call_id, env_allowlist } = inputs;
+    let RunForegroundTrackedInputs { process, command, cwd, foreground_timeout_secs, background_rearm_secs, lifetime_exempt, cancel, progress, tasks, session_id, agent_id, tool_call_id, env_allowlist, fence } = inputs;
     let description = default_task_description(&command);
     let reg = tasks.register_foreground(
         TaskKind::Process {
@@ -1007,6 +1329,10 @@ async fn run_foreground_tracked(inputs: RunForegroundTrackedInputs) -> ToolResul
         env,
         env_remove,
         timeout_ms: foreground_timeout_secs.map(|secs| secs * 1000),
+        // The fence resolved for this run (P-006 M0). A foreground→
+        // background conversion (ADR-4) keeps draining THIS child rather
+        // than re-spawning, so the confinement outlives the conversion.
+        fence,
     };
     #[cfg(unix)]
     let (shell, shell_flag) = ("sh", "-c");
@@ -1081,7 +1407,7 @@ async fn run_foreground_tracked(inputs: RunForegroundTrackedInputs) -> ToolResul
                     // The `task.detach` release arm already handed the child to
                     // the background continuation — answer without touching the
                     // (now continuation-owned) child.
-                    return format_bash_result(-1, "command cancelled".to_string());
+                    return format_bash_result(-1, "command cancelled".to_string(), None);
                 }
                 tasks.detach_foreground(&task_id);
                 return hand_over_to_background(HandOverToBackgroundInputs {
@@ -1107,7 +1433,7 @@ async fn run_foreground_tracked(inputs: RunForegroundTrackedInputs) -> ToolResul
                 // append→settle order as the natural-completion arm.
                 tasks.append_output(&task_id, &merged.text);
                 tasks.stop(&task_id);
-                return format_bash_result(-1, "command cancelled".to_string());
+                return format_bash_result(-1, "command cancelled".to_string(), None);
             }
             // The foreground release fired — `task.detach` (Detached) or an
             // external terminal settle of the row (Terminal).
@@ -1129,7 +1455,7 @@ async fn run_foreground_tracked(inputs: RunForegroundTrackedInputs) -> ToolResul
                         )
                         .is_err()
                     {
-                        return format_bash_result(-1, "command cancelled".to_string());
+                        return format_bash_result(-1, "command cancelled".to_string(), None);
                     }
                     return hand_over_to_background(HandOverToBackgroundInputs {
         child,
@@ -1158,7 +1484,7 @@ async fn run_foreground_tracked(inputs: RunForegroundTrackedInputs) -> ToolResul
                 // same append→settle order as the natural-completion arm.
                 tasks.append_output(&task_id, &merged.text);
                 tasks.stop(&task_id);
-                return format_bash_result(-1, "command cancelled".to_string());
+                return format_bash_result(-1, "command cancelled".to_string(), None);
             }
             chunk = chunk_rx.recv() => {
                 let Some(ShellChunk { kind, text }) = chunk else {
@@ -1171,9 +1497,18 @@ async fn run_foreground_tracked(inputs: RunForegroundTrackedInputs) -> ToolResul
                     // already-exited child to the continuation, which
                     // settles with the same exit code.)
                     let exit_code = child.wait().await.unwrap_or(-1);
-                    tasks.append_output(&task_id, &merged.text);
+                    // US-OC1: the append must land BEFORE the view is built —
+                    // the handle reports the bytes on disk only when the
+                    // append really retained them.
+                    let outcome = tasks.append_output(&task_id, &merged.text);
                     tasks.complete(&task_id, exit_code);
-                    return format_bash_result(exit_code, merged.into_disclosed_text());
+                    let handle = settled_handle(&task_id, outcome.as_ref());
+                    return format_bash_result(
+                        exit_code,
+                        bounded_view(&merged.into_disclosed_text())
+                            .with_handle(handle.as_deref()),
+                        handle.as_deref(),
+                    );
                 };
                 // `kind` only routes the live progress update; the retained
                 // text is one arrival-ordered stream.
@@ -1225,7 +1560,7 @@ async fn hand_over_to_background(inputs: HandOverToBackgroundInputs<'_>) -> Tool
     // the background continuation (the `!` runner's finish_detached shape,
     // plus the kill signal the detached run needs so a TaskStop really kills
     // the OS process — D-63).
-    tasks.append_output(&task_id, &foreground.text);
+    let outcome = tasks.append_output(&task_id, &foreground.text);
     let signal = CancelToken::new();
     tasks.attach_signal(&task_id, signal.clone());
     let tasks_for_run = Arc::clone(&tasks);
@@ -1328,12 +1663,20 @@ async fn hand_over_to_background(inputs: HandOverToBackgroundInputs<'_>) -> Tool
             }
         }
     });
+    // US-OC1/OC2: the `foreground_output` section is a view, not the whole
+    // window — it is bounded to the model-visible budget. The handle here
+    // matters only to the elision notice, which must point at the retrieval
+    // face that actually exists *now*: for a run converted to background that
+    // is the still-running row (TaskOutput id), not a settled log — so the
+    // notice names the task id alone and the metadata block above (task_id,
+    // next_step) carries the full way back.
+    let handle = settled_handle(&task_id, outcome.as_ref()).map(|_| format!("task {task_id}"));
     ToolResult {
         output: ToolOutput::text(moved_to_background_output(
             &task_id,
             &description,
             reason,
-            &foreground.into_disclosed_text(),
+            &bounded_disclosed_text(foreground.into_disclosed_text(), handle.as_deref()),
         )),
         is_error: false,
         note: None,
@@ -1417,6 +1760,10 @@ pub struct StartBackgroundCommandInputs {
     pub session_id: String,
     pub dispatcher: String,
     pub env_allowlist: Vec<String>,
+    /// The fence resolved at dispatch (`None` when the policy is dark or the
+    /// mode does not fence) — the background run confines exactly like the
+    /// foreground one.
+    pub fence: Option<mirri_os::fence::CommandFence>,
 }
 
 /// Start a background command through
@@ -1432,7 +1779,7 @@ pub struct StartBackgroundCommandInputs {
 /// included): at capacity the command does not start and the producer
 /// surfaces the capacity message to the model.
 pub async fn start_background_command(inputs: StartBackgroundCommandInputs) -> ToolResult {
-    let StartBackgroundCommandInputs { process, command, cwd, timeout_secs, lifetime_exempt, description, tasks, session_id, dispatcher, env_allowlist } = inputs;
+    let StartBackgroundCommandInputs { process, command, cwd, timeout_secs, lifetime_exempt, description, tasks, session_id, dispatcher, env_allowlist, fence } = inputs;
     let command_for_info = command.clone();
     // The manager clone rides the runner closure (the spawn call itself
     // borrows the Arc receiver).
@@ -1457,6 +1804,7 @@ pub async fn start_background_command(inputs: StartBackgroundCommandInputs) -> T
         tasks: &tasks_for_run,
         task_id: &task_id,
         env_allowlist: &env_allowlist,
+        fence,
     })
                 .await
             })
@@ -1506,6 +1854,8 @@ struct RunBashBackgroundInputs<'a> {
     pub tasks: &'a TaskManager,
     pub task_id: &'a str,
     pub env_allowlist: &'a [String],
+    /// The fence the dispatch resolved for this run.
+    pub fence: Option<mirri_os::fence::CommandFence>,
 }
 
 /// Run a command to completion for a background task.
@@ -1534,13 +1884,15 @@ struct RunBashBackgroundInputs<'a> {
 /// ([`TaskManager::spawn_background_with_signal`] registers before invoking
 /// this runner).
 async fn run_bash_background(inputs: RunBashBackgroundInputs<'_>) -> anyhow::Result<(i32, String, String)> {
-    let RunBashBackgroundInputs { process, command, cwd, timeout_secs, cancel, tasks, task_id, env_allowlist } = inputs;
+    let RunBashBackgroundInputs { process, command, cwd, timeout_secs, cancel, tasks, task_id, env_allowlist, fence } = inputs;
+    let fenced = fence.is_some();
     let (env, env_remove) = noninteractive_env_with(env_allowlist);
     let opts = ExecOptions {
         cwd,
         env,
         env_remove,
         timeout_ms: timeout_secs.map(|secs| secs * 1000),
+        fence,
     };
     let (exit_code, _stdout, stderr, end_state) = run_shell_command(RunShellCommandInputs {
         process: process.as_ref(),
@@ -1558,6 +1910,17 @@ async fn run_bash_background(inputs: RunBashBackgroundInputs<'_>) -> anyhow::Res
     // so their synthetic reason (never stream content) is landed HERE by the
     // runner instead; the skeleton owns the strings, the landing owns the
     // task row — the row never learns a message twice and never misses one.
+    //
+    // P-006 M1: a FENCED run that failed gets the conditional remedy line
+    // landed the same way. The task row is what the model reads — the
+    // `TaskOutput` snapshot now and the completion notification's preview
+    // later — so the marker lives where the failure does.
+    if fenced && exit_code != 0 {
+        tasks.append_output(
+            task_id,
+            &format!("\n{}", crate::shell_command::FENCED_FAILURE_MARKER),
+        );
+    }
     match end_state {
         ExternalEndState::Streamed => Ok((exit_code, String::new(), String::new())),
         ExternalEndState::TimedOut | ExternalEndState::Cancelled => {
@@ -1802,13 +2165,22 @@ mod tests {
         )
         .await;
 
-        // Then the streamed chunks concatenate to exactly the final output
+        // Then every byte was streamed (the progress face is the whole
+        // capture) and the settled view keeps the run's head, its elision
+        // notice, and its tail
         let updates = updates.lock().unwrap();
         let streamed: String = updates.iter().filter_map(|u| u.text.clone()).collect();
+        assert_eq!(streamed.len(), 20000);
         let text = output_text(&result);
-        assert_eq!(text.len(), 20000);
-        assert!(text.chars().all(|c| c == 'x'));
-        assert_eq!(streamed, text);
+        assert!(
+            text.starts_with(&"x".repeat(8 * 1024)),
+            "the head window survives"
+        );
+        assert!(text.contains("[Output elided: kept first 8 KiB + last 8 KiB of 20000 bytes"));
+        assert!(
+            text.ends_with(&"x".repeat(8 * 1024)),
+            "the tail window survives"
+        );
         assert!(updates.len() > 1, "expected multiple streamed chunks");
     }
 
@@ -2007,6 +2379,35 @@ mod tests {
     }
 
     #[test]
+    fn should_state_the_output_contract_in_the_bash_description() {
+        // Given the Bash tool description
+        let (_tasks, tool) = test_tool();
+        let description = tool.description();
+        // Then it states the bounded view, retention, the handle, and (Bash
+        // only) the truncating-pipe prohibition with its reason
+        assert!(
+            description.contains("model-visible view is capped"),
+            "the bounded-view promise must be stated: {description}"
+        );
+        assert!(
+            description.contains("saved to a per-command log"),
+            "the retention promise must be stated: {description}"
+        );
+        assert!(
+            description.contains("the result carries the task id"),
+            "the retrieval handle must be stated: {description}"
+        );
+        assert!(
+            description.contains("Never pipe a command through 'tail'/'head'/'sed -n'"),
+            "the truncating-pipe prohibition must be stated: {description}"
+        );
+        assert!(
+            description.contains("hides the real exit code"),
+            "the prohibition must carry its exit-code reason: {description}"
+        );
+    }
+
+    #[test]
     fn should_advertise_incremental_background_output_polling_in_the_description() {
         let (_tasks, tool) = test_tool();
         let description = tool.description();
@@ -2111,6 +2512,7 @@ mod tests {
         agent_id: "agent-main".to_string(),
         tool_call_id: "toolu-bg-hb".to_string(),
         env_allowlist: Vec::new(),
+        fence: None,
     })
         .await;
         assert!(!result.is_error);
@@ -2171,35 +2573,62 @@ mod tests {
     const BIG_OUTPUT_SCRIPT: &str = "head -c 1500000 /dev/zero | tr '\\0' 'a'; echo END";
 
     #[tokio::test]
-    async fn should_keep_the_last_bytes_and_disclose_the_dropped_count_when_output_exceeds_the_cap() {
+    async fn should_keep_the_last_bytes_and_disclose_the_dropped_count_when_output_exceeds_the_cap()
+    {
         // Given a command printing 1,500,004 bytes
         let (result, _tasks) = run_script(BIG_OUTPUT_SCRIPT, Some(30)).await;
 
         // When it settles
         let text = output_text(&result);
 
-        // Then the head is dropped, the tail kept, and the loss disclosed
-        let (head, body) = text.split_once('\n').expect("disclosure line");
+        // Then the loss is disclosed in two layers, in order: the capture
+        // layer's notice (the 1 MiB foreground window dropped the head), then
+        // the view layer's notice (the window is over the model budget, so
+        // its middle is elided too) — and the run's end always survives
+        let (capture_line, view_text) = text.split_once('\n').expect("the capture notice line");
         let total = 1_500_004usize;
         let kept = MAX_FOREGROUND_OUTPUT_BYTES;
         assert_eq!(
-            head,
+            capture_line,
             format!(
                 "[Output truncated: kept the last {kept} bytes, dropped {} bytes from the start]",
                 total - kept
             )
         );
-        assert_eq!(body.len(), kept);
-        assert!(body.ends_with("aaaEND\n"));
+        // And the view layer discloses its own elision over the retained
+        // window — and whatever the window's tail holds (it starts at the
+        // only newline in reach, the "END" marker line) survives to the end
+        assert!(
+            view_text.contains("[Output elided: kept first "),
+            "the view discloses its own elision over the retained window"
+        );
+        assert!(
+            view_text.ends_with("END\n"),
+            "the run's last line survives the view"
+        );
+        assert!(
+            view_text.len() < kept,
+            "the view is shorter than the capture it bounds"
+        );
     }
 
     #[tokio::test]
     async fn should_leave_the_output_untouched_when_it_stays_under_the_cap() {
-        // Given a command printing well under the cap
-        let (result, _tasks) = run_script("head -c 100000 /dev/zero | tr '\\0' 'b'", Some(30)).await;
+        // Given a command printing well under both the cap and the view budget
+        let (result, _tasks) = run_script("head -c 10000 /dev/zero | tr '\\0' 'b'", Some(30)).await;
 
         // Then the output is exactly the bytes written, no disclosure
-        assert_eq!(output_text(&result), "b".repeat(100_000));
+        assert_eq!(output_text(&result), "b".repeat(10_000));
+    }
+
+    #[tokio::test]
+    async fn should_keep_a_capture_that_fits_the_budget_intact_under_the_view() {
+        // Given a command printing 16000 bytes — under the cap AND under the
+        // 16 KiB view budget
+        let (result, _tasks) = run_script("head -c 16000 /dev/zero | tr '\\0' 'c'", Some(30)).await;
+
+        // Then the view layer is zero-touch: the output is byte-identical
+        assert_eq!(output_text(&result), "c".repeat(16_000));
     }
 
     #[tokio::test]
@@ -2259,6 +2688,7 @@ mod tests {
         agent_id: "agent-main".to_string(),
         tool_call_id: "toolu-big-bg".to_string(),
         env_allowlist: Vec::new(),
+        fence: None,
     }));
 
         // When the test writes 1.5 MB of 'a' plus a marker line — the same
@@ -2388,6 +2818,7 @@ mod tests {
         agent_id: "agent-main".to_string(),
         tool_call_id: "toolu-cwd".to_string(),
         env_allowlist: Vec::new(),
+        fence: None,
     })
         .await;
         assert!(!result.is_error);
@@ -2666,6 +3097,7 @@ mod tests {
         session_id: "session-1".to_string(),
         dispatcher: "agent-main".to_string(),
         env_allowlist: Vec::new(),
+        fence: None,
     })
         .await;
 
@@ -2751,6 +3183,7 @@ mod tests {
         session_id: "session-1".to_string(),
         dispatcher: "agent-main".to_string(),
         env_allowlist: Vec::new(),
+        fence: None,
     })
         .await;
 
@@ -3095,6 +3528,7 @@ mod tests {
         agent_id: "agent-main".to_string(),
         tool_call_id: "toolu-1".to_string(),
         env_allowlist: Vec::new(),
+        fence: None,
     }));
 
         // Cancel only once the run has provably registered its foreground
@@ -3391,6 +3825,7 @@ mod tests {
         agent_id: "agent-main".to_string(),
         tool_call_id: "toolu-test".to_string(),
         env_allowlist: Vec::new(),
+        fence: None,
     })
         .await;
         (result, tasks)
@@ -3552,6 +3987,7 @@ mod tests {
         agent_id: "agent-main".to_string(),
         tool_call_id: "toolu-1".to_string(),
         env_allowlist: Vec::new(),
+        fence: None,
     }));
 
         // Poll until the manager holds the running foreground task.
@@ -3654,6 +4090,7 @@ mod tests {
         agent_id: "agent-main".to_string(),
         tool_call_id: "toolu-1".to_string(),
         env_allowlist: Vec::new(),
+        fence: None,
     }));
 
         let task_id = mirri_test_support::wait_for::wait_for_async(
@@ -3707,6 +4144,7 @@ mod tests {
         agent_id: "agent-main".to_string(),
         tool_call_id: "toolu-1".to_string(),
         env_allowlist: Vec::new(),
+        fence: None,
     }));
 
         let task_id = mirri_test_support::wait_for::wait_for_async(
@@ -3769,6 +4207,7 @@ mod tests {
         agent_id: "agent-main".to_string(),
         tool_call_id: "toolu-1".to_string(),
         env_allowlist: Vec::new(),
+        fence: None,
     }));
 
         let task_id = mirri_test_support::wait_for::wait_for_async(
@@ -3856,6 +4295,7 @@ mod tests {
         agent_id: "agent-main".to_string(),
         tool_call_id: "toolu-1".to_string(),
         env_allowlist: Vec::new(),
+        fence: None,
     }));
 
         let task_id = mirri_test_support::wait_for::wait_for_async(
@@ -3952,6 +4392,7 @@ mod tests {
         agent_id: "agent-main".to_string(),
         tool_call_id: "toolu-1".to_string(),
         env_allowlist: Vec::new(),
+        fence: None,
     }));
 
         let task_id = mirri_test_support::wait_for::wait_for_async(
@@ -4033,6 +4474,7 @@ mod tests {
         session_id: "session-1".to_string(),
         dispatcher: "agent-main".to_string(),
         env_allowlist: Vec::new(),
+        fence: None,
     })
         .await;
 
@@ -4117,6 +4559,7 @@ mod tests {
         agent_id: "agent-main".to_string(),
         tool_call_id: "toolu-detach".to_string(),
         env_allowlist: Vec::new(),
+        fence: None,
     }));
 
         // Wait for the foreground row, then fire the user detach (the same
@@ -4216,6 +4659,7 @@ mod tests {
         agent_id: "agent-main".to_string(),
         tool_call_id: "toolu-1".to_string(),
         env_allowlist: Vec::new(),
+        fence: None,
     }));
 
         let task_id = mirri_test_support::wait_for::wait_for_async(
@@ -4282,5 +4726,1210 @@ mod tests {
             description
                 .contains("pass the 'cwd' parameter instead of prefixing the command with `cd`")
         );
+    }
+
+    #[test]
+    fn should_pass_output_through_untouched_when_within_the_view_budget() {
+        // Given 100 bytes of output
+        let small = "x".repeat(100);
+
+        // When the bounded view is built
+        let view = bounded_view(&small);
+
+        // Then the text is byte-identical and nothing is elided
+        assert_eq!(view.text, small);
+        assert_eq!(view.elided_bytes, 0);
+        assert!(view.head.is_empty());
+        assert!(view.tail.is_empty());
+        assert_eq!(view.total_bytes, small.len());
+    }
+
+    #[test]
+    fn should_keep_head_and_tail_halves_with_an_elision_notice_when_over_budget() {
+        // Given a line-numbered stream well over the 16 KiB budget
+        let line = |i: usize| format!("line-{i:06}\n");
+        let total: String = (0..3000).map(line).collect::<Vec<_>>().join("");
+
+        // When the bounded view is built
+        let view = bounded_view(&total);
+
+        // Then both windows are present, the middle is elided, and the notice
+        // names the total byte count
+        assert!(view.text.starts_with("line-000000\n"));
+        assert!(view.text.contains("line-002999\n"));
+        assert!(view.elided_bytes > 0);
+        assert!(view.text.contains(&format!(
+            "[Output elided: kept first 8 KiB + last 8 KiB of {} bytes",
+            total.len()
+        )));
+        assert!(view.total_bytes == total.len());
+
+        // And the head window does not run into the tail window (elision really
+        // happened — the two windows are disjoint)
+        let head_end = view.text.find("line-000008\n").unwrap();
+        let tail_start = view.text.rfind("line-002999\n").unwrap();
+        assert!(head_end < tail_start);
+    }
+
+    #[test]
+    fn should_align_windows_to_line_boundaries_when_the_output_has_lines() {
+        // Given a line-numbered stream over the budget with no line longer
+        // than the head window — alignment has room to succeed
+        let line = |i: usize| format!("line-{i:06}\n");
+        let total: String = (0..3000).map(line).collect::<Vec<_>>().join("");
+
+        // When the bounded view is built
+        let view = bounded_view(&total);
+
+        // Then the head window ends on a line boundary and the tail window
+        // starts on one — the elided region is whole lines, never a fragment
+        assert!(
+            view.head.ends_with('\n'),
+            "head must end at a line boundary"
+        );
+        assert!(
+            view.tail.starts_with("line-"),
+            "tail must start at a line start, got {:?}",
+            &view.tail[..view.tail.len().min(16)]
+        );
+        assert!(view.head.len() <= FOREGROUND_VIEW_BUDGET);
+        assert!(view.tail.len() <= FOREGROUND_VIEW_BUDGET);
+
+        // And the elided span is a whole number of lines of the stream
+        assert_eq!(view.elided_bytes % 12, 0);
+        assert_eq!(
+            view.head.len() + view.elided_bytes + view.tail.len(),
+            total.len()
+        );
+    }
+
+    #[test]
+    fn should_degrade_to_a_byte_aligned_cut_when_there_is_no_newline_to_align_to() {
+        // Given a single line longer than the whole budget (no newline to align
+        // to — the byte-aligned degradation)
+        let one_long_line = "y".repeat(40 * 1024);
+
+        // When the bounded view is built
+        let view = bounded_view(&one_long_line);
+
+        // Then the view still fits the budget with the notice (byte-aligned
+        // degradation does not block, and the text stays valid UTF-8 by
+        // construction)
+        assert!(view.text.len() < one_long_line.len());
+        assert!(view.head.len() <= FOREGROUND_VIEW_BUDGET);
+        assert!(view.tail.len() <= FOREGROUND_VIEW_BUDGET);
+        assert!(one_long_line.starts_with(&view.head));
+        assert!(one_long_line.ends_with(&view.tail));
+    }
+
+    #[test]
+    fn should_keep_the_whole_tail_window_when_its_only_newline_closes_the_cut_range() {
+        // Saturate with an over-budget run, then put the only newline at the
+        // very end of the window the tail would take.
+        let mut total = "z".repeat(2 * FOREGROUND_VIEW_BUDGET + 8 * 1024);
+        total.push('\n');
+        total.push_str(&"w".repeat(8 * 1024 - 1));
+
+        // When the bounded view is built
+        let view = bounded_view(&total);
+
+        // Then the tail window keeps its byte-aligned cut (the same
+        // best-effort degradation the head window applies) and the summaries
+        // stay consistent: both windows are non-empty and the elided span is
+        // exactly what the notice claims
+        assert!(view.elided_bytes > 0);
+        assert!(!view.tail.is_empty(), "the tail window must never empty out");
+        assert!(total.ends_with(&view.tail));
+        assert_eq!(
+            view.head.len() + view.elided_bytes + view.tail.len(),
+            total.len()
+        );
+        assert_eq!(view.total_bytes, total.len());
+    }
+
+    #[test]
+    fn should_keep_multibyte_utf8_intact_across_the_cut_points() {
+        // Given over-budget output of multibyte characters (no ASCII anywhere)
+        let total = "失败详情".repeat(6000);
+
+        // When the bounded view is built
+        let view = bounded_view(&total);
+
+        // Then the cut points never split a character — each window is a whole
+        // number of the 3-byte characters and is an exact prefix / suffix of
+        // the input, no replacement characters appear, and the view is shorter
+        // than the input
+        assert!(view.elided_bytes > 0);
+        assert!(!view.text.contains('\u{FFFD}'));
+        assert_eq!(view.head.len() % 3, 0, "head must end on a char boundary");
+        assert_eq!(view.tail.len() % 3, 0, "tail must start on a char boundary");
+        assert!(total.starts_with(&view.head));
+        assert!(total.ends_with(&view.tail));
+        assert!(view.text.len() < total.len());
+    }
+
+    #[test]
+    fn should_fold_the_handle_into_the_elision_notice_when_composing_the_view() {
+        // Given an over-budget capture whose retrieval handle is known
+        let total = "line-".repeat(10_000);
+        let view = bounded_view(&total);
+
+        // When the text is composed with the handle
+        let text = view.with_handle(Some("task-7"));
+
+        // Then the handle sits inside the notice's own brackets, so omission
+        // and the way back are disclosed together — and the windows survive
+        assert!(text.contains(&format!(
+            "[Output elided: kept first 8 KiB + last 8 KiB of {} bytes; \
+             saved output: task-7]",
+            total.len()
+        )));
+        assert!(text.contains("[Output elided"));
+        assert!(
+            !text.contains("bytes]\n"),
+            "the notice must carry the handle"
+        );
+    }
+
+    #[test]
+    fn should_still_compose_the_windows_when_composing_an_over_budget_view_without_a_handle() {
+        // Given an over-budget capture and NO retrieval handle (no persistence
+        // layer, or the append failed)
+        let total = "line-".repeat(10_000);
+        let view = bounded_view(&total);
+        let view_text = view.text.clone();
+
+        // When the text is composed without a handle
+        let text = view.with_handle(None);
+
+        // Then the omission is still disclosed — and disclosed alone: no
+        // dangling `saved output:` clause promising a read-back that does not
+        // exist, and the notice closes on its own bracket
+        assert!(
+            text.contains(&format!(
+                "[Output elided: kept first 8 KiB + last 8 KiB of {} bytes]\n",
+                total.len()
+            )),
+            "got: {}",
+            &text[..text.len().min(400)]
+        );
+        assert!(!text.contains("saved output"), "no handle may be promised");
+        assert_eq!(
+            text, view_text,
+            "without a handle the composition is the view's own text"
+        );
+    }
+
+    #[test]
+    fn should_return_the_text_unchanged_when_composing_a_within_budget_view_with_a_handle() {
+        // Given output that fits the budget (nothing was elided)
+        let small = "ok\n";
+        let view = bounded_view(small);
+
+        // When the text is composed with a handle
+        let text = view.with_handle(Some("task-7"));
+
+        // Then the output is untouched: there is no omission to pair, so the
+        // handle line stays the caller's business
+        assert_eq!(text, small);
+        assert!(!text.contains("Output elided"));
+        assert!(!text.contains("saved output"));
+    }
+
+    // -------------------------------------------------------------------------
+    // US-OC1: the retrieval handle line in a settled foreground result
+    // -------------------------------------------------------------------------
+
+    fn persisted(path: &str, bytes: u64) -> AppendOutcome {
+        AppendOutcome {
+            persisted_bytes: bytes,
+            log_path: Some(PathBuf::from(path)),
+        }
+    }
+
+    #[test]
+    fn should_append_the_retrieval_handle_after_the_status_line_on_a_failed_command() {
+        // Given a natural-completion result with a handle
+        let handle = output_handle_line("task-1", &persisted("/tmp/tasks/task-1/output.log", 128));
+        let result = format_external_result(1, "out\nerr\n".to_string(), Some(&handle));
+
+        // Then the text runs body -> status line -> handle line, in that order
+        let text = output_text(&result);
+        let body_end = text.find("Command failed with exit code: 1.").unwrap();
+        let handle_at = text.find("Output saved: 128 bytes.").unwrap();
+        assert!(body_end < handle_at, "got: {text}");
+        assert!(text.contains("TaskOutput id: task-1"), "got: {text}");
+        assert!(
+            text.ends_with("(log: /tmp/tasks/task-1/output.log)."),
+            "got: {text}"
+        );
+    }
+
+    #[test]
+    fn should_not_append_a_handle_when_the_append_did_not_land_on_disk() {
+        // Given a natural-completion result with no handle (append failed or
+        // no persistence)
+        let result = format_external_result(0, "ok\n".to_string(), None);
+
+        // Then the text carries no retention claim
+        let text = output_text(&result);
+        assert!(!text.contains("Output saved:"), "got: {text}");
+        assert_eq!(text, "ok\n");
+    }
+
+    #[test]
+    fn should_not_append_a_handle_for_empty_output() {
+        // Given a successful command that printed nothing
+        let result = format_external_result(0, String::new(), Some("never"));
+
+        // Then the placeholder text carries no handle
+        let text = output_text(&result);
+        assert_eq!(text, "Command executed successfully.");
+    }
+
+    #[test]
+    fn should_not_append_a_handle_after_the_failure_placeholder_when_output_is_empty() {
+        // Given a failing command that printed nothing but whose (empty)
+        // append still produced an outcome
+        let handle = output_handle_line("task-3", &persisted("/tmp/tasks/task-3/output.log", 0));
+        let result = format_external_result(2, String::new(), Some(&handle));
+
+        // Then the placeholders stand alone — nothing was captured, so there
+        // is nothing to retrieve
+        assert_eq!(
+            output_text(&result),
+            "Process exited with code 2\nCommand failed with exit code: 2."
+        );
+    }
+
+    #[test]
+    fn should_keep_the_view_the_status_line_and_the_handle_ordered_on_an_over_budget_failure() {
+        // Given over-budget output failing with exit 1 (the US-OC2 5th
+        // acceptance + US-OC1 line-order combined scenario)
+        let line = |i: usize| format!("row-{i:06}\n");
+        let total: String = (0..3000).map(line).collect::<Vec<_>>().join("");
+        let handle = output_handle_line(
+            "task-2",
+            &persisted("/tmp/tasks/task-2/output.log", total.len() as u64),
+        );
+
+        // When the settled result is composed (view first, then the formatter)
+        let view = bounded_view(&total);
+        let result = format_external_result(1, view.text.clone(), Some(&handle));
+        let text = output_text(&result);
+
+        // Then the head window, the elision notice, the tail window, the
+        // status line, and the handle line are all present, in that order —
+        // the elision did not swallow the failure signal
+        let head_at = text.find("row-000000").unwrap();
+        let notice_at = text.find("[Output elided").unwrap();
+        let tail_at = text.rfind("row-002999").unwrap();
+        let status_at = text.find("Command failed with exit code: 1.").unwrap();
+        let handle_at = text.find("Output saved:").unwrap();
+        assert!(
+            head_at < notice_at
+                && notice_at < tail_at
+                && tail_at < status_at
+                && status_at < handle_at,
+            "got: {text}"
+        );
+    }
+
+    #[test]
+    fn should_keep_the_view_the_status_line_and_the_handle_ordered_on_an_over_budget_success() {
+        // Given over-budget output succeeding (exit 0 takes no status line —
+        // the handle follows the view directly)
+        let total = "line-".repeat(6_000);
+        let handle = output_handle_line(
+            "task-9",
+            &persisted("/tmp/tasks/task-9/output.log", total.len() as u64),
+        );
+
+        // When the settled result is composed
+        let view = bounded_view(&total);
+        let result = format_external_result(0, view.text.clone(), Some(&handle));
+        let text = output_text(&result);
+
+        // Then the notice, then the (last) tail fragment, then the handle —
+        // and no success placeholder was appended
+        let notice_at = text.find("[Output elided").unwrap();
+        let handle_at = text.find("Output saved:").unwrap();
+        assert!(notice_at < handle_at, "got: {text}");
+        assert!(
+            !text.contains("Command executed successfully."),
+            "got: {text}"
+        );
+    }
+
+    #[test]
+    fn should_fold_the_handle_into_the_elision_notice_and_keep_the_handle_line() {
+        // Given an over-budget capture with a known persistence outcome
+        let total = "line-".repeat(6_000);
+
+        // When the disclosed body is composed (view + notice handle) and then
+        // formatted with the handle line
+        let body = bounded_view(&total).with_handle(Some("task-5"));
+        let handle =
+            output_handle_line("task-5", &persisted("/tmp/tasks/task-5/output.log", 90_000));
+        let result = format_external_result(1, body, Some(&handle));
+        let text = output_text(&result);
+
+        // Then the omission names the way back in its own brackets, and the
+        // full retrieval line closes the result
+        assert!(text.contains("; saved output: task-5]"), "got: {text}");
+        let status_at = text.find("Command failed with exit code: 1.").unwrap();
+        let handle_at = text.find("Output saved: 90000 bytes.").unwrap();
+        assert!(status_at < handle_at, "got: {text}");
+    }
+
+    #[test]
+    fn should_name_an_unavailable_log_path_when_the_outcome_carries_none() {
+        // Given an append that landed but reported no log path
+        let outcome = AppendOutcome {
+            persisted_bytes: 7,
+            log_path: None,
+        };
+
+        // Then the handle still names the bytes and the way back
+        assert_eq!(
+            output_handle_line("task-4", &outcome),
+            "Output saved: 7 bytes. Retrieve with TaskOutput id: task-4 (log: <unavailable>)."
+        );
+    }
+
+    /// A managed tempdir standing in for the session directory whose `tasks/`
+    /// subdirectory backs a [`TaskPersistence`].
+    fn persisted_tasks() -> (Arc<TaskManager>, tempfile::TempDir) {
+        let tmp = tempfile::tempdir().unwrap();
+        let persistence = Arc::new(crate::task_persist::TaskPersistence::new(
+            tmp.path().join("tasks"),
+            Arc::new(mirri_os::LocalSyncFs::new()),
+        ));
+        (Arc::new(TaskManager::with_persistence(persistence)), tmp)
+    }
+
+    #[tokio::test]
+    async fn should_close_a_natural_completion_with_the_retrieval_handle_when_output_persists() {
+        // Given a manager whose task output is mirrored to disk
+        let (tasks, _tmp) = persisted_tasks();
+
+        // When a foreground command prints and settles naturally
+        let result = run_foreground_tracked(RunForegroundTrackedInputs {
+            process: local_process(),
+            command: "printf 'done\\n'".to_string(),
+            cwd: None,
+            foreground_timeout_secs: Some(30),
+            background_rearm_secs: Some(600),
+            lifetime_exempt: false,
+            cancel: CancelToken::new(),
+            progress: ToolProgressHandle::default(),
+            tasks: Arc::clone(&tasks),
+            session_id: "session-1".to_string(),
+            agent_id: "agent-main".to_string(),
+            tool_call_id: "toolu-handle".to_string(),
+            env_allowlist: Vec::new(),
+            fence: None,
+        })
+        .await;
+
+        // Then the body is untouched and the retrieval handle closes the text,
+        // naming the row and the on-disk log the model can read back
+        let text = output_text(&result);
+        let task_id = tasks
+            .list()
+            .into_iter()
+            .map(|task| task.id)
+            .find(|id| text.contains(id.as_str()))
+            .expect("the handle names the registered task id");
+        assert_eq!(
+            text,
+            format!(
+                "done\nOutput saved: 5 bytes. Retrieve with TaskOutput id: {task_id} \
+                 (log: {}).",
+                _tmp.path()
+                    .join("tasks")
+                    .join(&task_id)
+                    .join("output.log")
+                    .display()
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn should_append_no_handle_when_no_persistence_layer_retains_the_output() {
+        // Given a manager without persistence
+        // When a foreground command prints and settles naturally
+        let (result, _tasks) = run_tracked(
+            local_process(),
+            "printf 'plain\\n'",
+            Some(30),
+            CancelToken::new(),
+            ToolProgressHandle::default(),
+        )
+        .await;
+
+        // Then there is no retention claim to make
+        assert_eq!(output_text(&result), "plain\n");
+        assert!(!output_text(&result).contains("Output saved:"));
+    }
+
+    #[tokio::test]
+    async fn should_bound_the_settled_result_when_output_is_over_budget() {
+        // Given a manager whose task output is mirrored to disk
+        let (tasks, _tmp) = persisted_tasks();
+
+        // When a foreground command prints well over the view budget
+        let result = run_foreground_tracked(RunForegroundTrackedInputs {
+            process: local_process(),
+            command: "seq 1 5000".to_string(),
+            cwd: None,
+            foreground_timeout_secs: Some(30),
+            background_rearm_secs: Some(600),
+            lifetime_exempt: false,
+            cancel: CancelToken::new(),
+            progress: ToolProgressHandle::default(),
+            tasks: Arc::clone(&tasks),
+            session_id: "session-1".to_string(),
+            agent_id: "agent-main".to_string(),
+            tool_call_id: "toolu-bounded".to_string(),
+            env_allowlist: Vec::new(),
+            fence: None,
+        })
+        .await;
+
+        // Then the model sees the head, the elision notice naming the way
+        // back, the tail, and the retrieval handle — not the 5000 lines
+        let text = output_text(&result);
+        assert!(text.starts_with("1\n"), "got head: {}", &text[..200]);
+        assert!(
+            text.contains("[Output elided: kept first 8 KiB + last 8 KiB of"),
+            "the view discloses its elision"
+        );
+        assert!(
+            text.contains("; saved output: Output saved:"),
+            "the notice names the way back"
+        );
+        assert!(
+            text.contains("\n5000\nOutput saved:"),
+            "got tail: {}",
+            &text[text.len() - 300..]
+        );
+        assert!(
+            text.len() < 20 * 1024,
+            "the view plus the handle must stay near the budget"
+        );
+    }
+
+    #[tokio::test]
+    async fn should_disclose_the_omission_alone_when_the_over_budget_output_was_not_retained() {
+        // Given a manager WITHOUT persistence (nothing lands on disk)
+        // When a foreground command prints well over the view budget
+        let (result, _tasks) = run_tracked(
+            local_process(),
+            "seq 1 5000",
+            Some(30),
+            CancelToken::new(),
+            ToolProgressHandle::default(),
+        )
+        .await;
+
+        // Then the view still bounds and discloses the omission — without a
+        // `saved output:` clause, since there is no read-back to point at
+        let text = output_text(&result);
+        assert!(text.starts_with("1\n"), "got head: {}", &text[..200]);
+        assert!(
+            text.contains("[Output elided: kept first 8 KiB + last 8 KiB of "),
+            "the view discloses its elision"
+        );
+        assert!(
+            !text.contains("saved output"),
+            "no retention may be claimed; got: {}",
+            &text[..400]
+        );
+        assert!(!text.contains("Output saved:"), "no handle line either");
+        assert!(text.ends_with("5000\n"), "got tail: {}", &text[text.len() - 100..]);
+    }
+
+    /// Run a foreground command under `sh -c`, feed `output` through a
+    /// blocking process double, wait until the run consumed every byte, then
+    /// detach the run through its tool call id. Returns the settled tool
+    /// result, the emitted output, and the row's task id.
+    async fn emit_then_detach(
+        tasks: &Arc<TaskManager>,
+        output: &str,
+    ) -> (ToolResult, String, String) {
+        use tokio::io::AsyncWriteExt;
+
+        let (process, mut writer) = BlockingProcess::with_stdout();
+        let (progress, updates) = record_progress();
+        let run = tokio::spawn(run_foreground_tracked(RunForegroundTrackedInputs {
+            process: Arc::clone(&process) as Arc<dyn DynOsProcess>,
+            command: "big build".to_string(),
+            cwd: None,
+            foreground_timeout_secs: Some(60),
+            background_rearm_secs: Some(600),
+            lifetime_exempt: false,
+            cancel: CancelToken::new(),
+            progress,
+            tasks: Arc::clone(tasks),
+            session_id: "session-1".to_string(),
+            agent_id: "agent-main".to_string(),
+            tool_call_id: "toolu-bounded-detach".to_string(),
+            env_allowlist: Vec::new(),
+            fence: None,
+        }));
+        let task_id = mirri_test_support::wait_for::wait_for_async(
+            Duration::from_secs(5),
+            Duration::from_millis(10),
+            || {
+                tasks
+                    .list()
+                    .into_iter()
+                    .find(|task| task.status == TaskStatus::Running && !task.detached)
+                    .map(|task| task.id)
+            },
+        )
+        .await
+        .expect("the foreground row registers before the write");
+
+        writer.write_all(output.as_bytes()).await.unwrap();
+        let expected = output.len();
+        let consumed = mirri_test_support::wait_for::wait_for_async(
+            Duration::from_secs(5),
+            Duration::from_millis(10),
+            || {
+                let seen: usize = updates
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|update| update.text.as_deref().map_or(0, str::len))
+                    .sum();
+                (seen >= expected).then_some(())
+            },
+        )
+        .await;
+        assert!(
+            consumed.is_ok(),
+            "the run must consume the output before the detach"
+        );
+
+        tasks
+            .detach_foreground_by_tool_call("toolu-bounded-detach")
+            .expect("the tool call id addresses the foreground task");
+        let result = run.await.unwrap();
+        (result, output.to_string(), task_id)
+    }
+
+    #[tokio::test]
+    async fn should_compose_a_bounded_view_naming_the_running_row_in_a_detach_result() {
+        // Given a foreground run whose output is over the view budget and a
+        // manager whose task output is mirrored to disk
+        let (tasks, _tmp) = persisted_tasks();
+        let emitted = "b".repeat(40 * 1024);
+        let (result, body, task_id) = emit_then_detach(&tasks, &emitted).await;
+
+        // Then the foreground window drops its middle to the budget and the
+        // notice names the retrieval face that exists now — the still-running
+        // row, which is what TaskOutput reads
+        let text = output_text(&result);
+        let (metadata, foreground) = text
+            .split_once("\n\nforeground_output:\n")
+            .unwrap_or_else(|| panic!("the metadata block precedes the window, got: {text}"));
+        assert!(
+            metadata.starts_with(&format!("task_id: {task_id}\n"))
+                && metadata.contains("status: running")
+                && metadata.contains("next_step:"),
+            "the metadata block leads and names the running row, got: {metadata}"
+        );
+        assert!(
+            foreground.contains(&format!(
+                "[Output elided: kept first 8 KiB + last 8 KiB of {} bytes; \
+                 saved output: task {task_id}]",
+                body.len()
+            )),
+            "got: {}",
+            &foreground[..foreground.len().min(400)]
+        );
+        assert!(
+            !foreground.contains("Output saved:"),
+            "a still-running run has no settled log size to claim"
+        );
+        assert!(foreground.contains("bbbb"), "the tail window survives");
+        assert!(
+            foreground.len() < body.len(),
+            "the window must be shorter than the emitted output, got {} of {}",
+            foreground.len(),
+            body.len()
+        );
+    }
+
+    /// A within-budget detach result carries the foreground window verbatim:
+    /// the view is zero-touch, so no elision notice (and no handle) appears.
+    #[tokio::test]
+    async fn should_keep_the_moved_to_background_output_untouched_when_it_fits_the_budget() {
+        // Given a run emitting a small amount of output before the detach
+        let (tasks, _tmp) = persisted_tasks();
+        let (result, _body, task_id) = emit_then_detach(&tasks, "partial\n").await;
+
+        // Then the foreground section is exactly what was emitted
+        let text = output_text(&result);
+        assert!(
+            text.ends_with("\n\nforeground_output:\npartial\n"),
+            "got tail: {}",
+            &text[text.len() - 200..]
+        );
+        assert!(!text.contains("[Output elided"), "nothing was elided");
+        assert!(!text.contains("Output saved:"), "the row has not settled");
+        assert!(
+            text.contains(&format!("task_id: {task_id}\n")),
+            "got: {text}"
+        );
+    }
+
+    /// P-006 M0: the Bash tool's command-fence policy against the real
+    /// macOS sandbox. Every case goes through the registered foreground
+    /// path, so the assertions see exactly what the model would see
+    /// (`ToolResult::is_error` + the captured output).
+    #[cfg(target_os = "macos")]
+    mod fence_tests {
+        use super::*;
+        use crate::permission::{PermissionManager, PermissionMode};
+        use crate::tools::WorkspacePaths;
+
+        const FENCE_FLAG: &str = "MIRRI_COMMAND_FENCE";
+
+        /// A BashTool whose fence inputs are live: the permission manager
+        /// in `mode` and `workspace` as the session sandbox, under the
+        /// default (section-absent) fence configuration — the flag alone
+        /// decides.
+        fn fenced_bash_tool(mode: PermissionMode, workspace: Arc<WorkspacePaths>) -> BashTool {
+            fenced_bash_tool_with(mode, workspace, None)
+        }
+
+        /// [`fenced_bash_tool`] with an explicit `[command-fence]` section.
+        fn fenced_bash_tool_with(
+            mode: PermissionMode,
+            workspace: Arc<WorkspacePaths>,
+            config: Option<Arc<crate::config::CommandFenceConfig>>,
+        ) -> BashTool {
+            let permission_manager = Arc::new(PermissionManager::new(mode, vec![]));
+            let tasks = Arc::new(TaskManager::new());
+            BashTool::new(
+                tasks,
+                "agent-test".to_string(),
+                "session-test".to_string(),
+                local_process(),
+                Vec::new(),
+                Some(workspace.root().to_path_buf()),
+            )
+            .with_command_fence(permission_manager, workspace, config)
+        }
+
+        /// A scratch directory guaranteed OUTSIDE every allow root: under
+        /// the crate's own target dir. A `tempfile::tempdir()` would live
+        /// inside the OS temp tree, which the fence unconditionally allows
+        /// — the write would succeed and the test would prove nothing.
+        fn outside_scratch_dir(name: &str) -> PathBuf {
+            let dir = std::env::current_dir()
+                .unwrap_or_else(|_| PathBuf::from("."))
+                .join("target")
+                .join("test-fence-outside-tool")
+                .join(format!("{name}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).expect("create outside scratch dir");
+            dir
+        }
+
+        /// Run `echo x > target` through a fresh tool over `workspace`.
+        async fn write_outside(
+            mode: PermissionMode,
+            workspace: Arc<WorkspacePaths>,
+            target: &std::path::Path,
+        ) -> ToolResult {
+            let tool = fenced_bash_tool(mode, workspace);
+            execute_tool(
+                &tool,
+                serde_json::json!({ "command": format!("echo x > {target:?}") }),
+            )
+            .await
+        }
+
+        /// Given a yolo-mode session with the fence flag opted in, when the
+        /// Bash tool writes outside the workspace root, then the run fails
+        /// and the file never appears — the write is denied by the OS, not
+        /// by command-text inspection.
+        #[tokio::test]
+        async fn should_fail_the_outside_write_when_yolo_and_fenced() {
+            // Given
+            let mut env = mirri_test_support::env::async_lock().await;
+            env.set(FENCE_FLAG, "1");
+            let ws = tempfile::tempdir().unwrap();
+            let target = outside_scratch_dir("yolo-deny").join("f.txt");
+            let _ = std::fs::remove_file(&target);
+            let workspace = Arc::new(WorkspacePaths::new(ws.path().to_path_buf()));
+
+            // When
+            let result = write_outside(PermissionMode::Yolo, workspace, &target).await;
+
+            // Then
+            assert!(
+                result.is_error,
+                "the denied write must surface as a failed run: {result:?}"
+            );
+            assert!(
+                !target.exists(),
+                "the outside file must not be created: {}",
+                output_text(&result)
+            );
+        }
+
+        /// Given a yolo session with no fence flag but `[command-fence]
+        /// enabled = true`, when the Bash tool writes outside the workspace,
+        /// then the run fails — the config section alone switches the fence
+        /// on (env unset lets the config decide).
+        #[tokio::test]
+        async fn should_fail_the_outside_write_when_the_config_section_is_enabled() {
+            // Given
+            let mut env = mirri_test_support::env::async_lock().await;
+            env.remove(FENCE_FLAG);
+            let ws = tempfile::tempdir().unwrap();
+            let target = outside_scratch_dir("config-on").join("f.txt");
+            let _ = std::fs::remove_file(&target);
+            let workspace = Arc::new(WorkspacePaths::new(ws.path().to_path_buf()));
+            let config = Arc::new(crate::config::CommandFenceConfig {
+                enabled: true,
+                ..crate::config::CommandFenceConfig::default()
+            });
+
+            // When
+            let tool = fenced_bash_tool_with(PermissionMode::Yolo, workspace, Some(config));
+            let result = execute_tool(
+                &tool,
+                serde_json::json!({ "command": format!("echo x > {target:?}") }),
+            )
+            .await;
+
+            // Then
+            assert!(
+                result.is_error,
+                "the config section must fence the run: {result:?}"
+            );
+            assert!(
+                !target.exists(),
+                "the outside file must not be created: {}",
+                output_text(&result)
+            );
+        }
+
+        /// Given the same fenced yolo session after the outside directory
+        /// was granted (the directory-grant pipeline's runtime effect —
+        /// `WorkspacePaths::add_additional`), when the command writes there,
+        /// then it succeeds: the grant widens the fence.
+        #[tokio::test]
+        async fn should_succeed_after_the_directory_is_granted_when_fenced() {
+            // Given
+            let mut env = mirri_test_support::env::async_lock().await;
+            env.set(FENCE_FLAG, "1");
+            let ws = tempfile::tempdir().unwrap();
+            let outside = outside_scratch_dir("yolo-granted");
+            let target = outside.join("f.txt");
+            let _ = std::fs::remove_file(&target);
+            let workspace = Arc::new(WorkspacePaths::new(ws.path().to_path_buf()));
+            workspace.add_additional(outside.clone());
+
+            // When
+            let result = write_outside(PermissionMode::Yolo, workspace, &target).await;
+
+            // Then
+            assert!(
+                !result.is_error,
+                "the granted directory must be writable: {}",
+                output_text(&result)
+            );
+            assert!(target.exists(), "the granted write must land");
+            let _ = std::fs::remove_file(&target);
+        }
+
+        /// Given an auto-mode session with the fence flag on, when the Bash
+        /// tool writes outside the workspace, then the write succeeds —
+        /// auto is the user-adjudicated no-fence mode.
+        #[tokio::test]
+        async fn should_allow_the_outside_write_when_auto_and_fenced_flag_on() {
+            // Given
+            let mut env = mirri_test_support::env::async_lock().await;
+            env.set(FENCE_FLAG, "1");
+            let ws = tempfile::tempdir().unwrap();
+            let target = outside_scratch_dir("auto-allowed").join("f.txt");
+            let _ = std::fs::remove_file(&target);
+            let workspace = Arc::new(WorkspacePaths::new(ws.path().to_path_buf()));
+
+            // When
+            let result = write_outside(PermissionMode::Auto, workspace, &target).await;
+
+            // Then
+            assert!(
+                !result.is_error,
+                "auto mode must stay unfenced: {}",
+                output_text(&result)
+            );
+            assert!(target.exists(), "the outside write must land in auto mode");
+            let _ = std::fs::remove_file(&target);
+        }
+
+        /// Given a yolo session and no fence flag, when the Bash tool writes
+        /// outside the workspace, then the write succeeds — the fence is
+        /// dark by default, and this control proves the yolo denial above
+        /// is the fence's doing.
+        #[tokio::test]
+        async fn should_not_fence_when_the_flag_is_absent() {
+            // Given
+            let mut env = mirri_test_support::env::async_lock().await;
+            env.remove(FENCE_FLAG);
+            let ws = tempfile::tempdir().unwrap();
+            let target = outside_scratch_dir("flag-absent").join("f.txt");
+            let _ = std::fs::remove_file(&target);
+            let workspace = Arc::new(WorkspacePaths::new(ws.path().to_path_buf()));
+
+            // When
+            let result = write_outside(PermissionMode::Yolo, workspace, &target).await;
+
+            // Then
+            assert!(
+                !result.is_error,
+                "without the flag nothing may be fenced: {}",
+                output_text(&result)
+            );
+            assert!(target.exists(), "the unfenced outside write must land");
+            let _ = std::fs::remove_file(&target);
+        }
+
+        /// The exact conditional marker a fenced failure closes with
+        /// (P-006 M1 Task 4). The tone is conditional on purpose: a fenced
+        /// session's ordinary failures (compile errors, exit-1 greps) are
+        /// the common case, and the fence denial cannot be told apart from
+        /// them at this layer.
+        const FENCED_FAILURE_MARKER: &str = "[command-fence] if this failure was a denied \
+            file-write outside the authorized roots, request the directory via \
+            RequestDirectoryGrant or rework inside the workspace";
+
+        /// Run `command` as a background task through a fresh fenced tool,
+        /// wait for the task to settle, and return the task's accumulated
+        /// output.
+        async fn run_in_background(
+            tasks: Arc<TaskManager>,
+            mode: PermissionMode,
+            workspace: Arc<WorkspacePaths>,
+            command: &str,
+        ) -> (ToolResult, crate::task::TaskStatus, String) {
+            let permission_manager = Arc::new(PermissionManager::new(mode, vec![]));
+            let tool = BashTool::new(
+                Arc::clone(&tasks),
+                "agent-test".to_string(),
+                "session-test".to_string(),
+                local_process(),
+                Vec::new(),
+                None,
+            )
+            .with_command_fence(permission_manager, workspace, None);
+            let result = execute_tool(
+                &tool,
+                serde_json::json!({ "command": command, "run_in_background": true }),
+            )
+            .await;
+            let task_id = extract_task_id(&output_text(&result));
+            let settled = tasks.wait_for_completion(&task_id, 15).await;
+            assert_eq!(settled, WaitResult::Completed, "the task must settle");
+            let task = tasks.get(&task_id).expect("task is registered");
+            let output = tasks.output(&task_id).expect("task output").full_output;
+            (result, task.status, output)
+        }
+
+        /// Submit `echo x > target` as a background run through a fresh
+        /// fenced tool, wait for the task to settle, and return the task's
+        /// accumulated output.
+        async fn write_outside_in_background(
+            tasks: Arc<TaskManager>,
+            mode: PermissionMode,
+            workspace: Arc<WorkspacePaths>,
+            target: &std::path::Path,
+        ) -> (ToolResult, crate::task::TaskStatus, String) {
+            run_in_background(tasks, mode, workspace, &format!("echo x > {target:?}")).await
+        }
+
+        /// Given a yolo session with the fence opted in, when the Bash tool
+        /// runs the outside write in the BACKGROUND, then the task fails and
+        /// the file never appears — the background face consults the same
+        /// policy as the foreground one.
+        #[tokio::test]
+        async fn should_fail_the_outside_write_when_yolo_and_fenced_in_background() {
+            // Given
+            let mut env = mirri_test_support::env::async_lock().await;
+            env.set(FENCE_FLAG, "1");
+            let ws = tempfile::tempdir().unwrap();
+            let target = outside_scratch_dir("bg-yolo-deny").join("f.txt");
+            let _ = std::fs::remove_file(&target);
+            let workspace = Arc::new(WorkspacePaths::new(ws.path().to_path_buf()));
+            let tasks = Arc::new(TaskManager::new());
+
+            // When
+            let (started, status, output) =
+                write_outside_in_background(tasks, PermissionMode::Yolo, workspace, &target).await;
+
+            // Then
+            assert!(!started.is_error, "the run starts: {}", output_text(&started));
+            assert!(
+                matches!(status, crate::task::TaskStatus::Completed { exit_code } if exit_code != 0),
+                "the denied background write must settle non-zero, was {status:?}: {output}"
+            );
+            assert!(!target.exists(), "the outside file must not be created: {output}");
+        }
+
+        /// Given a yolo session and no fence flag, when the Bash tool runs
+        /// the outside write in the background, then the task succeeds and
+        /// the file lands — the control proving the background denial above
+        /// is the fence's doing, not background-run behavior.
+        #[tokio::test]
+        async fn should_not_fence_a_background_write_when_the_flag_is_absent() {
+            // Given
+            let mut env = mirri_test_support::env::async_lock().await;
+            env.remove(FENCE_FLAG);
+            let ws = tempfile::tempdir().unwrap();
+            let target = outside_scratch_dir("bg-flag-absent").join("f.txt");
+            let _ = std::fs::remove_file(&target);
+            let workspace = Arc::new(WorkspacePaths::new(ws.path().to_path_buf()));
+            let tasks = Arc::new(TaskManager::new());
+
+            // When
+            let (_started, status, output) =
+                write_outside_in_background(tasks, PermissionMode::Yolo, workspace, &target).await;
+
+            // Then
+            assert_eq!(
+                status,
+                crate::task::TaskStatus::Completed { exit_code: 0 },
+                "without the flag the background write must succeed: {output}"
+            );
+            assert!(target.exists(), "the unfenced background write must land");
+            let _ = std::fs::remove_file(&target);
+        }
+
+        /// Given an auto-mode session with the fence flag on, when the Bash
+        /// tool runs the outside write in the background, then it lands —
+        /// auto is the no-fence mode on the background face too.
+        #[tokio::test]
+        async fn should_allow_a_background_outside_write_when_auto_and_fenced_flag_on() {
+            // Given
+            let mut env = mirri_test_support::env::async_lock().await;
+            env.set(FENCE_FLAG, "1");
+            let ws = tempfile::tempdir().unwrap();
+            let target = outside_scratch_dir("bg-auto-allowed").join("f.txt");
+            let _ = std::fs::remove_file(&target);
+            let workspace = Arc::new(WorkspacePaths::new(ws.path().to_path_buf()));
+            let tasks = Arc::new(TaskManager::new());
+
+            // When
+            let (_started, status, output) =
+                write_outside_in_background(tasks, PermissionMode::Auto, workspace, &target).await;
+
+            // Then
+            assert_eq!(
+                status,
+                crate::task::TaskStatus::Completed { exit_code: 0 },
+                "auto mode must stay unfenced: {output}"
+            );
+            assert!(target.exists(), "the auto-mode background write must land");
+            let _ = std::fs::remove_file(&target);
+        }
+
+        /// Given a fenced yolo session (flag on, empty whitelist), when the
+        /// Bash tool runs a failing command that touches no outside path
+        /// (`exit 7`), then the result closes with the conditional
+        /// fence-denial marker — the fence was active for the run and the
+        /// run failed.
+        #[tokio::test]
+        async fn should_append_the_conditional_marker_when_a_fenced_command_fails() {
+            // Given
+            let mut env = mirri_test_support::env::async_lock().await;
+            env.set(FENCE_FLAG, "1");
+            let ws = tempfile::tempdir().unwrap();
+            let workspace = Arc::new(WorkspacePaths::new(ws.path().to_path_buf()));
+            let tool = fenced_bash_tool(PermissionMode::Yolo, workspace);
+
+            // When
+            let result = execute_tool(&tool, serde_json::json!({ "command": "exit 7" })).await;
+
+            // Then
+            assert!(result.is_error, "exit 7 is a failure: {result:?}");
+            assert!(
+                output_text(&result).ends_with(FENCED_FAILURE_MARKER),
+                "a fenced failure must close with the conditional marker, was: {:?}",
+                output_text(&result)
+            );
+        }
+
+        /// Given the same fenced yolo session, when the command succeeds,
+        /// then no marker appears — a successful run needs no remedy hint.
+        #[tokio::test]
+        async fn should_not_append_the_marker_when_a_fenced_command_succeeds() {
+            // Given
+            let mut env = mirri_test_support::env::async_lock().await;
+            env.set(FENCE_FLAG, "1");
+            let ws = tempfile::tempdir().unwrap();
+            let workspace = Arc::new(WorkspacePaths::new(ws.path().to_path_buf()));
+            let tool = fenced_bash_tool(PermissionMode::Yolo, workspace);
+
+            // When
+            let result = execute_tool(&tool, serde_json::json!({ "command": "echo ok" })).await;
+
+            // Then
+            assert!(!result.is_error, "echo ok succeeds: {result:?}");
+            assert!(
+                !output_text(&result).contains("[command-fence]"),
+                "a successful run must not carry the marker, was: {:?}",
+                output_text(&result)
+            );
+        }
+
+        /// Given a DARK session (no flag, no config), when a command fails,
+        /// then no marker appears — an unfenced session never hints at a
+        /// fence that was not there.
+        #[tokio::test]
+        async fn should_not_append_the_marker_when_an_unfenced_command_fails() {
+            // Given
+            let mut env = mirri_test_support::env::async_lock().await;
+            env.remove(FENCE_FLAG);
+            let ws = tempfile::tempdir().unwrap();
+            let workspace = Arc::new(WorkspacePaths::new(ws.path().to_path_buf()));
+            let tool = fenced_bash_tool(PermissionMode::Yolo, workspace);
+
+            // When
+            let result = execute_tool(&tool, serde_json::json!({ "command": "exit 7" })).await;
+
+            // Then
+            assert!(result.is_error, "exit 7 is a failure: {result:?}");
+            assert!(
+                !output_text(&result).contains("[command-fence]"),
+                "an unfenced failure must not carry the marker, was: {:?}",
+                output_text(&result)
+            );
+        }
+
+        /// Given an auto-mode session with the fence flag on, when a command
+        /// runs, then its result note carries the auto-bypass marker (the
+        /// turn flow's telemetry seam) — auto ran unfenced by decision, and
+        /// the seam is what records it.
+        #[tokio::test]
+        async fn should_carry_the_auto_bypass_marker_when_auto_and_fenced_flag_on() {
+            // Given
+            let mut env = mirri_test_support::env::async_lock().await;
+            env.set(FENCE_FLAG, "1");
+            let ws = tempfile::tempdir().unwrap();
+            let workspace = Arc::new(WorkspacePaths::new(ws.path().to_path_buf()));
+            let tool = fenced_bash_tool(PermissionMode::Auto, workspace);
+            let command = "echo ok";
+            let expected_hash = crate::turn_flow::command_fence_telemetry::command_hash(command);
+
+            // When
+            let result = execute_tool(&tool, serde_json::json!({ "command": command })).await;
+
+            // Then
+            assert_eq!(
+                result.note.as_deref(),
+                Some(
+                    crate::turn_flow::command_fence_telemetry::auto_bypass_note_suffix(
+                        expected_hash
+                    )
+                    .as_str()
+                ),
+                "the auto run must hand the bypass decision to the turn flow"
+            );
+        }
+
+        /// Given a yolo session with the fence on, when a command runs, then
+        /// its note stays empty — a fenced run has nothing to report.
+        #[tokio::test]
+        async fn should_not_carry_the_auto_bypass_marker_when_yolo_and_fenced() {
+            // Given
+            let mut env = mirri_test_support::env::async_lock().await;
+            env.set(FENCE_FLAG, "1");
+            let ws = tempfile::tempdir().unwrap();
+            let workspace = Arc::new(WorkspacePaths::new(ws.path().to_path_buf()));
+            let tool = fenced_bash_tool(PermissionMode::Yolo, workspace);
+
+            // When
+            let result = execute_tool(&tool, serde_json::json!({ "command": "echo ok" })).await;
+
+            // Then
+            assert!(!result.is_error, "{result:?}");
+            assert_eq!(result.note, None, "a fenced run must not claim a bypass");
+        }
+
+        /// Given an auto-mode session with the fence DARK, when a command
+        /// runs, then its note stays empty — a dark fence is not a bypass.
+        #[tokio::test]
+        async fn should_not_carry_the_auto_bypass_marker_when_auto_and_the_gate_is_closed() {
+            // Given
+            let mut env = mirri_test_support::env::async_lock().await;
+            env.remove(FENCE_FLAG);
+            let ws = tempfile::tempdir().unwrap();
+            let workspace = Arc::new(WorkspacePaths::new(ws.path().to_path_buf()));
+            let tool = fenced_bash_tool(PermissionMode::Auto, workspace);
+
+            // When
+            let result = execute_tool(&tool, serde_json::json!({ "command": "echo ok" })).await;
+
+            // Then
+            assert_eq!(result.note, None, "a dark fence must report nothing");
+        }
+
+        /// Given a fenced yolo session, when a background command fails, then
+        /// the task's accumulated output closes with the conditional marker —
+        /// the background face's notification quotes that output, so the
+        /// model sees the hint through the settlement it reads.
+        #[tokio::test]
+        async fn should_append_the_conditional_marker_to_a_fenced_background_failure() {
+            // Given
+            let mut env = mirri_test_support::env::async_lock().await;
+            env.set(FENCE_FLAG, "1");
+            let ws = tempfile::tempdir().unwrap();
+            let workspace = Arc::new(WorkspacePaths::new(ws.path().to_path_buf()));
+            let tasks = Arc::new(TaskManager::new());
+
+            // When
+            let (_started, status, output) =
+                run_in_background(Arc::clone(&tasks), PermissionMode::Yolo, workspace, "exit 7").await;
+
+            // Then
+            assert!(
+                matches!(status, crate::task::TaskStatus::Completed { exit_code } if exit_code != 0),
+                "exit 7 must settle non-zero, was {status:?}: {output}"
+            );
+            assert!(
+                output.trim_end().ends_with(FENCED_FAILURE_MARKER),
+                "the background failure must close with the conditional marker, was: {output:?}"
+            );
+        }
+
+        /// Given a fenced yolo session, when a background command succeeds,
+        /// then the task output carries no marker.
+        #[tokio::test]
+        async fn should_not_append_the_conditional_marker_to_a_fenced_background_success() {
+            // Given
+            let mut env = mirri_test_support::env::async_lock().await;
+            env.set(FENCE_FLAG, "1");
+            let ws = tempfile::tempdir().unwrap();
+            let workspace = Arc::new(WorkspacePaths::new(ws.path().to_path_buf()));
+            let tasks = Arc::new(TaskManager::new());
+
+            // When
+            let (_started, status, output) =
+                run_in_background(Arc::clone(&tasks), PermissionMode::Yolo, workspace, "echo ok").await;
+
+            // Then
+            assert_eq!(status, crate::task::TaskStatus::Completed { exit_code: 0 });
+            assert!(
+                !output.contains("[command-fence]"),
+                "a background success must not carry the marker, was: {output:?}"
+            );
+        }
     }
 }

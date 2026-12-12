@@ -1112,6 +1112,81 @@ describe('subagent narrative segments (ADR-011)', () => {
     // And the duplicate started frame kept one step card (same seq reuse)
     expect((row?.steps ?? []).filter((st) => st.id === 'tc2')).toHaveLength(1);
   });
+  it('should stamp each step batch with the current step number so tool calls from different LLM rounds carry different indices', () => {
+    // Given a member whose run spans two engine steps
+    const projector = createAgentProjector();
+    let state = fold(projector, createInitialState(), 'subagent.spawned', { subagentId: 'sa-1' });
+    state = fold(projector, state, 'turn.step.started', { agentId: 'sa-1' });
+    state = fold(projector, state, 'tool.call.started', {
+      agentId: 'sa-1',
+      toolCallId: 'tc-1',
+      name: 'Bash',
+      args: { command: 'ls' },
+    });
+    state = fold(projector, state, 'tool.call.started', {
+      agentId: 'sa-1',
+      toolCallId: 'tc-2',
+      name: 'Read',
+      args: { path: 'a.ts' },
+    });
+    state = fold(projector, state, 'turn.step.started', { agentId: 'sa-1' });
+    state = fold(projector, state, 'tool.call.started', {
+      agentId: 'sa-1',
+      toolCallId: 'tc-3',
+      name: 'Grep',
+      args: { pattern: 'x' },
+    });
+
+    // Then the first step's two calls carry index 1 and the second step's
+    // call carries 2 — the render seam the block builder splits on
+    const steps = taskFor(state, 'sa-1')?.steps ?? [];
+    expect(steps.find((s) => s.id === 'tc-1')?.stepIndex).toBe(1);
+    expect(steps.find((s) => s.id === 'tc-2')?.stepIndex).toBe(1);
+    expect(steps.find((s) => s.id === 'tc-3')?.stepIndex).toBe(2);
+  });
+
+  it('should keep a step card from before any boundary frame at index 0 (legacy run shape)', () => {
+    // Given a member whose first tool call arrived before any step frame
+    const projector = createAgentProjector();
+    let state = fold(projector, createInitialState(), 'subagent.spawned', { subagentId: 'sa-1' });
+    state = fold(projector, state, 'tool.call.started', {
+      agentId: 'sa-1',
+      toolCallId: 'tc-0',
+      name: 'Bash',
+      args: { command: 'ls' },
+    });
+
+    // Then it carries 0 — one undivided run, no render seam against it
+    expect(taskFor(state, 'sa-1')?.steps?.[0]?.stepIndex).toBe(0);
+  });
+
+  it('should keep the original step index when a duplicate started frame replays (reconnect replay)', () => {
+    // Given a member with one step-1 call
+    const projector = createAgentProjector();
+    let state = fold(projector, createInitialState(), 'subagent.spawned', { subagentId: 'sa-1' });
+    state = fold(projector, state, 'turn.step.started', { agentId: 'sa-1' });
+    state = fold(projector, state, 'tool.call.started', {
+      agentId: 'sa-1',
+      toolCallId: 'tc-1',
+      name: 'Bash',
+      args: { command: 'ls' },
+    });
+
+    // When the SAME started frame replays after a reconnect (a later
+    // boundary frame has since bumped the member's counter)
+    state = fold(projector, state, 'turn.step.started', { agentId: 'sa-1' });
+    state = fold(projector, state, 'tool.call.started', {
+      agentId: 'sa-1',
+      toolCallId: 'tc-1',
+      name: 'Bash',
+      args: { command: 'ls' },
+    });
+
+    // Then the existing card keeps its ORIGINAL step index — the refresh
+    // path does not re-stamp from the current counter
+    expect(taskFor(state, 'sa-1')?.steps?.[0]?.stepIndex).toBe(1);
+  });
+
 });
 
 describe('tool timing projection (ADR-7)', () => {

@@ -149,6 +149,10 @@ pub struct ServerConfig {
     /// Typed `[bash]` section — the Bash tool's environment hygiene knobs.
     #[serde(default)]
     pub bash: Option<BashConfig>,
+    /// Typed `[command-fence]` section — the command fence's switch and the
+    /// pre-authorized directory list (P-006 M1).
+    #[serde(default)]
+    pub command_fence: Option<CommandFenceConfig>,
     #[serde(default)]
     pub telemetry: Option<bool>,
 
@@ -607,6 +611,56 @@ pub struct BashConfig {
     pub env_allowlist: Vec<String>,
 }
 
+/// The `[command-fence]` section: the command fence's switch and the
+/// pre-authorized directory list (P-006 M1, ADR-002).
+///
+/// The file speaks `[command-fence]` (the ADR-002 spelling; see
+/// [`ServerConfig::from_toml`]) and the fields are written snake_case, with
+/// the camelCase spelling accepted as an input alias.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CommandFenceConfig {
+    /// Whether the fence is on. Read by
+    /// [`CommandFencePolicy::resolve`](crate::tools::fence_policy::CommandFencePolicy::resolve)
+    /// only when the env flag is absent — the env flag decides otherwise. The
+    /// `MIRRI_COMMAND_FENCE` env flag wins over this switch whenever it is
+    /// set.
+    #[serde(default, alias = "enabled")]
+    pub enabled: bool,
+    /// Directories a fenced command may write in addition to the workspace
+    /// root and the granted additional dirs (the toolchain caches). `~` is
+    /// expanded against the OS user home at decision time; relative entries
+    /// are skipped. A listed `preauthorizedDirs` replaces the list wholesale.
+    #[serde(default = "default_preauthorized_dirs", alias = "preauthorizedDirs")]
+    pub preauthorized_dirs: Vec<String>,
+}
+
+impl Default for CommandFenceConfig {
+    /// `enabled = false` plus the ADR-002 pre-authorized list — a missing
+    /// section parses to exactly this.
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            preauthorized_dirs: default_preauthorized_dirs(),
+        }
+    }
+}
+
+/// The ADR-002 pre-authorized directory list (the common toolchain caches).
+fn default_preauthorized_dirs() -> Vec<String> {
+    [
+        "~/.m2",
+        "~/.gradle",
+        "~/.sdkman",
+        "~/.npm",
+        "~/.cache",
+        "~/.cargo",
+        "~/Library/Caches",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect()
+}
+
 /// Default for [`RetentionConfig::archive_grace_days`] (§3.2).
 fn default_archive_grace_days() -> u32 {
     30
@@ -791,9 +845,18 @@ impl ServerConfig {
     /// for round-trip fidelity (unknown keys survive save/load) and wire
     /// exposure (the `config.get` response includes `raw`).
     pub fn from_toml(toml_str: &str) -> EngineResult<Self> {
-        let raw: toml::Value = toml::from_str(toml_str)
+        // The `[command-fence]` spelling (ADR-002) is not a Rust identifier,
+        // so serde cannot read it without a field rename — and TOML has no
+        // field-level rename. The parser re-spells it onto the struct's
+        // `command_fence` field, and the preserved raw document is kept in
+        // that same spelling: a later save serializes the struct as
+        // `[command_fence]`, and a raw document still holding the hyphenated
+        // header would re-emit both, producing a file that fails to reload
+        // (duplicate table).
+        let toml_str = normalize_hyphenated_sections(toml_str);
+        let raw: toml::Value = toml::from_str(&toml_str)
             .map_err(|err| EngineError::RequestInvalid(format!("invalid config TOML: {err}")))?;
-        let mut config: ServerConfig = toml::from_str(toml_str)
+        let mut config: ServerConfig = toml::from_str(&toml_str)
             .map_err(|err| EngineError::RequestInvalid(format!("invalid config TOML: {err}")))?;
         config.raw = Some(raw);
         // Hard validation (US6.2): a config that sets mutually exclusive
@@ -1393,7 +1456,6 @@ mod wire;
 
 #[cfg(test)]
 mod tests;
-
 pub use doctor::{CheckIssue, CheckReport, CheckStatus, validate_config_str};
 pub use env_layer::{expand_env_string, expand_env_string_with};
 pub use home::mirri_home_dir;
@@ -1402,3 +1464,49 @@ pub use wire::{
     permission_rule_to_wire, redact_config_wire, resolve_model_alias_in, snake_to_camel,
     toml_to_json,
 };
+
+/// Section names whose user-facing spelling is hyphenated (ADR-002) mapped
+/// onto their struct field name.
+const HYPHENATED_SECTION_ALIASES: &[(&str, &str)] = &[("command-fence", "command_fence")];
+
+/// Re-spell hyphenated section headers onto their field names before the
+/// document is parsed into [`ServerConfig`] (see [`ServerConfig::from_toml`]).
+///
+/// Only TABLE headers (`[command-fence]`, including quoted forms and
+/// subtables like `[command-fence.extra]`) are rewritten; values — string
+/// literals may legitimately contain the same text — are untouched. A
+/// hyphenated and a spelled-out header in one file both land on the same
+/// field; TOML then rejects the duplicate table, which surfaces as the
+/// parse error it is.
+fn normalize_hyphenated_sections(document: &str) -> String {
+    document
+        .split_inclusive('\n')
+        .map(|line| {
+            let Some(header) = toml_table_header(line) else {
+                return line.to_string();
+            };
+            for (alias, field) in HYPHENATED_SECTION_ALIASES {
+                if let Some(rest) = header.strip_prefix(alias) {
+                    let boundary_is_key = rest.is_empty()
+                        || rest.starts_with('.')
+                        || rest.starts_with(char::is_whitespace);
+                    if !boundary_is_key {
+                        continue;
+                    }
+                    let rewritten = format!("{field}{rest}");
+                    return line.replacen(header, &rewritten, 1);
+                }
+            }
+            line.to_string()
+        })
+        .collect()
+}
+
+/// The key path (without brackets, surrounding whitespace and an inline
+/// comment) of a TOML table header line, or `None` for any other line.
+fn toml_table_header(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix('[')?;
+    let rest = rest.strip_prefix('[').unwrap_or(rest);
+    let end = rest.find(']')?;
+    Some(rest[..end].trim())
+}

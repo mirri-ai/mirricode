@@ -38,6 +38,7 @@ to write it somewhere else.
 | `journey-05-return-visit.ts` | R9+R10 — cross-process return visit (kill → reboot → history intact, context reaches the model) and refresh continuity (re-subscribe from a cursor, no loss/duplication). |
 | `journey-06-migrate.ts` | R11 — legacy-session fixture → `mirri migrate` → migrated session listed, history readable, legacy tree untouched. |
 | `journey-07-multi-tab.ts` | R12 — two clients subscribed to one session observe the same event sequence. |
+| `journey-08-command-fence-grant.ts` | 围栏授权闭环（P-006 M1 的定义性验收）：围栏拒绝界外写 → 模型 `RequestDirectoryGrant` → 审批卡 → `approval.decide` scope=`persist` → 同命令重跑成功 → `local.toml` 落盘 → 新进程新会话不再被拒也不再问。 |
 
 ## Writing a new scenario
 

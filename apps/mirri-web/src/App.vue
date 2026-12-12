@@ -18,10 +18,10 @@ import type {
   ThinkingLevel,
 } from './api/types';
 import ConversationPane from './components/chat/ConversationPane.vue';
+import { resolveSurfaceKey } from './lib/agentSurfaces';
 import DiffView from './components/chat/DiffView.vue';
 import SideChatPanel from './components/chat/SideChatPanel.vue';
 import StatusPanel from './components/chat/StatusPanel.vue';
-import SupervisionPanel from './components/chat/SupervisionPanel.vue';
 import ThinkingPanel from './components/chat/ThinkingPanel.vue';
 import ToolDiffPanel from './components/chat/ToolDiffPanel.vue';
 import AddWorkspaceDialog from './components/dialogs/AddWorkspaceDialog.vue';
@@ -569,15 +569,6 @@ const {
   compactionPanelVisible,
   openCompactionPanel,
   closeCompactionPanel,
-  agentPanelMember,
-  agentPanelMembers,
-  agentPanelSelectedId,
-  agentPanelHistory,
-  agentPanelHistoryLoading,
-  selectPanelMember,
-  stopPanelMember,
-  openAgentPanel,
-  closeAgentPanel,
   toolDiffTarget,
   openToolDiff,
   closeToolDiff,
@@ -1015,13 +1006,31 @@ function focusComposerAfterDraft(): void {
   });
 }
 
-// 点击等待审批的成员行/聚焦视图跳转：关闭右侧成员面板，把对话区滚到底部
-// dock 的审批卡（US5.4 —— 审批卡固定在 dock，滚动即「直达」）。
-function handleFocusApproval(): void {
-  closeAgentPanel();
-  void nextTick(() => {
-    conversationPaneRef.value?.focusApproval();
-  });
+/** SDR-011 ⑤ 的统一入口：委托卡 / dock 成员行 / 表面标签都落到同一个
+ *  「激活该批次的表面」动作。`memberId` 来自成员行点击——先聚焦该成员。
+ *
+ *  A batch key that has no surface (the delegation's task is gone: a
+ *  foreground subagent after a refresh) has nothing to show; activating it
+ *  would leave the host on the main surface with a dead tab, so the request
+ *  is dropped rather than faked (与旧成员面板找不到任务时静默返回一致). */
+/** Every "open the subagent" entry funnels here. Two callers pass different
+ *  keys: the delegation card already holds the batch key (the spawning tool
+ *  call id), while the dock holds a TASK id. Resolve a task id to its batch
+ *  here rather than at each call site, so no entry can silently do nothing.
+ *
+ *  A member with no parent tool call belongs to the synthetic unclassified
+ *  surface (ADR-013 ④) — it has a home, so the entry still works. */
+function handleOpenSurface(keyOrTaskId: string, memberId?: string): void {
+  const pane = conversationPaneRef.value;
+  const batchKey = pane
+    ? resolveSurfaceKey(keyOrTaskId, client.activeAppTasks.value, pane.hasSurface)
+    : undefined;
+  if (batchKey === undefined || !pane) return;
+  // A dock row names a member; a card header does not. Only override when the
+  // caller actually named one.
+  const focusMember = memberId ?? (batchKey === keyOrTaskId ? undefined : keyOrTaskId);
+  if (focusMember !== undefined) pane.selectSurfaceMember(batchKey, focusMember);
+  pane.activateSurface(batchKey);
 }
 
 // Primary "+ New": enter the draft state in the current workspace so the
@@ -1183,6 +1192,7 @@ function openPr(url: string): void {
         :changes="client.changes.value"
         :git-info="client.gitInfo.value"
         :tasks="client.tasks.value"
+        :app-tasks="client.activeAppTasks.value"
         :todos="client.todos.value"
         :goal="client.goal.value"
         :activation-badges="client.activationBadges.value"
@@ -1245,6 +1255,7 @@ function openPr(url: string): void {
         @steer="client.steerPrompt($event.text, $event.attachments)"
         @approval="(approvalId, response) => client.respondApproval(approvalId, response)"
         @cancel-task="client.cancelTask($event)"
+        @stop-member="client.cancelTask($event)"
         @answer="(questionId, response) => client.respondQuestion(questionId, response)"
         @dismiss="(questionId) => client.dismissQuestion(questionId)"
         @command="handleCommand"
@@ -1276,7 +1287,7 @@ function openPr(url: string): void {
         @open-media="openMediaPreview($event)"
         @open-thinking="openThinkingPanel($event)"
         @open-compaction="openCompactionPanel($event)"
-        @open-agent="openAgentPanel"
+        @open-surface="handleOpenSurface"
         @open-tool-diff="openToolDiff($event)"
         @detach="detachToolCall($event)"
         @edit-message="handleEditMessage"
@@ -1321,19 +1332,6 @@ function openPr(url: string): void {
           :text="compactionPanelText ?? ''"
           :subtitle="t('conversation.summaryTitle')"
           @close="closeCompactionPanel"
-        />
-        <SupervisionPanel
-          v-else-if="detailTarget === 'agent' && agentPanelMember"
-          :members="agentPanelMembers"
-          :member="agentPanelMember"
-          :selected-id="agentPanelSelectedId ?? undefined"
-          :history="agentPanelHistory"
-          :history-loading="agentPanelHistoryLoading"
-          @close="closeAgentPanel"
-          @select="selectPanelMember"
-          @stop="stopPanelMember"
-          @focus-approval="handleFocusApproval"
-          @open-tool-diff="openToolDiff($event)"
         />
         <SideChatPanel
           v-else-if="detailTarget === 'btw' && btwVisible"

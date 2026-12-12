@@ -225,7 +225,7 @@ describe('mergeSnapshotSubagents preserves the live narrative fields (ADR-009)',
     // Given a member whose live run accumulated structured tool steps before a
     // reload's roster merge (the roster row never carries steps).
     const live = liveTask({
-      steps: [{ id: 'tc_1', name: 'Read', arg: 'a.ts', status: 'ok', outputLines: ['body'], seq: 0 }],
+      steps: [{ id: 'tc_1', name: 'Read', arg: 'a.ts', status: 'ok', outputLines: ['body'], seq: 0, stepIndex: 0 }],
     });
     const roster: AppTask = { ...live, id: live.id };
     delete (roster as Partial<AppTask>).steps;
@@ -235,7 +235,7 @@ describe('mergeSnapshotSubagents preserves the live narrative fields (ADR-009)',
 
     // Then the member's tool cards survive — same rule as outputLines/text.
     expect(merged[0]?.steps).toEqual([
-      { id: 'tc_1', name: 'Read', arg: 'a.ts', status: 'ok', outputLines: ['body'], seq: 0 },
+      { id: 'tc_1', name: 'Read', arg: 'a.ts', status: 'ok', outputLines: ['body'], seq: 0, stepIndex: 0 },
     ]);
   });
 
@@ -395,7 +395,7 @@ describe('keepLiveSubagents ghost-row reconciliation closure (ADR-010 ④)', () 
       subagentPhase: 'completed',
       outputLines: ['line-1'],
       segments: [{ id: 'agent-1-g0-seg-0', kind: 'text', text: 'live text', seq: 0 }],
-      steps: [{ id: 'tc_1', name: 'Read', arg: 'a.ts', status: 'ok', outputLines: ['body'], seq: 0 }],
+      steps: [{ id: 'tc_1', name: 'Read', arg: 'a.ts', status: 'ok', outputLines: ['body'], seq: 0, stepIndex: 0 }],
     });
     const roster = [rosterRow({ id: 'agent-1', status: 'running' })];
     const next = mergeSnapshotSubagents(roster, [live]);
@@ -407,7 +407,7 @@ describe('keepLiveSubagents ghost-row reconciliation closure (ADR-010 ④)', () 
       { id: 'agent-1-g0-seg-0', kind: 'text', text: 'live text', seq: 0 },
     ]);
     expect(next[0]!.steps).toEqual([
-      { id: 'tc_1', name: 'Read', arg: 'a.ts', status: 'ok', outputLines: ['body'], seq: 0 },
+      { id: 'tc_1', name: 'Read', arg: 'a.ts', status: 'ok', outputLines: ['body'], seq: 0, stepIndex: 0 },
     ]);
   });
 

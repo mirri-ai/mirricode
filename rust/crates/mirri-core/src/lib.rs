@@ -259,8 +259,9 @@ pub use subagent::{
 };
 pub use swarm::{SwarmModeService, SwarmModeTrigger};
 pub use task::{
-    AgentTask, BackgroundTaskInfo, MAX_TASK_OUTPUT_BYTES, TASK_OUTPUT_PREVIEW_CHARS, TaskKind,
-    TaskManager, TaskOutput, TaskOutputCoordinates, TaskOutputSnapshot, TaskStatus,
+    AgentTask, AppendOutcome, BackgroundTaskInfo, MAX_TASK_OUTPUT_BYTES,
+    TASK_OUTPUT_PREVIEW_CHARS, TaskKind, TaskManager, TaskOutput, TaskOutputCoordinates,
+    TaskOutputSnapshot, TaskStatus,
 };
 pub use task_persist::TaskPersistence;
 pub use telemetry::{

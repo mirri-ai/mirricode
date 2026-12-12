@@ -1556,6 +1556,8 @@ pub(crate) async fn inject_cron_prompt_into_session(inputs: InjectCronPromptInto
         turn_abort_guard: None,
         session_halted: Some(Arc::new({ let session = Arc::clone(&session); move || session.is_halted() })),
         stall_log_ids: (session_id.to_string(), agent_id.to_string()),
+        workspace_paths: session.workspace_paths(),
+        command_fence_config: session.config().command_fence_config.clone(),
     })
     .await;
 

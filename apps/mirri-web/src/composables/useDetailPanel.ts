@@ -1,23 +1,44 @@
 // apps/mirri-web/src/composables/useDetailPanel.ts
 // Unified right-side detail layer. Only one detail is open at a time.
 
-import { computed, ref, watch, type Ref } from 'vue';
-import type { AgentMember, ToolDiffTarget, TurnBlock } from '../types';
+import { computed, ref, toRaw, watch, type Ref } from 'vue';
+import type { ToolCall, ToolDiffTarget } from '../types';
 import type { DetailTarget } from './useFilePreview';
 import type { useMirriWebClient } from './useMirriWebClient';
-import type { SwarmMember } from './swarmGroups';
 import { buildEditDiffLines, extractEditPath, findToolCallById } from '../lib/toolDiff';
 import { toolLabel } from '../lib/toolMeta';
-import { toAgentMember } from './messagesToTurns';
-import { isMemberLive } from '../lib/taskStatus';
-import { memberBlocksFromMessages } from '../lib/memberBlocks';
-import { getMirriWebApi } from '../api';
 import { clampPanelWidth, panelMaxWidth, useViewportWidth } from './useViewportWidth';
 
 type MirriWebClient = ReturnType<typeof useMirriWebClient>;
 
 const PREVIEW_WIDTH_KEY = 'mirri-web.file-preview-width';
 export const PREVIEW_MIN = 320;
+
+/**
+ * Project a tool call onto the diff panel payload.
+ *
+ * Pure, and takes the tool ENTITY alone (never an id to be looked up in a
+ * transcript) — that is what makes a MEMBER's card work: those tools live in
+ * the member block model, never in `client.turns`.
+ *
+ * The projection mirrors the card's own render gate: the diff entry is only
+ * offered with `toolDiffPanel`, and the panel shows a from-args diff when one
+ * can be built, the tool output otherwise. A tool with NEITHER has nothing to
+ * show, so it yields null rather than a blank panel (US2.6 "no fake buttons").
+ */
+export function toolDiffTargetFrom(tool: ToolCall): ToolDiffTarget | null {
+  const lines = tool.status === 'error' ? null : buildEditDiffLines(tool);
+  if (!lines && (!tool.output || tool.output.length === 0)) return null;
+  return {
+    id: tool.id,
+    title: toolLabel(tool.name),
+    path: extractEditPath(tool.arg),
+    // On error the diff describes what was attempted, not what happened —
+    // show the tool output (the failure reason) instead.
+    lines,
+    output: tool.output,
+  };
+}
 
 export interface UseDetailPanelOptions {
   client: MirriWebClient;
@@ -127,182 +148,48 @@ export function useDetailPanel({
   }
 
   // ---------------------------------------------------------------------------
-  // Subagent detail panel (supervision L1)
-  // ---------------------------------------------------------------------------
-  // Sourced from the live subagent task (not the message flow), so the panel
-  // keeps streaming a still-running subagent's `outputLines`. `agentTarget`
-  // holds the delegation (spawning tool-call id) plus the entry member task
-  // id; `agentPanelSelectedId` is the member-selector selection (null = the
-  // entry member). The open entry points are the delegation card (keyed by its
-  // tool-call id) and a background subagent chip in the dock (keyed by the
-  // task id) — both resolve to a task id here.
-  const agentTarget = ref<{ toolCallId: string; subagentId: string } | null>(null);
-  const agentPanelSelectedId = ref<string | null>(null);
-
-  function resolveSubagentId(target: string): string | undefined {
-    const tasks = client.activeAppTasks.value;
-    const task =
-      tasks.find((tk) => tk.id === target) ?? tasks.find((tk) => tk.parentToolCallId === target);
-    if (task) return task.id;
-    // Same fallback as resolveAgentTaskId: a synthesized subagent task (missed
-    // spawn) has no parentToolCallId; if exactly one exists, open it.
-    const unmapped = tasks.filter((tk) => tk.kind === 'subagent' && !tk.parentToolCallId);
-    if (unmapped.length === 1) return unmapped[0]!.id;
-    return undefined;
-  }
-
-  /** The delegation's member set behind a spawning tool call (live view). */
-  const agentPanelMembers = computed<SwarmMember[]>(() => {
-    const target = agentTarget.value;
-    if (!target) return [];
-    return client.swarmMembersByToolCallId.value.get(target.toolCallId) ?? [];
-  });
-
-  const agentPanelMember = computed<AgentMember | null>(() => {
-    const target = agentTarget.value;
-    if (!target) return null;
-    const id = agentPanelSelectedId.value ?? target.subagentId;
-    const task = client.activeAppTasks.value.find((tk) => tk.id === id);
-    return task ? toAgentMember(task) : null;
-  });
-
-  const agentPanelVisible = computed(() => agentPanelMember.value !== null);
-
-  function selectPanelMember(id: string): void {
-    agentPanelSelectedId.value = id;
-  }
-
-  function stopPanelMember(id: string): void {
-    void client.cancelTask(id);
-  }
-
-  // ---------------------------------------------------------------------------
-  // Member history (supervision A2): the read face for a member that is no
-  // longer live. Live members keep streaming from the task store; a settled
-  // member's narrative comes from its own journal via the member-scoped
-  // `message.list`, normalized to the main transcript's content blocks
-  // (ADR-009 — no flattening layer). Honest absence: a fetch failure or an
-  // empty journal renders nothing — never a fabricated log.
-  // ---------------------------------------------------------------------------
-  const agentPanelHistory = ref<TurnBlock[] | null>(null);
-  const agentPanelHistoryLoading = ref(false);
-
-  // The journal read is keyed by the member's identity + settledness, NOT the
-  // member object: agentPanelMember is re-created on every tasksBySession
-  // refresh (each WS event clones the whole tasks map; the 1s poll rebuilds
-  // the array), so watching the object would re-clear the history and
-  // re-fetch the journal on every unrelated event — the settled member's
-  // panel flickered between content, loading and blank (regression guard:
-  // see test/use-terminal.test.ts "subagent detail-panel history loading").
-  // A live member streams from the task store instead (null key), and the
-  // running→settled transition re-keys to the member id and fetches once.
-  watch(
-    () => {
-      const member = agentPanelMember.value;
-      if (!member) return null;
-      return isMemberLive(member) ? null : member.id;
-    },
-    (key) => {
-      void (async () => {
-        agentPanelHistory.value = null;
-        agentPanelHistoryLoading.value = false;
-        if (key === null) return;
-        const sessionId = client.activeSessionId.value;
-        if (!sessionId) return;
-        agentPanelHistoryLoading.value = true;
-        try {
-          const page = await getMirriWebApi().listMessages(sessionId, { agentId: key });
-          // The panel moved on while the fetch was in flight — drop the result.
-          if (
-            agentPanelMember.value?.id !== key ||
-            client.activeSessionId.value !== sessionId
-          ) {
-            return;
-          }
-          agentPanelHistory.value = memberBlocksFromMessages(page.items);
-        } catch {
-          agentPanelHistory.value = null;
-        } finally {
-          agentPanelHistoryLoading.value = false;
-        }
-      })();
-    },
-  );
-
-  function openAgentPanel(target: string, memberId?: string): void {
-    const subagentId = resolveSubagentId(target);
-    if (!subagentId) return;
-    if (agentTarget.value?.toolCallId === target) {
-      // SDR-007: clicking a DIFFERENT member row of the same open card
-      // switches the focused member — it must not toggle the panel closed.
-      // Same-member clicks (and the head's Open, memberId undefined) keep
-      // the toggle-close semantics.
-      if (memberId !== undefined && memberId !== agentPanelSelectedId.value) {
-        agentPanelSelectedId.value = memberId;
-        return;
-      }
-      agentTarget.value = null;
-      agentPanelSelectedId.value = null;
-      if (detailTarget.value === 'agent') detailTarget.value = null;
-      return;
-    }
-    agentTarget.value = { toolCallId: target, subagentId };
-    // SDR-007: a member row click pre-selects that member in the panel; the
-    // head's Open button keeps the previous null (selector shows) behavior.
-    agentPanelSelectedId.value = memberId ?? null;
-    detailTarget.value = 'agent';
-  }
-
-  function closeAgentPanel(): void {
-    agentTarget.value = null;
-    agentPanelSelectedId.value = null;
-    if (detailTarget.value === 'agent') detailTarget.value = null;
-  }
-
-  // ---------------------------------------------------------------------------
   // Edit/Write tool-call diff preview
   // ---------------------------------------------------------------------------
-  // Store only the tool id and re-derive the panel payload from the live tool
-  // call in the session turns, so a panel opened while the tool is still
-  // running keeps tracking its status / output / diff as they update.
-  const toolDiffToolId = ref<string | null>(null);
+  // The payload comes from the tool ENTITY the card handed over, not from an
+  // id looked up in a transcript: a member's cards live in the member block
+  // model and never in `client.turns` (ADR-009 open item b).
+  //
+  // The id is kept only to RE-resolve against the main transcript: `turns` is
+  // re-derived from the session messages on every refresh, so a card opened
+  // while running would otherwise freeze on the snapshot taken at open time.
+  // When the transcript carries that id, the live entity wins; otherwise (a
+  // member card) the handed-over entity is the payload.
+  const toolDiffTool = ref<ToolCall | null>(null);
 
-  const toolDiffTarget = computed<ToolDiffTarget | null>(() => {
+  const toolDiffToolId = computed<string | null>(() => toolDiffTool.value?.id ?? null);
+
+  const liveToolDiffTool = computed<ToolCall | null>(() => {
     const id = toolDiffToolId.value;
     if (!id) return null;
-    const tool = findToolCallById(client.turns.value, id);
-    if (!tool) return null;
-    return {
-      id,
-      title: toolLabel(tool.name),
-      path: extractEditPath(tool.arg),
-      // On error the diff describes what was attempted, not what happened —
-      // show the tool output (the failure reason) instead.
-      lines: tool.status === 'error' ? null : buildEditDiffLines(tool),
-      output: tool.output,
-    };
+    return findToolCallById(client.turns.value, id) ?? null;
+  });
+
+  const toolDiffTarget = computed<ToolDiffTarget | null>(() => {
+    const tool = liveToolDiffTool.value ?? toolDiffTool.value;
+    return tool ? toolDiffTargetFrom(tool) : null;
   });
 
   const toolDiffVisible = computed(() => toolDiffTarget.value !== null);
 
-  function openToolDiff(id: string): void {
-    // Guard: the diff panel reads its payload from the MAIN transcript's tool
-    // calls (findToolCallById over client.turns). A member's tool cards live
-    // in the supervision panel's own block model — never in the transcript —
-    // so opening the slot for one would strand a blank, close-less panel
-    // (every v-else occupant requires its target). Until the diff data
-    // source covers member blocks, an unknown id must not claim the slot.
-    if (!findToolCallById(client.turns.value, id)) return;
-    if (detailTarget.value === 'toolDiff' && toolDiffToolId.value === id) {
+  function openToolDiff(tool: ToolCall): void {
+    // No payload, no panel — the card gates its entry, this is the
+    // belt-and-braces check (US2.6 "no fake buttons").
+    if (!toolDiffTargetFrom(tool)) return;
+    if (detailTarget.value === 'toolDiff' && toolDiffToolId.value === tool.id) {
       closeToolDiff();
       return;
     }
     detailTarget.value = 'toolDiff';
-    toolDiffToolId.value = id;
+    toolDiffTool.value = toRaw(tool);
   }
 
   function closeToolDiff(): void {
-    toolDiffToolId.value = null;
+    toolDiffTool.value = null;
     if (detailTarget.value === 'toolDiff') detailTarget.value = null;
   }
 
@@ -397,7 +284,6 @@ export function useDetailPanel({
       detailTarget.value !== null &&
       (detailTarget.value !== 'thinking' || thinkingVisible.value) &&
       (detailTarget.value !== 'compaction' || compactionPanelVisible.value) &&
-      (detailTarget.value !== 'agent' || agentPanelVisible.value) &&
       (detailTarget.value !== 'toolDiff' || toolDiffVisible.value) &&
       (detailTarget.value !== 'btw' || btwVisible.value),
   );
@@ -409,9 +295,9 @@ export function useDetailPanel({
   // ---------------------------------------------------------------------------
   // Per-session panel snapshot (in-memory only). Switching sessions still closes
   // the right-side detail layer, but for the transient panels whose content is
-  // re-derived from the session's turns (thinking / compaction / agent /
-  // toolDiff) or already stored per session (btw), we remember which one was
-  // open and restore it when the user switches back.
+  // re-derived from the session's turns (thinking / compaction / toolDiff) or
+  // already stored per session (btw), we remember which one was open and
+  // restore it when the user switches back.
   //
   // File preview ('file') and git diff ('diff') are intentionally excluded:
   // their content is tied to the active session's cwd / git state and is
@@ -420,8 +306,7 @@ export function useDetailPanel({
   type PanelSnapshot =
     | { kind: 'thinking'; turnId: string; blockIndex: number }
     | { kind: 'compaction'; turnId: string }
-    | { kind: 'agent'; toolCallId: string; subagentId: string }
-    | { kind: 'toolDiff'; toolId: string }
+    | { kind: 'toolDiff'; tool: ToolCall }
     | { kind: 'btw' };
 
   const snapshotBySession = ref<Record<string, PanelSnapshot>>({});
@@ -432,10 +317,8 @@ export function useDetailPanel({
         return thinkingTarget.value ? { kind: 'thinking', ...thinkingTarget.value } : null;
       case 'compaction':
         return compactionTarget.value ? { kind: 'compaction', ...compactionTarget.value } : null;
-      case 'agent':
-        return agentTarget.value ? { kind: 'agent', ...agentTarget.value } : null;
       case 'toolDiff':
-        return toolDiffToolId.value ? { kind: 'toolDiff', toolId: toolDiffToolId.value } : null;
+        return toolDiffTool.value ? { kind: 'toolDiff', tool: toRaw(toolDiffTool.value) } : null;
       case 'btw':
         return { kind: 'btw' };
       default:
@@ -454,15 +337,13 @@ export function useDetailPanel({
         compactionTarget.value = { turnId: snap.turnId };
         detailTarget.value = 'compaction';
         break;
-      case 'agent':
-        agentTarget.value = { toolCallId: snap.toolCallId, subagentId: snap.subagentId };
-        agentPanelSelectedId.value = null;
-        detailTarget.value = 'agent';
-        break;
-      case 'toolDiff':
-        toolDiffToolId.value = snap.toolId;
+      case 'toolDiff': {
+        const payload = toolDiffTargetFrom(snap.tool);
+        if (!payload) break;
+        toolDiffTool.value = snap.tool;
         detailTarget.value = 'toolDiff';
         break;
+      }
       case 'btw':
         // Only re-open the BTW panel if this session still has a live side chat;
         // the snapshot can outlive it if the user closed the side chat explicitly.
@@ -475,7 +356,6 @@ export function useDetailPanel({
   function closeOpenSidePanel(): boolean {
     if (detailTarget.value === 'thinking' && thinkingVisible.value) { closeThinkingPanel(); return true; }
     if (detailTarget.value === 'compaction' && compactionPanelVisible.value) { closeCompactionPanel(); return true; }
-    if (detailTarget.value === 'agent' && agentPanelVisible.value) { closeAgentPanel(); return true; }
     if (detailTarget.value === 'toolDiff' && toolDiffVisible.value) { closeToolDiff(); return true; }
     if (detailTarget.value === 'file') { closeFilePreview(); return true; }
     if (detailTarget.value === 'diff') { closeDiffDetail(); return true; }
@@ -496,7 +376,6 @@ export function useDetailPanel({
     closeFilePreview();
     closeThinkingPanel();
     closeCompactionPanel();
-    closeAgentPanel();
     closeToolDiff();
     closeDiffDetail();
     closeTerminalPanel();
@@ -522,16 +401,6 @@ export function useDetailPanel({
     compactionPanelVisible,
     openCompactionPanel,
     closeCompactionPanel,
-    agentPanelMember,
-    agentPanelMembers,
-    agentPanelSelectedId,
-    agentPanelHistory,
-    agentPanelHistoryLoading,
-    selectPanelMember,
-    stopPanelMember,
-    agentPanelVisible,
-    openAgentPanel,
-    closeAgentPanel,
     toolDiffTarget,
     toolDiffVisible,
     openToolDiff,

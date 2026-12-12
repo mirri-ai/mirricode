@@ -16,7 +16,6 @@ export type DetailTarget =
   | 'diff'
   | 'thinking'
   | 'compaction'
-  | 'agent'
   | 'toolDiff'
   | 'btw'
   | 'terminal';

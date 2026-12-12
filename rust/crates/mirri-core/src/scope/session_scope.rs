@@ -1742,6 +1742,10 @@ impl SessionScope {
         // `[subagent] maxSwarmItems` limit (env overrides resolve per call).
         config.max_swarm_items = self.config.task_lifecycle.max_swarm_items;
         config.bash_env_allowlist = self.config.bash_env_allowlist.clone();
+        // P-006 M1: the session's `[command-fence]` section is the source of
+        // truth for every agent's fence decisions — a subagent cannot run
+        // under a different fence than its session.
+        config.command_fence_config = self.config.command_fence_config.clone();
         // Stamp the session's reverse-RPC slot onto every agent (the late
         // subscribe fix): the `AskUserQuestion` tool resolves the slot's
         // CURRENT callback per call, so an agent created before any client
@@ -1953,6 +1957,7 @@ impl SessionScope {
         skill_catalog: Arc::clone(&self.skill_catalog),
         workspace_paths: self.workspace_paths(),
         wire_recorder: self.wire_recorder(),
+        command_fence_config: self.config.command_fence_config.clone(),
     }));
         agent.set_base_system_prompt(base_prompt);
         agents.insert(id, Arc::clone(&agent));

@@ -1,6 +1,6 @@
 # 多 Agent 督导域 — 现状盘点（Context）
 
-> 快照日期：2026-09-14。本文只描述现状与差距，不含目标与决策（决策见 requirements/architecture 的 SDR/ADR；排期见 ROADMAP）。
+> 快照日期：2026-12-09（§13 新增；§1–§12 为 2026-09-14 至 2026-11-01 的历史快照，保留原样）。本文只描述现状与差距，不含目标与决策（决策见 requirements/architecture 的 SDR/ADR；排期见 ROADMAP）。
 > 数据源：web 端（apps/mirri-web）与 rust 端（rust/crates）源码通读；真实会话 `session-6778695f-9c00-4247-93a7-dde1be76fdea` 的落盘数据实证；外部产品调研报告的分拣结论。
 
 ## 1. 域起源：真实用户反馈
@@ -193,3 +193,50 @@ ADR-011 落地后的真实环境复现（假 provider 5 回合 4 工具会话 + 
 根因：ADR-011 ② 只替换了活动行的数据源（`task.text` → `liveTextTail(task.segments)`），没有审视 SDR-003 时代「一行摘要」骨架在「时间线」预期下的呈现语义缺口。
 
 裁决：架构 ADR-012（成员行轻量时间线）。
+
+## 13. 右侧面板作为 L1 落位的结构性代价（2026-12-09 快照）
+
+> 本节是 SDR-011 / 架构 ADR-013 的动机证据。只列现状事实与代价，不含决策。
+
+### 13.1 槽位宽度与主会话可用宽度互相对立
+
+- 面板宽度下限 `PREVIEW_MIN = 320`，默认取 `(视口宽 − 侧栏宽) / 2`，上限由 `panelMaxWidth(...)` 按"给会话区留出保底宽度"推导（下限常量 `apps/mirri-web/src/composables/useDetailPanel.ts:20`；上限推导 `:44-68`，其中 reserve 传的是该下限常量；推导函数的定义为 `apps/mirri-web/src/composables/useViewportWidth.ts:31-33`）。
+- 展开时最右栅格列占用面板宽度（默认 460px，`apps/mirri-web/src/App.vue:1718`、`:1728`）。
+- 面板内渲染的是与主会话同量级的内容：`ToolGroup` 的工具卡、`Markdown` 的代码块与表格、`ThinkingBlock` 的推理窗——这些组件在主会话侧按 `--read-max`（760–2600px 的分档，`apps/mirri-web/src/components/chat/ConversationPane.vue:1670`、`:1705-1714`）设计。
+
+### 13.2 两个滚动容器并存
+
+- 主区滚动容器 `.panes`（`apps/mirri-web/src/components/chat/ConversationPane.vue:1716-1724`）：跟随底部、上翻停跟、新消息提示、顶部哨兵分页。
+- 面板滚动容器 `.mf-body`（`apps/mirri-web/src/components/chat/MemberFocus.vue:200-207`），自带独立的滚动跟随实例与滚轮/触摸拦截（`apps/mirri-web/src/components/chat/MemberFocus.vue:103-124`）。
+- 两者同时存在，各自维护一套"用户是否上翻"的判定。
+
+### 13.3 入口深度
+
+- 卡片详情入口位于回合折叠内；加上找到委派卡片、打开面板，共三跳。该问题已由 ADR-012 登记为有意排除项（ROADMAP 原 O-7a）。
+
+### 13.4 右侧槽位是单槽互斥
+
+- `detailTarget` 为 8 选 1 的枚举：`file | diff | thinking | compaction | agent | toolDiff | btw | terminal`（`apps/mirri-web/src/composables/useFilePreview.ts:14-23`）。打开子代理面板会关闭正在查看的文件预览或终端。
+
+### 13.5 成员工具卡的两个入口当前均无效果
+
+- `write` 类工具卡在面板模式下发出 `openFile`（`apps/mirri-web/src/components/chat/tool-calls/EditTool.vue:73-82`），该事件被 `apps/mirri-web/src/components/chat/ToolCall.vue:37` 与 `apps/mirri-web/src/components/chat/ToolGroup.vue:83` 正确透传，但成员视图只绑定了差异入口、未绑定文件入口（`apps/mirri-web/src/components/chat/MemberFocus.vue:168-190` 与 `:43-50` 的 emits 声明），事件在成员视图处被丢弃。
+- `edit` 类走 `openToolDiff`，而该函数只在主转录中按 id 查找（`apps/mirri-web/src/composables/useDetailPanel.ts:288-302`）；成员的工具调用不在主转录中，守卫直接返回。
+- 净效果：成员的工具卡无论新建写入还是局部修改，点击"查看改动"都没有任何反应。此缺口已由 ADR-009 的开放项 b 登记为已知守卫策略，尚未关闭。
+
+### 13.6 已有的可复用资产
+
+- 成员叙事区已复用主会话的内容块组件族（`ThinkingBlock` / `Markdown` / `ToolGroup` / `ToolCall`），经同一份渲染计划生成（`apps/mirri-web/src/components/chat/MemberFocus.vue:26-30`、`:168-190`；`apps/mirri-web/src/components/chatTurnRendering.ts:63-107`）。
+- 数据侧已归一化到同一内容块流（`apps/mirri-web/src/lib/memberBlocks.ts:91-141`、`:155-210`）。
+- 主会话的转录块循环位于 `apps/mirri-web/src/components/chat/ChatPane.vue:956-980`。
+
+### 13.7 两段块循环的差异矩阵
+
+| 维度 | 主会话（`ChatPane.vue:956-980`） | 成员视图（`MemberFocus.vue:168-190`） |
+|---|---|---|
+| 块种类 | 6 种：thinking / text / tool-stack / tool / notification / userSteer | 4 种：thinking / text / tool-stack / tool |
+| 流式判定 | `isStreamingRenderBlock(turn, blk)`——按轮次标识与块序号（`ChatPane.vue:740-743`） | `streamingBlockIsOpen(blk)`——闭包，来自 live 流式视图（`MemberFocus.vue:93-95`） |
+| 文件引用入口 | 绑定 | **未绑定**（事件被丢弃，见 §13.5） |
+| 媒体入口 / 分离后台任务 / 再进一层委托 | 绑定 | 未绑定 |
+| 推理块的展开回调与耗时 | 绑定 | 未绑定 |
+| `Markdown` 的文件引用回调 | 绑定 | 未绑定 |

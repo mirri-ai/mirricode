@@ -47,7 +47,7 @@ const liveTime = computed(() =>
 defineEmits<{
   openMedia: [media: ToolMedia];
   openFile: [target: FilePreviewRequest];
-  openToolDiff: [id: string];
+  openToolDiff: [tool: ToolCall];
 }>();
 
 const { t } = useI18n();

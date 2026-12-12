@@ -169,4 +169,41 @@ stdout/stderr 包装为"保背压 + 终后可读"的双模流：消费方未读�
 
 ## 11. 架构裁决记录（ADR）
 
-（暂无。首次基线建立，后续设计变更以 ADR 追加。）
+### ADR-001 命令围栏：OS 级文件写入约束的三层结构（2026-12-12）
+
+1. **编号与日期**：ADR-001 · 2026-12-12（对应需求侧 SDR-001）。
+2. **背景与动机**：命令执行的边界治理只有审批门与文本审查两层，均为事前猜测；放行后的实际文件行为无人治理。问题陈述与竞品对照见 [execution-environment-os-sandbox-proposal.md](execution-environment-os-sandbox-proposal.md) §1/§4，事实快照见 [execution-environment-context.md](execution-environment-context.md) §7。
+3. **决策**：三层结构——
+   - **第一层（既有，保留）**：权限策略链与授权状态。策略层继续负责"要不要问用户"；授权状态（工作区根 ∪ 附加目录）成为围栏允许根的唯一数据源。
+   - **第二层（新建，核心）**：围栏执行层，落在引擎的 OS spawn 收口（所有命令执行必经的唯一通道，静态门禁已强制）。命令的 argv 按平台改写为围栏启动形态：macOS Seatbelt（sandbox-exec + SBPL profile）、Linux bwrap（运行时探测）/ Landlock 兜底、Windows 受限令牌 + ACL 写入 SID（自报部分覆盖）。内核拒绝翻译为结构化拒绝标记 + 升级申请提示。
+   - **第三层（既有，复用）**：升级与审计面。升级协议（被拒 → 模型携带目标目录与理由申请 → 审批卡）复用既有目录授权管线与审批门；批准即扩根、围栏开口即时生效；每次申请与决定成对落会话日志（可回放）。
+   - **模式交互（用户裁决）**：yolo 围栏生效（越界写入失败）；auto 围栏对越界写入放行（放行事实以遥测事件留痕）；manual 生效。模型侧升级申请通道在 yolo/manual 开启、auto 关闭（与 approval 域 auto 下问询禁用的既有语义对齐——切回 yolo/manual 恢复）。
+   - **kill 语义保护（设计级验收，按平台拆分）**：macOS（sandbox-exec，exec 透明替换——外层进程即命令本身）验收进程组杀、孤儿清扫、前台超时转后台、TaskStop 四项不回归；Linux（bwrap，监控父进程——真实命令是子/孙进程）验收孙进程组覆盖依赖钉测试、杀包装进程后孙进程被组杀或清扫收尾、禁用破坏组治理的 namespace 形态。详见提案 §3.4。
+   - **失败关闭**：围栏启动失败即命令拒绝执行；降级开关默认关。
+   - **预授权清单**：常见工具链缓存目录随 M1 提供开箱预授权（可配置关闭；工作区本地配置承载、按工作区粒度）。
+   - **围栏落点**：命令执行的 OS 层入口（`OsProcess::exec` 实现内），非 spawn 工厂函数层——工厂同时服务围栏外 spawn 面（MCP stdio 子进程、插件宿主拉起的 git/插件进程、凭据 CLI，均如实披露为已知旁路，是否收编另立裁决）。
+4. **被否决备选**：
+   - 策略层继续扩表（文本审查收窄）：覆盖天花板已被竞品对照证明，仅保留为 M0 止损退路。
+   - 给引擎进程整体套沙箱：引擎自身需读写配置、凭据、会话日志——沙箱只能施加在 spawn 边界。
+   - 命令文本 AST 解析：竞品已验证不可行方向（不信任静态分析，只信任内核）。
+5. **影响范围**：OS spawn 收口层的执行选项结构扩展（围栏策略输入位）；Bash/PowerShell/`!` 命令三条执行面统一接入；交互终端（PTY）明确不入栏（用户直接驱动的面，成为已知旁路，产品面如实披露）；`permission` 域审批卡复用；doctor 预检项（M2，doctor-cli 域另行登记）。实施批次与止损门见 [execution-environment-ROADMAP.md](execution-environment-ROADMAP.md) O6。
+
+**跨域登记注记**：glossary E3「命令围栏」声称出现于 approval 域与 doctor——两域尚无对应条目（M1 接线审批卡升级申请面、M2 doctor 预检项落地时各自补登记，glossary 措辞届时同步收敛）；M0 范围不涉及两域文档变更。
+
+### ADR-002 M1 产品化机制（2026-12-12）
+
+1. **编号与日期**：ADR-002 · 2026-12-12（对应 SDR-001 的 M1 批次；机制补充，不改裁决语义）。
+2. **背景与动机**：M0 交付了暗桩机制（环境变量旗标 + Bash 前台）。M1 把围栏变成产品：升级申请动线（拒绝不能只失败）、三条剩余命令面的接线（后台 Bash、PowerShell、`!` 命令）、预授权清单（构建工作流不首轮失败）、审计（auto 越界留痕）。现状事实：`approval.decide` 的 grant 管线（`grant_dir` + session/persist scope → `apply_grant`）已存在且被文件工具越界 Ask 复用（`rust/crates/mirri-server/src/rpc.rs:1009-1023`）——围栏拒绝信号接入同一条管线，零新建审批通道。
+3. **决策（机制形态）**：
+   - **拒绝信号与升级申请**：围栏拒绝的命令以工具失败返回，结果尾部附结构化标记段（`[command-fence]` 条件式提示——**不**断言该失败就是围栏拒绝：fenced 会话的普通失败是常态，断言式文案会驱动模型对每个红测试申请授权；标记指路 `RequestDirectoryGrant`）。模型读标记后以**专用工具** `RequestDirectoryGrant { path, justification }` 申请放行（目录粒度、必须带理由，对齐升级协议 §3.3）；该工具的策略链位在模式放行之前（结构性 Ask，`grant_dir` = 申请目录），复用既有审批卡与 wire 回放（`permission.record_approval_result`）。**auto 模式下的工具可达性**（实施勘误，2026-12-12）：原文"auto 模式下工具不注册"改为**注册恒定 + 策略层 auto 拒绝**——工具注册是静态集合无运行时模式过滤，auto 下该工具的策略返回 Deny 并附通道关闭说明（先例形态：`AutoModeAskUserQuestionDenyPolicy`）；效果等价（auto 无审批卡弹出）。**遥测发射落点**：工具层无遥测句柄，auto 越界遥测由 turn_flow 层（全部 `telemetry.track` 的所在层）从执行上下文的 bypass 信号统一发射。
+   - **后台 Bash / PowerShell / `!` 命令接线**：三条路径的 `ExecOptions.fence` 从常 `None` 改为与前台同一策略决策（`BashTool::command_fence()` 的模式矩阵 + 工作区根派生；PowerShell 与 `!` 共用同一决策函数——策略归 BashTool 侧的围栏输入持有者，三面一致）。后台转前台形态不重 spawn（ADR-4 继承 M0 语义）。`!` 命令拒绝动线按提案 §3.3a：失败 + 拒绝原因 + 引导既有附加目录入口，无模型参与。
+   - **预授权清单**：`[command-fence] preauthorized_dirs = [...]` 配置（mirri home `config.toml`，全局粒度——M0 评审裁定清单只影响 yolo/manual 首轮拦截，与工作区信任无关，全局够用；首批默认值：`~/.m2`、`~/.gradle`、`~/.sdkman`、`~/.npm`、`~/.cache`、`~/.cargo`、`~/Library/Caches`；`default = true` 可整体关闭）。解析时机：围栏决策函数内读取，`~` 展开规则复用 `BashExecutionDirectoryAskPolicy` 的 `expand_home_rooted` 语义。清单条目在决策时并入 `allow_roots`（与附加目录同权重，无需独立管线）。
+   - **auto 越界遥测**：auto 模式下围栏决策为"放行"时，发射一次遥测事件（`command_fence_auto_bypass { roots_len, command_hash }`——命令文本哈希而非原文，避免遥测面泄命令内容）。事件落在既有 telemetry 通道。
+   - **默认开启**：M1 交付时围栏默认仍暗（`MIRRI_COMMAND_FENCE` 不设则关），**配置项** `[command-fence] enabled = true/false`（默认 `false`）作为运行时开关，env 旗标优先级高于配置（env 是开发者逃生门，配置是用户面）。默认翻转（false→true）不属 M1——观察期后另行裁决。
+   - **M0 偏差处理**：M0 的 `CommandFenceInputs` 私有于 BashTool；M1 三面共用决策，将其提升为 `crate::tools::fence_policy` 模块（`CommandFencePolicy::resolve(mode, workspace, config) -> Option<CommandFence>`），BashTool/PowerShell/`!` 都调它。
+4. **被否决备选**：
+   - 拒绝信号直接自动触发审批卡（不经过模型）：被否决——模型可能自行改写命令（界内替代方案）解决，无需打扰用户；申请是模型决策不是引擎决策。
+   - 预授权清单挂工作区 local.toml：被否决——清单与信任无关（M0 评审 L3 已定），全局配置简单且够用。
+   - 拒绝标记做成结构化 JSON 字段：被否决——工具失败结果面是文本，结构化标记段（可 grep 的定界文本）够用且不破坏 M0 的可观测语义。
+   - M1 即默认开启：被否决——先用配置项过观察期（代价是 M1 用户仍需手动开；诚实呈现优于静默翻转契约）。
+5. **影响范围**：本 ADR 的机制落点——`mirri-core`（`RequestDirectoryGrant` 新工具 + fence_policy 模块提升 + 三面接线 + 预授权配置解析）、`mirri-os`（无——机制已完备）、approval 域（审批卡复用，升级申请面的域内登记随 M1 落地补）、telemetry（一个新事件）。实施排期与验收跟踪归 [execution-environment-ROADMAP.md](execution-environment-ROADMAP.md) O6（M1 行）。

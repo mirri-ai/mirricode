@@ -356,7 +356,15 @@ export type TurnBlock =
   | { kind: 'tool'; tool: ToolCall }
   | { kind: 'cron'; text: string; cron: CronTurnData }
   | { kind: 'notification'; text: string; notification: NotificationTurnData }
-  | { kind: 'userSteer'; text: string; attachments: TurnAttachment[]; createdAt: string; id: string };
+  | { kind: 'userSteer'; text: string; attachments: TurnAttachment[]; createdAt: string; id: string }
+  /** A step boundary in a member's flattened narrative (the member panel's
+   *  journal path, ADR-009: one instruction → one report with the turn
+   *  structure folded away). It renders NOTHING itself — the render plan
+   *  flushes the current tool stack at it, so each engine step's tool batch
+   *  groups into its own stack instead of one run-long mega-stack. The main
+   *  transcript never emits this variant (its turn structure already groups
+   *  per step through the message grouping in messagesToTurns). */
+  | { kind: 'stepBoundary' };
 
 /** One attachment on a user turn: an uploaded file, image or video. Images
     and pasted media carry no name; the chip falls back to a generic label.
