@@ -30,7 +30,7 @@ const liveTime = computed(() =>
 const emit = defineEmits<{
   openMedia: [media: ToolMedia];
   openFile: [target: FilePreviewRequest];
-  openToolDiff: [id: string];
+  openToolDiff: [tool: ToolCall];
   /** B7 W6 — the running Bash call asked to move to the background
    *  (task.detach by tool call id; handled in App.vue). */
   detach: [toolCallId: string];

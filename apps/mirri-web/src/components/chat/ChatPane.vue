@@ -3,12 +3,10 @@
 import { computed, inject, nextTick, onMounted, onUnmounted, provide, ref, watch } from 'vue';
 import type { Ref } from 'vue';
 import { useI18n } from 'vue-i18n';
-import type { ChatTurn, ApprovalBlock, FilePreviewRequest, ToolMedia, QueuedPromptView, TurnAttachment } from '../../types';
+import type { ChatTurn, ApprovalBlock, FilePreviewRequest, ToolCall, ToolMedia, QueuedPromptView, TurnAttachment } from '../../types';
 import type { AppModel, TurnUsage } from '../../api/types';
-import ToolCall from './ToolCall.vue';
-import ToolGroup from './ToolGroup.vue';
 import Markdown from './Markdown.vue';
-import ThinkingBlock from './ThinkingBlock.vue';
+import BlockStream from './BlockStream.vue';
 import ActivityNotice from './ActivityNotice.vue';
 import CronNotice from './CronNotice.vue';
 import NotificationNotice from './NotificationNotice.vue';
@@ -34,11 +32,11 @@ import {
   forkAnchorOf,
   formatDuration,
   formatTokens,
-  renderBlockKey,
   turnBlocks,
   turnFinalText,
   turnToMarkdown,
   userSteersOf,
+  type AssistantRenderBlock,
   type AssistantTurnRenderPlan,
 } from '../chatTurnRendering';
 
@@ -315,10 +313,10 @@ watch(
   { immediate: true },
 );
 onUnmounted(() => { if (runningTimer) clearInterval(runningTimer); });
-// Known boundary: the tool card's third consumer (MemberFocus, in the
-// supervision panel) mounts OUTSIDE this subtree, so it injects no tick and
-// falls back to the frozen `timing` — safe. Covering it would mean lifting
-// this provide up to App.vue.
+// Known boundary: a member log (MemberWorklog, on the agent surface) mounts
+// OUTSIDE this subtree, so it injects no tick and its tool cards fall back to
+// the frozen `timing` — safe. Covering it would mean lifting this provide up
+// to ConversationPane, which every surface instance shares.
 // Readonly at the consume side: a tool card only reads the clock, so the
 // provided type narrows consumers instead of exposing a writable ref.
 provide<Readonly<Ref<number>>>('runningToolTick', runningTick);
@@ -396,14 +394,16 @@ const emit = defineEmits<{
   openThinking: [target: { turnId: string; blockIndex: number }];
   /** Show a compaction divider's summary text in the right-side panel. */
   openCompaction: [target: { turnId: string }];
-  /** Show a subagent's live detail in the right-side panel (keyed by the
-   *  spawning `Agent` tool-call id). */
-  openAgent: [toolCallId: string, memberId?: string];
+  /** Ask the host to open (or focus) the agent surface of a delegation batch,
+   *  keyed by the spawning `Agent` tool-call id; `memberId` focuses one member. */
+  openSurface: [batchKey: string, memberId?: string];
   /** B7 W6 — move a running Bash tool call to the background (task.detach
    *  by tool call id; App.vue owns the RPC + ack stamping). */
   detach: [toolCallId: string];
-  /** Show an Edit/Write tool call's diff in the right-side panel. */
-  openToolDiff: [id: string];
+  /** Show a tool call's diff in the right-side panel. Payload is the tool
+   *  ENTITY, not its id: the panel never resolves it against a transcript
+   *  (a member's cards are not in the main one). */
+  openToolDiff: [tool: ToolCall];
   /** Edit + resend the last user message (parent undoes, then refills composer). */
   editMessage: [payload: { text: string; attachments?: TurnAttachment[] }];
   /** Fork the conversation at a completed turn's end (fork-at-turn): anchored
@@ -737,7 +737,10 @@ function onAttachmentClick(att: TurnAttachment): void {
   });
 }
 
-function isStreamingRenderBlock(turn: ChatTurn, block: { sourceIndex: number }): boolean {
+function isStreamingRenderBlock(turn: ChatTurn, block: AssistantRenderBlock): boolean {
+  // A tool stack carries no source index of its own — it never carries the
+  // terminal block either (its tools each do), so it reads as settled.
+  if (block.kind === 'tool-stack') return false;
   if (turn.id !== streamingTurnId.value) return false;
   return block.sourceIndex === turnBlocks(turn).length - 1;
 }
@@ -954,29 +957,27 @@ function turnUsageFor(turn: ChatTurn): TurnUsage | undefined {
           <Icon v-if="!turnPlan(ti)?.streaming" :name="turnPlan(ti)?.folded ? 'chevron-down' : 'chevron-up'" size="sm" />
         </button>
         <template v-if="turnPlan(ti)?.renderBlocks">
-          <template v-for="(blk, bi) in assistantRenderBlocks(turn)" :key="renderBlockKey(blk, bi)">
-            <ThinkingBlock v-if="blk.kind === 'thinking'" :text="blk.thinking" mobile :streaming="isStreamingRenderBlock(turn, blk)" :duration-ms="turn.durationMs" @open="emit('openThinking', { turnId: turn.id, blockIndex: blk.sourceIndex })" />
-            <div v-else-if="blk.kind === 'text' && blk.text" class="msg"><Markdown :text="blk.text" :streaming="isStreamingRenderBlock(turn, blk)" :open-file="(target) => emit('openFile', target)" /></div>
-            <ToolGroup
-              v-else-if="blk.kind === 'tool-stack'"
-              :tools="blk.tools"
-              mobile
-              :tool-diff-panel="toolDiffPanel"
-              @open-media="emit('openMedia', $event)"
-              @open-file="emit('openFile', $event)"
-              @open-tool-diff="emit('openToolDiff', $event)"
-              @open-agent="(id: string, mid?: string) => emit('openAgent', id, mid)"
-              @detach="emit('detach', $event)"
-            />
-            <ToolCall v-else-if="blk.kind === 'tool'" :tool="blk.tool" mobile :tool-diff-panel="toolDiffPanel" @open-media="emit('openMedia', $event)" @open-file="emit('openFile', $event)" @open-tool-diff="emit('openToolDiff', $event)" @open-agent="(id: string, mid?: string) => emit('openAgent', id, mid)" @detach="emit('detach', $event)" />
-            <!-- A background-task notice steered into the running turn (mid-turn
-                 steer) — same card as the standalone notification turn, rendered
-                 inline where it landed so the turn stays whole. -->
-            <NotificationNotice v-else-if="blk.kind === 'notification'" :text="blk.text" :notification="blk.notification" />
-            <!-- A user message steered into the running turn (ADR-010) — a full
-                 right-aligned user bubble inside the turn's block chain. -->
-            <UserSteerBubble v-else-if="blk.kind === 'userSteer'" :text="blk.text" :attachments="blk.attachments" :created-at="blk.createdAt" @activate-attachment="onAttachmentClick" />
-          </template>
+          <!-- The block chain renders through the shared BlockStream (the same
+               component a member's narrative uses) — one render point, no UI
+               drift. The steer attachment click routes back to
+               onAttachmentClick: media → viewer, inert files → whitelist. -->
+          <BlockStream
+            :blocks="assistantRenderBlocks(turn)"
+            :is-streaming="(blk) => isStreamingRenderBlock(turn, blk)"
+            :thinking-duration-ms="turn.durationMs"
+            :mobile="true"
+            :tool-diff-panel="toolDiffPanel"
+            open-file-enabled
+            open-surface-enabled
+            detach-enabled
+            @open-thinking="(sourceIndex) => emit('openThinking', { turnId: turn.id, blockIndex: sourceIndex })"
+            @open-file="emit('openFile', $event)"
+            @open-media="emit('openMedia', $event)"
+            @activate-attachment="onAttachmentClick"
+            @open-tool-diff="emit('openToolDiff', $event)"
+            @open-surface="(id: string, mid?: string) => emit('openSurface', id, mid)"
+            @detach="emit('detach', $event)"
+          />
         </template>
         <!-- Steered user bubbles render OUTSIDE the fold (ADR-010: the steer
              must stay visible when the run collapses) — in folded state only,
@@ -1466,16 +1467,22 @@ function turnUsageFor(turn: ChatTurn): TurnUsage | undefined {
     margin: -4px -6px;
   }
 }
-.a-msg .msg {
+/* ChatPane owns block spacing; child components own only their internal
+   layout. BlockStream renders a fragment, so its roots are still DIRECT
+   children of `.a-msg` — `:deep()` reaches through the component boundary
+   without changing the combinator. These two blocks deliberately differ:
+   the text rule is a DESCENDANT selector (it must also style the folded
+   run's final-text sibling), the spacing rules are CHILD selectors (only
+   the streamed chain gets block gaps and the first-child reset). */
+.a-msg :deep(.msg) {
   font-size: var(--ui-font-size);
   line-height: 1.6;
   color: var(--color-text);
   font-weight: 500;
 }
-.a-msg .msg :deep(p) { margin: 0; }
-.a-msg .msg :deep(p + p) { margin-top: 8px; }
-/* ChatPane owns block spacing; child components own only their internal layout. */
-.a-msg > .msg,
+.a-msg :deep(.msg p) { margin: 0; }
+.a-msg :deep(.msg p + p) { margin-top: 8px; }
+.a-msg > :deep(.msg),
 .a-msg > :deep(.think),
 .a-msg > :deep(.tool-group),
 .a-msg > :deep(.agent-card),
@@ -1485,7 +1492,7 @@ function turnUsageFor(turn: ChatTurn): TurnUsage | undefined {
 .a-msg > :deep(.media-tool) {
   margin-top: var(--chat-block-gap);
 }
-.a-msg > .msg:first-child,
+.a-msg > :deep(.msg:first-child),
 .a-msg > :deep(.think:first-child),
 .a-msg > :deep(.tool-group:first-child),
 .a-msg > :deep(.agent-card:first-child),
@@ -1511,14 +1518,14 @@ function turnUsageFor(turn: ChatTurn): TurnUsage | undefined {
   /* markstream's content-visibility:auto implies paint containment, which can
      clip a table that breaks out of the normal Markdown width. Disable it only
      for renderers that actually contain a table. Keep contain:layout intact. */
-  .a-msg .msg :deep(.markstream-vue.markdown-renderer:has(.table-node-wrapper)) {
+  .a-msg :deep(.msg .markstream-vue.markdown-renderer:has(.table-node-wrapper)) {
     content-visibility: visible;
   }
 
   /* Let a table grow naturally beyond the reading column, centred within the
      conversation pane. The first-stage overflow-x:auto continues to handle
      content wider than this wrapper. */
-  .a-msg .msg :deep(.table-node-wrapper) {
+  .a-msg :deep(.msg .table-node-wrapper) {
     position: relative;
     left: 50%;
     width: max-content;
@@ -1619,7 +1626,7 @@ function turnUsageFor(turn: ChatTurn): TurnUsage | undefined {
     max-width: 100%;
   }
   .u-bub .u-text,
-  .a-msg .msg {
+  .a-msg :deep(.msg) {
     font-size: var(--ui-font-size-xl);
   }
   .a-msg :deep(.md),

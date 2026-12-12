@@ -30,7 +30,7 @@ const liveTime = computed(() =>
 const emit = defineEmits<{
   openMedia: [media: ToolMedia];
   openFile: [target: FilePreviewRequest];
-  openToolDiff: [id: string];
+  openToolDiff: [tool: ToolCall];
 }>();
 
 const status = computed<'running' | 'ok' | 'error'>(() => props.tool.status as 'running' | 'ok' | 'error');
@@ -77,7 +77,7 @@ function toggle(): void {
       if (target) emit('openFile', target);
       return;
     }
-    emit('openToolDiff', props.tool.id);
+    emit('openToolDiff', props.tool);
     return;
   }
   if (hasOutput.value) open.value = !open.value;

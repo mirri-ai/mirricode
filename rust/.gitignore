@@ -1,4 +1,10 @@
 /target
+# Crate-local test scratch dirs (the fence tests create "outside" fixtures
+# under <crate>/target because the OS temp tree is an unconditional fence
+# allow root).
+**/target/test-fence-outside/
+**/target/test-fence-outside-tool/
+**/target/test-env-remove-fence/
 **/*.proptest-regressions
 # Per-crate test homes (engines like the ACP handler cold-start against a
 # `.mirri/` inside the crate during tests, writing v3_sessions and

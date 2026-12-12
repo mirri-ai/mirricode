@@ -62,6 +62,7 @@ use crate::tool::{AccessKind, AccessOperation, ToolAccess, ToolResult};
 use crate::tool_result_truncation::ToolResultTruncator;
 use crate::tools::net_class::{self, NetClass};
 use crate::turn_flow::activity::ActivityTracker;
+use crate::turn_flow::command_fence_telemetry;
 use crate::turn_flow::dedup::ToolCallDeduplicator;
 use crate::turn_flow::injection::InjectionManager;
 use crate::turn_flow::steering::{BufferedSteer, SteerBuffer};
@@ -552,6 +553,10 @@ pub struct TurnFlowHooks {
     /// turn (TS `stopHookContinuationUsed` parity). The guard lives on the
     /// hooks instance because a fresh `TurnFlowHooks` is built per turn.
     stop_hook_continuation_used: Arc<AtomicBool>,
+    /// The command fence's allow-root count, or `None` while the gate is
+    /// closed — what an auto-mode command run's bypass marker is completed
+    /// with before the telemetry event fires (P-006 M1).
+    command_fence_roots: Option<usize>,
 }
 
 /// Parameter object for `new` — one argument instead of 16.
@@ -572,6 +577,11 @@ pub struct TurnFlowHooksParts {
     pub event_bus: Option<Arc<EventBus>>,
     pub activity: Arc<ActivityTracker>,
     pub wait_registry: Option<Arc<crate::turn_flow::WaitRegistry>>,
+    /// The command fence's allow-root count for this session, or `None`
+    /// while the fence gate is closed (P-006 M1). The turn flow reads it
+    /// once per turn; the finalize hook uses it to complete an auto-mode
+    /// command run's bypass marker before emitting the telemetry event.
+    pub command_fence_roots: Option<usize>,
 }
 
 impl TurnFlowHooks {
@@ -581,7 +591,7 @@ impl TurnFlowHooks {
     /// The `permission_manager` and `goal_manager` are optional — when
     /// `None`, the corresponding hooks use trait defaults.
     pub fn new(inputs: TurnFlowHooksParts) -> Self {
-        let TurnFlowHooksParts { memory, compaction, steer_buffer, deduper, injection, config, llm, permission_manager, goal_manager, telemetry, reverse_rpc_callback, tool_result_truncator, task_manager, event_bus, activity, wait_registry } = inputs;
+        let TurnFlowHooksParts { memory, compaction, steer_buffer, deduper, injection, config, llm, permission_manager, goal_manager, telemetry, reverse_rpc_callback, tool_result_truncator, task_manager, event_bus, activity, wait_registry, command_fence_roots } = inputs;
         Self {
             memory,
             compaction,
@@ -608,6 +618,7 @@ impl TurnFlowHooks {
             event_bus,
             activity,
             stop_hook_continuation_used: Arc::new(AtomicBool::new(false)),
+            command_fence_roots,
         }
     }
 }
@@ -2404,7 +2415,7 @@ impl LoopHooks for TurnFlowHooks {
         // Activity fold: the tool call's execution window closed (paired
         // with the `prepare_tool_execution` recording, whatever the result).
         self.activity.on_tool_call_end(&ctx.tool_call_id);
-        // Do the work synchronously — the dedup lock is a std::sync::Mutex
+                // Do the work synchronously — the dedup lock is a std::sync::Mutex
         // which doesn't need an async context, and ctx.result is borrowed
         // so it can't be moved into a 'static async block.
 
@@ -2426,6 +2437,25 @@ impl LoopHooks for TurnFlowHooks {
         let mut dedup = self.deduper.lock().unwrap_or_else(|e| e.into_inner());
         dedup.finalize_result(&ctx.tool_call_id, ctx.result);
         drop(dedup);
+
+        // P-006 M1: an auto-mode command run admitted unconfined rides the
+        // result's note as a shorthand marker (the tool holds no telemetry
+        // handle). Complete it with the session's allow-root count, emit
+        // the decision event, and strip the marker — the note never
+        // outlives this hook, so nothing downstream sees the bookkeeping.
+        match self.command_fence_roots {
+            Some(roots_len) => {
+                if let Some(decision) =
+                    command_fence_telemetry::AutoBypass::complete_with(roots_len, ctx.result)
+                    && let Some(ref telemetry) = self.telemetry
+                {
+                    telemetry.track(command_fence_telemetry::event(decision));
+                }
+            }
+            // A dark fence has no bypass to report, but a stray marker never
+            // reaches the persisted context.
+            None => command_fence_telemetry::strip(ctx.result),
+        }
 
         // Emit ToolCall telemetry event with duration and success flag.
         if let Some(ref telemetry) = self.telemetry {
@@ -2779,6 +2809,31 @@ pub(crate) fn format_background_task_reminder(tasks: &[AgentTask]) -> String {
     text.trim_end().to_string()
 }
 
+/// The no-step LLM double: these tests never drive a model call.
+#[cfg(test)]
+pub(crate) struct NoStepLlm;
+
+#[cfg(test)]
+impl crate::llm::Llm for NoStepLlm {
+    fn system_prompt(&self) -> &str {
+        ""
+    }
+    fn model_name(&self) -> &str {
+        "no-step"
+    }
+    fn capability(&self) -> &crate::llm::ModelCapability {
+        static CAPABILITY: std::sync::LazyLock<crate::llm::ModelCapability> =
+            std::sync::LazyLock::new(crate::llm::ModelCapability::default);
+        &CAPABILITY
+    }
+    fn chat(
+        &self,
+        _params: crate::llm::LlmChatParams,
+    ) -> EngineResult<crate::llm::LlmEventStream> {
+        unreachable!("no model step runs in these tests")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2786,9 +2841,135 @@ mod tests {
     use crate::permission::{
         PermissionManager, PermissionMode, PermissionPolicyContext, PermissionPolicyResult,
     };
+    
     use crate::task::TaskKind;
     use crate::tool::ToolInputDisplay;
     use std::collections::HashSet;
+
+    /// A bare flow with only the telemetry service and a fence root count —
+    /// the finalize hook's auto-bypass seam needs nothing else.
+    fn flow_with_telemetry(
+        telemetry: crate::telemetry::TelemetryService,
+        roots_len: Option<usize>,
+    ) -> (TurnFlowHooks, Arc<crate::telemetry::CollectingSink>) {
+        let sink = Arc::new(crate::telemetry::CollectingSink::new());
+        telemetry.add_sink(Arc::clone(&sink) as Arc<dyn crate::telemetry::TelemetrySink>);
+        let compaction = Arc::new(std::sync::Mutex::new(
+            crate::compaction::FullCompaction::new(crate::compaction::CompactionStrategy::default()),
+        ));
+        let hooks = TurnFlowHooks::new(TurnFlowHooksParts {
+            memory: Arc::new(std::sync::Mutex::new(
+                crate::context_memory::ContextMemory::new(),
+            )),
+            compaction: Arc::clone(&compaction),
+            steer_buffer: Arc::new(std::sync::Mutex::new(crate::turn_flow::SteerBuffer::new())),
+            deduper: Arc::new(std::sync::Mutex::new(
+                crate::turn_flow::ToolCallDeduplicator::new(),
+            )),
+            injection: Arc::new(crate::turn_flow::injection::InjectionManager::new()),
+            config: TurnFlowHooksConfig::default(),
+            llm: Arc::new(NoStepLlm),
+            permission_manager: None,
+            goal_manager: None,
+            telemetry: Some(telemetry),
+            reverse_rpc_callback: None,
+            tool_result_truncator: None,
+            task_manager: None,
+            event_bus: None,
+            activity: Arc::new(ActivityTracker::new(compaction)),
+            wait_registry: None,
+            command_fence_roots: roots_len,
+        });
+        (hooks, sink)
+    }
+
+    /// Given an executing command result carrying the auto-bypass marker and
+    /// a flow whose fence root count is known, when the finalize hook runs,
+    /// then exactly one `CommandFenceAutoBypass` event lands with the digest
+    /// and the root count — and the marker is stripped from the note the
+    /// context will persist.
+    #[tokio::test]
+    async fn should_emit_one_auto_bypass_event_and_strip_the_marker_when_finalizing() {
+        // Given
+        let telemetry = crate::telemetry::TelemetryService::new_enabled();
+        let (hooks, sink) = flow_with_telemetry(telemetry, Some(9));
+        let hash = crate::turn_flow::command_fence_telemetry::command_hash("cargo build");
+        let mut result = ToolResult::success("ok".to_string());
+        result.note =
+            Some(crate::turn_flow::command_fence_telemetry::auto_bypass_note_suffix(hash));
+        let args = serde_json::json!({ "command": "cargo build" });
+        let cancel = CancelToken::new();
+
+        // When
+        hooks
+            .finalize_tool_result(crate::hooks::FinalizeToolContext {
+                turn_id: "turn-bypass".into(),
+                step: 1,
+                tool_call_id: "call-bypass".into(),
+                tool_name: "Bash".into(),
+                args: &args,
+                result: &mut result,
+                cancel,
+            })
+            .await
+            .expect("finalize");
+
+        // Then
+        let bypasses: Vec<_> = sink
+            .snapshot()
+            .into_iter()
+            .filter(|(event, _)| matches!(event, TelemetryEvent::CommandFenceAutoBypass { .. }))
+            .collect();
+        assert_eq!(bypasses.len(), 1, "exactly one event per run");
+        assert!(matches!(
+            &bypasses[0].0,
+            TelemetryEvent::CommandFenceAutoBypass { roots_len: 9, command_hash } if *command_hash == hash
+        ));
+        assert_eq!(result.note, None, "the marker never reaches the context");
+    }
+
+    /// Given a flow whose fence gate is closed (`None` root count), when a
+    /// result that somehow carries the marker is finalized, then no event
+    /// fires and the marker is still stripped — a dark fence reports
+    /// nothing, and bookkeeping never persists.
+    #[tokio::test]
+    async fn should_emit_no_auto_bypass_event_when_the_gate_is_closed() {
+        // Given
+        let telemetry = crate::telemetry::TelemetryService::new_enabled();
+        let (hooks, sink) = flow_with_telemetry(telemetry, None);
+        let mut result = ToolResult::success("ok".to_string());
+        result.note = Some(
+            crate::turn_flow::command_fence_telemetry::auto_bypass_note_suffix(
+                crate::turn_flow::command_fence_telemetry::command_hash("ls"),
+            ),
+        );
+        let args = serde_json::json!({ "command": "ls" });
+        let cancel = CancelToken::new();
+
+        // When
+        hooks
+            .finalize_tool_result(crate::hooks::FinalizeToolContext {
+                turn_id: "turn-dark".into(),
+                step: 1,
+                tool_call_id: "call-dark".into(),
+                tool_name: "Bash".into(),
+                args: &args,
+                result: &mut result,
+                cancel,
+            })
+            .await
+            .expect("finalize");
+
+        // Then
+        assert!(
+            !sink
+                .snapshot()
+                .iter()
+                .any(|(event, _)| matches!(event, TelemetryEvent::CommandFenceAutoBypass { .. })),
+            "a closed gate must not report a bypass"
+        );
+        assert_eq!(result.note, None);
+    }
 
     /// Given a Read tool call on `.env`, when the permission policy chain is
     /// evaluated, then the `SensitiveFileAccessAskPolicy` (policy #13 in the
@@ -2995,6 +3176,7 @@ mod tests {
         event_bus: None,
         activity: Arc::new(ActivityTracker::new(compaction)),
         wait_registry: None,
+        command_fence_roots: None,
     });
 
         // When a FetchURL call targets a private-network address (the IP
@@ -3065,6 +3247,7 @@ mod tests {
         event_bus: None,
         activity: Arc::new(ActivityTracker::new(compaction)),
         wait_registry: None,
+        command_fence_roots: None,
     });
         let args = serde_json::json!({});
         let display = ToolInputDisplay::Generic {
@@ -3157,6 +3340,7 @@ mod tests {
         event_bus: None,
         activity: Arc::new(ActivityTracker::new(compaction)),
         wait_registry: None,
+        command_fence_roots: None,
     });
         let args = serde_json::json!({ "command": "ls" });
         let display = ToolInputDisplay::Generic {
@@ -3245,6 +3429,7 @@ mod tests {
         event_bus: None,
         activity: Arc::new(ActivityTracker::new(compaction)),
         wait_registry: None,
+        command_fence_roots: None,
     });
         let args = serde_json::json!({ "command": "ls" });
         let display = ToolInputDisplay::Generic {
@@ -3350,6 +3535,7 @@ mod tests {
         event_bus: None,
         activity: Arc::new(ActivityTracker::new(compaction)),
         wait_registry: None,
+        command_fence_roots: None,
     });
         let args = serde_json::json!({ "command": "npm publish" });
         let display = ToolInputDisplay::Generic {
@@ -3464,6 +3650,7 @@ mod tests {
         event_bus: None,
         activity: Arc::new(ActivityTracker::new(compaction)),
         wait_registry: None,
+        command_fence_roots: None,
     });
         let args = serde_json::json!({ "cron": "0 9 * * *", "prompt": "p" });
         let display = ToolInputDisplay::Generic {
@@ -3568,6 +3755,7 @@ mod tests {
         event_bus: None,
         activity: Arc::clone(&activity),
         wait_registry: Some(Arc::clone(&wait_registry)),
+        command_fence_roots: None,
     });
         let args = serde_json::json!({ "command": "npm publish" });
         let display = ToolInputDisplay::Generic {
@@ -3746,6 +3934,7 @@ mod tests {
         event_bus: None,
         activity: Arc::new(ActivityTracker::new(compaction)),
         wait_registry: None,
+        command_fence_roots: None,
     })
     }
 
@@ -3945,6 +4134,7 @@ mod tests {
         event_bus: None,
         activity: Arc::new(crate::turn_flow::activity::ActivityTracker::new(Arc::new( std::sync::Mutex::new(crate::compaction::FullCompaction::new( crate::compaction::CompactionStrategy::default(), )), ))),
         wait_registry: None,
+        command_fence_roots: None,
     });
         let args = serde_json::json!({ "command": "ls" });
         let display = ToolInputDisplay::Generic {
@@ -4257,6 +4447,233 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    // RequestDirectoryGrant: the upgrade application rides the approval gate
+    // -----------------------------------------------------------------------
+
+    /// Build a hook flow whose permission manager is `mode`, whose approval
+    /// gate is the session kernel's, and whose reverse-RPC slot is a ledger
+    /// of issued asks (the harness shape the readonly tests use).
+    fn grant_application_harness(
+        mode: PermissionMode,
+        kernel: Option<Arc<crate::session::interaction::InteractionKernel>>,
+        issued_asks: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    ) -> (TurnFlowHooks, Arc<PermissionManager>) {
+        use crate::llm::{Llm, LlmChatParams, LlmEventStream, ModelCapability};
+
+        struct StubLlm {
+            capability: ModelCapability,
+        }
+        impl Llm for StubLlm {
+            fn system_prompt(&self) -> &str {
+                ""
+            }
+            fn model_name(&self) -> &str {
+                "stub"
+            }
+            fn capability(&self) -> &ModelCapability {
+                &self.capability
+            }
+            fn chat(&self, _params: LlmChatParams) -> EngineResult<LlmEventStream> {
+                unreachable!("no step runs in this test")
+            }
+        }
+
+        let pm = Arc::new(PermissionManager::new(mode, Vec::new()));
+        let memory = Arc::new(std::sync::Mutex::new(
+            crate::context_memory::ContextMemory::new(),
+        ));
+        let compaction = Arc::new(std::sync::Mutex::new(
+            crate::compaction::FullCompaction::new(crate::compaction::CompactionStrategy::default()),
+        ));
+        let reverse_rpc: Arc<dyn crate::reverse_rpc::ReverseRpcCallback> = {
+            struct AskLedger(Arc<std::sync::Mutex<Vec<serde_json::Value>>>);
+            #[async_trait::async_trait]
+            impl crate::reverse_rpc::ReverseRpcCallback for AskLedger {
+                async fn call(
+                    &self,
+                    _method: &str,
+                    params: serde_json::Value,
+                ) -> Result<serde_json::Value, String> {
+                    self.0
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(params);
+                    Err("no client in the test".to_string())
+                }
+            }
+            Arc::new(AskLedger(issued_asks))
+        };
+        let hooks = TurnFlowHooks::new(TurnFlowHooksParts {
+            memory,
+            compaction: Arc::clone(&compaction),
+            steer_buffer: Arc::new(std::sync::Mutex::new(crate::turn_flow::SteerBuffer::new())),
+            deduper: Arc::new(std::sync::Mutex::new(
+                crate::turn_flow::ToolCallDeduplicator::new(),
+            )),
+            injection: Arc::new(crate::turn_flow::injection::InjectionManager::new()),
+            config: TurnFlowHooksConfig {
+                permission_manager: Some(Arc::clone(&pm)),
+                interaction_kernel: kernel,
+                ..TurnFlowHooksConfig::default()
+            },
+            llm: Arc::new(StubLlm {
+                capability: ModelCapability::default(),
+            }),
+            permission_manager: Some(Arc::clone(&pm)),
+            goal_manager: None,
+            telemetry: None,
+            reverse_rpc_callback: Some(reverse_rpc),
+            tool_result_truncator: None,
+            task_manager: None,
+            event_bus: None,
+            activity: Arc::new(ActivityTracker::new(compaction)),
+            wait_registry: None,
+            command_fence_roots: None,
+        });
+        (hooks, pm)
+    }
+
+    /// Build the authorize context for one RequestDirectoryGrant call.
+    fn grant_application_ctx<'a>(
+        args: &'a serde_json::Value,
+        display: &'a ToolInputDisplay,
+        cancel: &'a CancelToken,
+    ) -> crate::hooks::AuthorizeToolContext<'a> {
+        crate::hooks::AuthorizeToolContext {
+            turn_id: "turn-grant".into(),
+            step: 1,
+            tool_call_id: "call-grant".into(),
+            tool_name: "RequestDirectoryGrant".into(),
+            tool_readonly: false,
+            args,
+            approval_rule: "RequestDirectoryGrant",
+            display,
+            cancel: cancel.clone(),
+        }
+    }
+
+    /// Given a manual-mode session with the kernel wired, when the model
+    /// applies for a directory, then the application is registered on the
+    /// session's approval gate with the directory as the grant target — the
+    /// same `approval.listPending` / `approval.decide` pipeline the other
+    /// grant asks use (the wire request id comes from the gate).
+    #[tokio::test]
+    async fn should_register_the_grant_application_on_the_approval_gate() {
+        let kernel = Arc::new(crate::session::interaction::InteractionKernel::new(
+            Arc::new(crate::session::gates::ApprovalGate::new(false)),
+            Arc::new(crate::session::gates::QuestionGate::new()),
+        ));
+        let issued = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (hooks, _pm) =
+            grant_application_harness(PermissionMode::Manual, Some(Arc::clone(&kernel)), Arc::clone(&issued));
+        let dir = tempfile::tempdir().unwrap();
+        let canonical = dir.path().canonicalize().unwrap();
+        let args = serde_json::json!({
+            "path": dir.path().display().to_string(),
+            "justification": "the build cache lives here"
+        });
+        let display = ToolInputDisplay::Generic {
+            summary: crate::session::approval_payload::NonEmptyString::new(
+                "apply for a directory grant",
+            )
+            .expect("literal summary is non-empty"),
+        };
+        let cancel = CancelToken::new();
+        let ctx = grant_application_ctx(&args, &display, &cancel);
+
+        // When: the authorization starts — the parked future owns the ask;
+        // the pending row is the observable.
+        let authorize = tokio::spawn(hooks.authorize_tool_execution(ctx));
+        let kernel_for_poll = Arc::clone(&kernel);
+        let pending = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            mirri_test_support::wait_for::wait_for_async_result(
+                std::time::Duration::from_secs(5),
+                std::time::Duration::from_millis(10),
+                move || {
+                    let kernel = Arc::clone(&kernel_for_poll);
+                    async move {
+                        let rows = kernel.approval_gate().list_pending();
+                        (!rows.is_empty()).then_some(rows)
+                    }
+                },
+            ),
+        )
+        .await
+        .expect("the application must reach the approval gate")
+        .expect("the pending row appears within the deadline");
+        let row = &pending[0].1;
+        assert_eq!(row.payload.tool_name, "RequestDirectoryGrant");
+        assert_eq!(
+            row.payload.grant_dir.as_deref(),
+            Some(canonical.display().to_string().as_str())
+        );
+        assert_eq!(
+            row.payload.reason.as_deref(),
+            Some("the build cache lives here")
+        );
+
+        // And the reverse-RPC ask carries the same granted dir.
+        let issued_grant_dir = {
+            let asks = issued.lock().unwrap_or_else(|e| e.into_inner());
+            asks.last().and_then(|ask| ask["grant_dir"].as_str().map(str::to_string))
+        };
+        assert_eq!(
+            issued_grant_dir.as_deref(),
+            Some(canonical.display().to_string().as_str())
+        );
+        // Release the parked authorize future (the gate is the decision
+        // face `approval.decide` writes through).
+        assert!(kernel.approval_gate().resolve(
+            pending[0].0,
+            crate::session::gates::ApprovalDecision::Denied("test cleanup".into()),
+        ));
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), authorize).await;
+    }
+
+    /// Given auto mode, when the model applies for a directory, then the
+    /// authorization is blocked with the closed-channel receipt and no ask
+    /// is ever issued.
+    #[tokio::test]
+    async fn should_block_the_grant_application_without_asking_in_auto_mode() {
+        let kernel = Arc::new(crate::session::interaction::InteractionKernel::new(
+            Arc::new(crate::session::gates::ApprovalGate::new(false)),
+            Arc::new(crate::session::gates::QuestionGate::new()),
+        ));
+        let issued = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (hooks, _pm) = grant_application_harness(
+            PermissionMode::Auto,
+            Some(Arc::clone(&kernel)),
+            Arc::clone(&issued),
+        );
+
+        let args = serde_json::json!({
+            "path": "/tmp/elsewhere",
+            "justification": "fixture"
+        });
+        let display = ToolInputDisplay::Generic {
+            summary: crate::session::approval_payload::NonEmptyString::new(
+                "apply for a directory grant",
+            )
+            .expect("literal summary is non-empty"),
+        };
+        let cancel = CancelToken::new();
+        let ctx = grant_application_ctx(&args, &display, &cancel);
+
+        let result = hooks.authorize_tool_execution(ctx).await.unwrap();
+
+        match result {
+            crate::hooks::AuthorizeToolResult::Blocked { reason } => assert_eq!(
+                reason,
+                crate::tools::request_directory_grant::AUTO_MODE_CHANNEL_CLOSED_MESSAGE
+            ),
+            other => panic!("auto mode must block the application, got {other:?}"),
+        }
+        assert!(kernel.approval_gate().list_pending().is_empty());
+        assert!(issued.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+    }
+
+    // -----------------------------------------------------------------------
     // Plan-review verdicts (spec approval-architecture §2.6)
     // -----------------------------------------------------------------------
 
@@ -4409,5 +4826,208 @@ mod tests {
 
         assert!(metadata.is_none());
         assert!(matches!(outcome, PermissionResultOutcome::Error { .. }));
+    }
+
+    /// The end-to-end wiring (P-006 M1): a real `TurnFlow` carrying the
+    /// fence inputs, a real `BashTool` built the way `AgentScope` builds it,
+    /// and the run's result fed through the flow's own hook chain.
+    mod command_fence_wiring {
+        use super::super::*;
+        use crate::cancel::CancelToken;
+        use crate::permission::PermissionMode;
+        use crate::tool::Tool as _;
+        use crate::tools::WorkspacePaths;
+
+        const FENCE_FLAG: &str = "MIRRI_COMMAND_FENCE";
+
+        /// A process provider that strips the fence before spawning. These
+        /// wiring tests cover the flow's fence decision (the telemetry events
+        /// and markers), not the OS fence mechanism — which is macOS-only and
+        /// fail-closed elsewhere (SDR-001 D5), so on Linux CI a fenced spawn
+        /// refuses instead of running `echo`. The mechanism is proven by the
+        /// Bash face's macOS-gated `fence_tests`.
+        #[derive(Default)]
+        struct UnfencedProcess(mirri_os::LocalProcess);
+
+        impl mirri_os::DynOsProcess for UnfencedProcess {
+            fn exec<'a>(
+                &'a self,
+                program: &'a str,
+                args: &'a [&'a str],
+                opts: &'a mirri_os::ExecOptions,
+            ) -> mirri_os::DynProcessFuture<'a, anyhow::Result<Box<dyn mirri_os::DynChildProcess>>>
+            {
+                Box::pin(async move {
+                    let unfenced = mirri_os::ExecOptions {
+                        fence: None,
+                        ..opts.clone()
+                    };
+                    <mirri_os::LocalProcess as mirri_os::DynOsProcess>::exec(
+                        &self.0,
+                        program,
+                        args,
+                        &unfenced,
+                    )
+                    .await
+                })
+            }
+        }
+
+        /// A flow over `permission_manager` whose fence inputs name
+        /// `workspace` and whose telemetry collects into `sink`. The
+        /// workspace is a real directory so the tool can run in it.
+        fn flow_with_fence(
+            mode: PermissionMode,
+            workspace_root: &std::path::Path,
+            sink: &Arc<crate::telemetry::CollectingSink>,
+        ) -> (crate::turn_flow::TurnFlow, Arc<PermissionManager>) {
+            let workspace = Arc::new(WorkspacePaths::new(workspace_root.to_path_buf()));
+            let permission_manager = Arc::new(PermissionManager::new(mode, Vec::new()));
+            let telemetry = crate::telemetry::TelemetryService::new_enabled();
+            telemetry.add_sink(Arc::clone(sink) as Arc<dyn crate::telemetry::TelemetrySink>);
+            let mut flow =
+                crate::turn_flow::TurnFlow::new(crate::turn_flow::TurnFlowConfig::default());
+            flow.set_telemetry(telemetry);
+            flow.set_command_fence_from(
+                Arc::clone(&permission_manager),
+                Some(workspace),
+                None,
+            );
+            (flow, permission_manager)
+        }
+
+        /// Run one Bash command through the flow's prepare → finalize chain
+        /// and return the finalized result plus the flow's bypass events.
+        async fn run_through_flow(
+            flow: &crate::turn_flow::TurnFlow,
+            sink: &Arc<crate::telemetry::CollectingSink>,
+            command: &str,
+        ) -> (ToolResult, Vec<(TelemetryEvent, crate::telemetry::TelemetryContext)>) {
+            let fence_inputs = flow
+                .command_fence_inputs_for_test()
+                .expect("the flow is wired with fence inputs")
+                .clone();
+            // The same fence inputs the agent's Bash tool holds
+            // (`AgentScope::create_agent` → `register_builtin_tools`).
+            let tool = crate::tools::bash::BashTool::new(
+                Arc::new(TaskManager::new()),
+                "agent-m1".to_string(),
+                "session-m1".to_string(),
+                Arc::new(UnfencedProcess::default()),
+                Vec::new(),
+                None,
+            )
+            .with_command_fence(
+                Arc::clone(&fence_inputs.permission_manager),
+                Arc::clone(&fence_inputs.workspace),
+                fence_inputs.config.clone(),
+            );
+            let execution = tool
+                .resolve_execution(serde_json::json!({ "command": command }))
+                .expect("Bash resolves");
+            let crate::tool::ToolExecution::Runnable { execute, .. } = execution else {
+                panic!("Bash must be runnable");
+            };
+            let result = execute(crate::tool::ExecutableToolContext {
+                turn_id: "turn-m1".to_string(),
+                tool_call_id: "call-m1".to_string(),
+                cancel: CancelToken::new(),
+                progress: crate::tool::ToolProgressHandle::default(),
+                wait_registry: None,
+                approval_metadata: None,
+                turn_origin: Default::default(),
+            })
+            .await;
+            let mut result = result;
+            flow.hooks_for_test()
+                .finalize_tool_result(crate::hooks::FinalizeToolContext {
+                    turn_id: "turn-m1".into(),
+                    step: 1,
+                    tool_call_id: "call-m1".into(),
+                    tool_name: "Bash".into(),
+                    args: &serde_json::json!({ "command": command }),
+                    result: &mut result,
+                    cancel: CancelToken::new(),
+                })
+                .await
+                .expect("finalize");
+            let bypasses = sink
+                .snapshot()
+                .into_iter()
+                .filter(|(event, _)| matches!(event, TelemetryEvent::CommandFenceAutoBypass { .. }))
+                .collect();
+            (result, bypasses)
+        }
+
+        /// Given the fence flag on and an AUTO session, when a Bash command
+        /// runs through the flow, then exactly one `CommandFenceAutoBypass`
+        /// event lands, carrying the session's allow-root count and the
+        /// command digest — the auto run was admitted unconfined.
+        #[tokio::test]
+        async fn should_emit_one_auto_bypass_event_when_auto_and_the_gate_is_open() {
+            // Given
+            let mut env = mirri_test_support::env::async_lock().await;
+            env.set(FENCE_FLAG, "1");
+            let dir = tempfile::tempdir().unwrap();
+            let sink = Arc::new(crate::telemetry::CollectingSink::new());
+            let (flow, _pm) = flow_with_fence(PermissionMode::Auto, dir.path(), &sink);
+            let expected_hash =
+                crate::turn_flow::command_fence_telemetry::command_hash("echo hi");
+
+            // When
+            let (_result, bypasses) = run_through_flow(&flow, &sink, "echo hi").await;
+
+            // Then
+            assert_eq!(bypasses.len(), 1, "exactly one event per run");
+            assert!(
+                matches!(
+                    &bypasses[0].0,
+                    TelemetryEvent::CommandFenceAutoBypass { command_hash, roots_len }
+                        if *command_hash == expected_hash && *roots_len >= 8
+                ),
+                "got {:?}",
+                bypasses[0].0
+            );
+        }
+
+        /// Given the fence flag on and a MANUAL session, when a Bash command
+        /// runs through the flow, then no bypass event lands — manual is
+        /// fenced, so nothing ran unconfined.
+        #[tokio::test]
+        async fn should_emit_no_auto_bypass_event_when_manual_and_the_gate_is_open() {
+            // Given
+            let mut env = mirri_test_support::env::async_lock().await;
+            env.set(FENCE_FLAG, "1");
+            let dir = tempfile::tempdir().unwrap();
+            let sink = Arc::new(crate::telemetry::CollectingSink::new());
+            let (flow, _pm) = flow_with_fence(PermissionMode::Manual, dir.path(), &sink);
+
+            // When
+            let (result, bypasses) = run_through_flow(&flow, &sink, "echo hi").await;
+
+            // Then
+            assert!(!result.is_error, "{result:?}");
+            assert!(bypasses.is_empty(), "manual ran fenced: {bypasses:?}");
+            assert_eq!(result.note, None, "no marker left on a fenced run");
+        }
+
+        /// Given NO fence flag and an auto session, when a Bash command runs
+        /// through the flow, then no bypass event lands — a dark fence is
+        /// not a bypass.
+        #[tokio::test]
+        async fn should_emit_no_auto_bypass_event_when_the_gate_is_closed() {
+            // Given
+            let mut env = mirri_test_support::env::async_lock().await;
+            env.remove(FENCE_FLAG);
+            let dir = tempfile::tempdir().unwrap();
+            let sink = Arc::new(crate::telemetry::CollectingSink::new());
+            let (flow, _pm) = flow_with_fence(PermissionMode::Auto, dir.path(), &sink);
+
+            // When
+            let (_result, bypasses) = run_through_flow(&flow, &sink, "echo hi").await;
+
+            // Then
+            assert!(bypasses.is_empty(), "the dark default reports nothing");
+        }
     }
 }

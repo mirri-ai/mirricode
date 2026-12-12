@@ -60,6 +60,51 @@ use crate::tool::{ToolUpdate, ToolUpdateKind};
 /// configuration knob so tests can shrink the window).
 pub const SHELL_FOREGROUND_TIMEOUT_SECS: u64 = 2 * 60;
 
+/// The guidance appended to a fenced `!` run's stderr when the command
+/// fails (P-006 M1, §3.3a). Condition-tone like the Bash marker: the runner
+/// cannot tell a fence denial from an ordinary failure, so the line only
+/// names the likely cause and the user-side remedy — the `!` face has no
+/// model to ask for a grant, so it points at the workspace's
+/// additional-dirs entry instead.
+pub const FENCED_SHELL_FAILURE_GUIDANCE: &str = "[command-fence] if this failure was a denied \
+     file-write outside the authorized roots, add the directory via the workspace's \
+     additional-dirs entry (or ask in-session)\n";
+
+/// The conditional remedy line a FENCED command face closes a failed run
+/// with (P-006 M1) — byte-identical across Bash foreground, Bash background
+/// (whose task output the completion notification quotes), and PowerShell.
+///
+/// Condition-tone on purpose: the fence denial surfaces as an ordinary shell
+/// error from the OS, and the common failure in a fenced session is a
+/// compile error or an exit-1 grep — an asserting marker would send the
+/// model applying for directory grants on every red test.
+pub const FENCED_FAILURE_MARKER: &str = "[command-fence] if this failure was a denied \
+     file-write outside the authorized roots, request the directory via \
+     RequestDirectoryGrant or rework inside the workspace";
+
+/// Attach [`FENCED_FAILURE_MARKER`] to a failed command result — one line,
+/// after the status line.
+pub(crate) fn append_fenced_failure_marker(result: &mut crate::tool::ToolResult) {
+    match &mut result.output {
+        crate::tool::ToolOutput::Text(text) => {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(FENCED_FAILURE_MARKER);
+        }
+        // The command faces always produce text output; a parts-shaped result
+        // (never produced here) keeps its shape — the marker becomes a text
+        // part.
+        crate::tool::ToolOutput::Parts(parts) => {
+            parts.push(crate::message::ContentPart::Text {
+                text: FENCED_FAILURE_MARKER.to_string(),
+            });
+        }
+    }
+}
+
+/// The result of one foreground shell run — the TS
+// layer: T2 — the `!` runner cases below spawn real `sh` children through the local process provider.
 /// The result of one foreground shell run — the TS
 /// `RunShellCommandResult` shape (`{stdout, stderr, isError, backgrounded}`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -226,6 +271,11 @@ pub struct ShellRunTarget {
     /// T13a). The engine default is the local one; the composition root
     /// wires its injected provider here.
     pub process: Arc<dyn DynOsProcess>,
+    /// The fence the caller resolved for this run through the shared policy
+    /// (P-006 M1 Task 3: the session's main-agent permission mode governs —
+    /// the user typed the command, but the fence semantics match the
+    /// model's commands, §3.3a). `None` = unfenced (dark, or auto mode).
+    pub fence: Option<mirri_os::fence::CommandFence>,
 }
 
 /// One decoded output chunk, as forwarded by the stream pumps.
@@ -313,7 +363,9 @@ async fn run_tracked(
         env: noninteractive_env(),
         env_remove: Vec::new(),
         timeout_ms: None,
+        fence: target.fence.clone(),
     };
+    let fenced = target.fence.is_some();
     let mut child = match target
         .process
         .exec(shell, &[shell_flag, command], &opts)
@@ -446,6 +498,13 @@ async fn run_tracked(
                     if is_error && stdout.is_empty() && stderr.is_empty() {
                         stderr = format!("command failed with exit code {exit_code}");
                         publish_output(ToolUpdateKind::Stderr, &stderr);
+                    }
+                    // §3.3a: a fenced failure gets the conditional guidance
+                    // (the fence denial surfaces as an ordinary shell error
+                    // from the OS; this line names the likely cause).
+                    if is_error && fenced {
+                        stderr.push_str(FENCED_SHELL_FAILURE_GUIDANCE);
+                        publish_output(ToolUpdateKind::Stderr, FENCED_SHELL_FAILURE_GUIDANCE);
                     }
                     if let Some(command_id) = command_id {
                         publish(SessionEvent::ShellCompleted {
@@ -621,6 +680,7 @@ mod tests {
             tasks: Arc::clone(&tasks),
             event_bus: Arc::clone(&event_bus),
             process: Arc::new(mirri_os::LocalProcess::new()),
+            fence: None,
         };
         (target, tasks, event_bus)
     }
@@ -867,5 +927,218 @@ mod tests {
                 "a detached run never emits shell.completed"
             );
         }
+    }
+
+    /// The fence the `!` tests run under: every write allowed by the stub
+    /// policy's roots is the test workspace; the point of these tests is the
+    /// `ExecOptions.fence` hand-off and the guidance line, not the OS
+    /// mechanism (the real mechanism is proven by the Bash face's tests).
+    fn stub_fence() -> mirri_os::fence::CommandFence {
+        mirri_os::fence::CommandFence {
+            allow_roots: vec![std::env::temp_dir()],
+        }
+    }
+
+    /// A `!` target carrying `fence` — `None` keeps the legacy unfenced run.
+    fn target_with_fence(fence: Option<mirri_os::fence::CommandFence>) -> ShellRunTarget {
+        let mut target = target().0;
+        target.fence = fence;
+        target
+    }
+
+    /// A process provider that strips the fence before spawning. The tests
+    /// below cover `run_shell_command`'s own fenced-run handling (the
+    /// guidance line), not the OS fence mechanism — which is macOS-only and
+    /// fail-closed elsewhere (SDR-001 D5), so on Linux CI a fenced spawn
+    /// refuses instead of running the command. The real mechanism is proven
+    /// by the Bash face's macOS-gated `fence_tests`.
+    #[derive(Default)]
+    struct UnfencedProcess(mirri_os::LocalProcess);
+
+    impl DynOsProcess for UnfencedProcess {
+        fn exec<'a>(
+            &'a self,
+            program: &'a str,
+            args: &'a [&'a str],
+            opts: &'a ExecOptions,
+        ) -> mirri_os::DynProcessFuture<'a, anyhow::Result<Box<dyn DynChildProcess>>> {
+            Box::pin(async move {
+                let unfenced = ExecOptions {
+                    fence: None,
+                    ..opts.clone()
+                };
+                <mirri_os::LocalProcess as DynOsProcess>::exec(&self.0, program, args, &unfenced)
+                    .await
+            })
+        }
+    }
+
+    /// Given a fenced `!` run whose command fails, when it settles, then the
+    /// failure carries the conditional additional-dirs guidance on stderr
+    /// (and the same line streams as a `shell.output` event) — the `!` face
+    /// has no model, so the denial's remedy points at the user's entry.
+    #[tokio::test]
+    async fn should_append_the_additional_dirs_guidance_when_a_fenced_bang_command_fails() {
+        // Given
+        let mut target = target_with_fence(Some(stub_fence()));
+        target.process = Arc::new(UnfencedProcess::default());
+        let mut events = target.event_bus.subscribe();
+
+        // When
+        let result = run_shell_command(
+            target,
+            "echo partial && exit 7",
+            Some("cmd-fence-fail"),
+            Duration::from_secs(30),
+            |_| {},
+        )
+        .await;
+
+        // Then
+        assert!(result.is_error, "exit 7 must settle as an error");
+        assert_eq!(result.stdout, "partial\n");
+        assert!(
+            result.stderr.ends_with(FENCED_SHELL_FAILURE_GUIDANCE),
+            "the fenced failure must carry the guidance, was: {:?}",
+            result.stderr
+        );
+        assert!(
+            result
+                .stderr
+                .contains("[command-fence] if this failure was a denied file-write"),
+            "the guidance names the likely cause conditionally: {:?}",
+            result.stderr
+        );
+        assert!(
+            result.stderr.contains("additional-dirs entry"),
+            "the guidance names the user-side remedy: {:?}",
+            result.stderr
+        );
+        let mut saw_guidance_event = false;
+        while let Ok(event) = events.try_recv() {
+            if let SessionEvent::ShellOutput { update, .. } = event {
+                saw_guidance_event |= update
+                    .text
+                    .as_deref()
+                    .is_some_and(|text| text.contains("[command-fence]"));
+            }
+        }
+        assert!(
+            saw_guidance_event,
+            "the live consumer must see the guidance as a shell.output chunk"
+        );
+    }
+
+    /// Given an unfenced `!` run whose command fails, when it settles, then
+    /// no fence guidance appears — the dark default changes nothing about a
+    /// failing command's output.
+    #[tokio::test]
+    async fn should_not_append_fence_guidance_when_an_unfenced_bang_command_fails() {
+        // Given
+        let target = target_with_fence(None);
+
+        // When
+        let result = run_shell_command(
+            target,
+            "echo partial && exit 7",
+            Some("cmd-unfenced-fail"),
+            Duration::from_secs(30),
+            |_| {},
+        )
+        .await;
+
+        // Then
+        assert!(result.is_error);
+        assert!(
+            !result.stderr.contains("[command-fence]"),
+            "an unfenced failure carries no fence text, was: {:?}",
+            result.stderr
+        );
+    }
+
+    /// Given a fenced `!` run that succeeds, when it settles, then it is not
+    /// an error and carries no guidance — the line only accompanies failures.
+    #[tokio::test]
+    async fn should_not_append_guidance_when_a_fenced_bang_command_succeeds() {
+        // Given
+        let mut target = target_with_fence(Some(stub_fence()));
+        target.process = Arc::new(UnfencedProcess::default());
+
+        // When
+        let result = run_shell_command(
+            target,
+            "echo ok",
+            Some("cmd-fence-ok"),
+            Duration::from_secs(30),
+            |_| {},
+        )
+        .await;
+
+        // Then
+        assert!(!result.is_error);
+        assert_eq!(result.stderr, "");
+    }
+
+    /// The stub process provider records every `ExecOptions` handed to it
+    /// and then runs the command through the local process.
+    #[derive(Default)]
+    struct RecordingProcess {
+        seen: StdMutex<Vec<Option<mirri_os::fence::CommandFence>>>,
+        inner: mirri_os::LocalProcess,
+    }
+
+    impl DynOsProcess for RecordingProcess {
+        fn exec<'a>(
+            &'a self,
+            program: &'a str,
+            args: &'a [&'a str],
+            opts: &'a ExecOptions,
+        ) -> mirri_os::DynProcessFuture<'a, anyhow::Result<Box<dyn DynChildProcess>>> {
+            Box::pin(async move {
+                self.seen
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(opts.fence.clone());
+                <mirri_os::LocalProcess as DynOsProcess>::exec(&self.inner, program, args, opts)
+                    .await
+            })
+        }
+    }
+
+    /// Given a target carrying a fence, when the run spawns its child, then
+    /// the `ExecOptions` handed to the process provider carry that exact
+    /// fence — the `!` face hands the resolved policy value to the OS.
+    #[tokio::test]
+    async fn should_hand_the_resolved_fence_to_the_spawn_when_the_target_is_fenced() {
+        // Given
+        let process = Arc::new(RecordingProcess::default());
+        let mut target = target_with_fence(Some(stub_fence()));
+        target.process = Arc::clone(&process) as Arc<dyn DynOsProcess>;
+
+        // When
+        let _ = run_shell_command(target, "echo hi", None, Duration::from_secs(30), |_| {})
+            .await;
+
+        // Then
+        let seen = process.seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert_eq!(seen, vec![Some(stub_fence())]);
+    }
+
+    /// Given an unfenced target, when the run spawns its child, then the
+    /// `ExecOptions` carry no fence — the legacy `!` run is unchanged.
+    #[tokio::test]
+    async fn should_hand_no_fence_to_the_spawn_when_the_target_is_unfenced() {
+        // Given
+        let process = Arc::new(RecordingProcess::default());
+        let mut target = target_with_fence(None);
+        target.process = Arc::clone(&process) as Arc<dyn DynOsProcess>;
+
+        // When
+        let _ = run_shell_command(target, "echo hi", None, Duration::from_secs(30), |_| {})
+            .await;
+
+        // Then
+        let seen = process.seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert_eq!(seen, vec![None]);
     }
 }

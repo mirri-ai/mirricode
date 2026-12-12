@@ -587,6 +587,12 @@ export interface AgentStep {
    *  that stamps `NarrativeSegment.seq`, so steps and segments sort into one
    *  timeline (ADR-011 ①). */
   seq: number;
+  /** The member's LLM step number this call belongs to (1-based, from
+   *  `turn.step.started` frames). Consecutive tool cards from different
+   *  steps split into per-step stacks at render time; `0` on steps the
+   *  projector saw without a boundary frame (legacy engine rows,
+   *  snapshot-restored members) — treated as one undivided run. */
+  stepIndex: number;
 }
 
 /** One arrival-ordered stretch of a live member's narrative (ADR-011 ①): the

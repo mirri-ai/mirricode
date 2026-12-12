@@ -542,6 +542,25 @@ impl TaskOutputSnapshot {
     }
 }
 
+/// The outcome of mirroring one output chunk to the task row.
+///
+/// The caller's proof that the chunk is retained: [`TaskManager::append_output`]
+/// reports `Some` only when the chunk actually landed on disk. A retention
+/// claim — the model-visible retrieval handle (US-OC1) — may be made from
+/// `Some` alone; `None` covers the three non-retentions (no persistence
+/// layer, a failed append, nothing to append) precisely because the caller
+/// must not promise output the session cannot serve back.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AppendOutcome {
+    /// Bytes now on disk for this task (the log's size after the append).
+    /// `0` when the size probe itself failed — the caller treats that the
+    /// same as a failed append and discloses nothing.
+    pub persisted_bytes: u64,
+    /// The on-disk log path, when persistence is attached and the append
+    /// succeeded.
+    pub log_path: Option<std::path::PathBuf>,
+}
+
 /// Manages background tasks for a session.
 ///
 /// All operations are synchronous and internally synchronized; the manager is
@@ -1456,9 +1475,18 @@ impl TaskManager {
     /// exceed [`MAX_TASK_OUTPUT_BYTES`], the retained output keeps only the
     /// most recent bytes up to the cap; a single chunk larger than the cap is
     /// itself tail-truncated first.
-    pub fn append_output(&self, task_id: &str, output: &str) {
+    ///
+    /// Returns the persisted outcome — `Some` only when the chunk really
+    /// landed on the task's on-disk log (see [`AppendOutcome`]). `None`
+    /// means nothing is retained on disk: no persistence layer, an empty
+    /// chunk (nothing to append), an unknown task id, or a failed append.
+    /// The distinction exists so a caller may disclose a retrieval handle
+    /// from `Some` alone and must stay silent on `None` — claiming
+    /// retention the disk does not back would strand the model with a
+    /// handle that reads nothing back.
+    pub fn append_output(&self, task_id: &str, output: &str) -> Option<AppendOutcome> {
         if output.is_empty() {
-            return;
+            return None;
         }
         let mut tasks = self
             .tasks
@@ -1466,7 +1494,7 @@ impl TaskManager {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let Some(task) = tasks.get_mut(task_id) else {
             tracing::warn!(task_id, "append_output called for unknown task");
-            return;
+            return None;
         };
         task.last_output_at = Some(Instant::now());
         if task.output.len() + output.len() <= MAX_TASK_OUTPUT_BYTES {
@@ -1492,15 +1520,24 @@ impl TaskManager {
         // Mirror the *raw* chunk to the append-only on-disk log — the disk
         // stream is not subject to the in-memory cap, so a resumed session
         // can still read the full output history.
-        if let Some(persistence) = &self.persistence
-            && let Err(error) = persistence.append_output(task_id, output)
-        {
+        let persistence = self.persistence.as_ref()?;
+        if let Err(error) = persistence.append_output(task_id, output) {
             tracing::warn!(
                 task_id,
                 %error,
                 "failed to append task output to disk"
             );
+            return None;
         }
+        // Size probe AFTER the append: the reported count is what the log
+        // holds now, not what it held before. A probe failure degrades to
+        // `0`, which the caller treats exactly like a failed append —
+        // better to under-report retention than to hand out a handle for
+        // bytes we cannot confirm.
+        Some(AppendOutcome {
+            persisted_bytes: persistence.output_size(task_id).unwrap_or(0),
+            log_path: persistence.output_log_path(task_id).ok(),
+        })
     }
 
     /// Mark a task as completed with the given process exit code.
@@ -3217,6 +3254,104 @@ mod tests {
         let output = manager.output(&id).expect("task exists");
         assert!(output.truncated);
         assert!(std::str::from_utf8(output.full_output.as_bytes()).is_ok());
+    }
+
+    /// Given a manager with persistence and a registered task, when a
+    /// non-empty chunk is appended, then the outcome proves retention: the
+    /// log's byte count after the append and the exact on-disk path. This
+    /// is the gate for disclosing a retrieval handle to the model (US-OC1:
+    /// the handle line may only claim what the disk actually holds).
+    #[test]
+    fn should_report_the_persisted_log_path_and_size_when_an_append_lands_on_disk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let persistence = Arc::new(TaskPersistence::new(
+            tmp.path().join("tasks"),
+            Arc::new(mirri_os::LocalSyncFs::new()),
+        ));
+        let manager = TaskManager::with_persistence(Arc::clone(&persistence));
+        let id = manager.register(
+            TaskKind::Process {
+                command: None,
+                dispatcher: None,
+            },
+            "settled".into(),
+            SESSION.into(),
+        );
+
+        let outcome = manager
+            .append_output(&id, "hello")
+            .expect("append landed on disk");
+
+        assert_eq!(outcome.persisted_bytes, 5);
+        assert_eq!(
+            outcome.log_path.as_deref(),
+            Some(
+                tmp.path()
+                    .join("tasks")
+                    .join(&id)
+                    .join("output.log")
+                    .as_path()
+            )
+        );
+        drop(tmp);
+    }
+
+    /// Given a manager without a persistence layer, when a non-empty chunk
+    /// is appended, then no persisted outcome is reported — the caller has
+    /// no evidence the output survives the session and must not claim it.
+    #[test]
+    fn should_report_none_when_there_is_no_persistence_layer() {
+        let manager = TaskManager::new();
+        let id = manager.register(
+            TaskKind::Process {
+                command: None,
+                dispatcher: None,
+            },
+            "detached".into(),
+            SESSION.into(),
+        );
+
+        assert!(manager.append_output(&id, "hello").is_none());
+    }
+
+    /// Given a manager with persistence, when an empty chunk is appended,
+    /// then the early exit reports nothing AND performs no append: the log
+    /// is never created. An empty chunk retains nothing, so reporting an
+    /// outcome would let a caller disclose a handle for output that does
+    /// not exist.
+    #[test]
+    fn should_report_none_when_the_appended_chunk_is_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let persistence = Arc::new(TaskPersistence::new(
+            tmp.path().join("tasks"),
+            Arc::new(mirri_os::LocalSyncFs::new()),
+        ));
+        let manager = TaskManager::with_persistence(Arc::clone(&persistence));
+        let id = manager.register(
+            TaskKind::Process {
+                command: None,
+                dispatcher: None,
+            },
+            "empty".into(),
+            SESSION.into(),
+        );
+
+        assert!(manager.append_output(&id, "").is_none());
+        assert!(
+            !persistence.has_output_log(&id).unwrap(),
+            "an empty chunk must not create the output log"
+        );
+        drop(tmp);
+    }
+
+    /// Given an unknown task id, when a non-empty chunk is appended, then
+    /// the append is a warned no-op reporting nothing — the chunk was never
+    /// retained anywhere, so there is no outcome to hand back.
+    #[test]
+    fn should_report_none_when_the_task_id_is_unknown() {
+        let manager = TaskManager::new();
+
+        assert!(manager.append_output("task-nope", "data").is_none());
     }
 
     #[test]

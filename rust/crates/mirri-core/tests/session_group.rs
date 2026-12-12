@@ -12285,6 +12285,7 @@ async fn should_restore_detached_task_record_and_output_when_session_is_resumed(
             tasks: session.tasks(),
             event_bus: std::sync::Arc::new(EventBus::new(64)),
             process: std::sync::Arc::new(mirri_os::LocalProcess::new()),
+            fence: None,
         },
         "sleep 1 && echo detached-marker && sleep 30",
         None,
@@ -16149,6 +16150,7 @@ fn make_hooks_with_permission_and_callback(
         event_bus: None,
         activity,
         wait_registry: None,
+        command_fence_roots: None,
     })
 }
 
@@ -16614,6 +16616,7 @@ async fn should_fire_permission_request_as_observation_when_policy_asks() {
         event_bus: None,
         activity,
         wait_registry: None,
+        command_fence_roots: None,
     });
 
     let args = serde_json::json!({"command": "ls"});
@@ -16819,6 +16822,7 @@ fn make_hooks_with_permission_callback_and_kernel(
         event_bus: None,
         activity,
         wait_registry: None,
+        command_fence_roots: None,
     })
 }
 
@@ -17315,6 +17319,7 @@ fn hooks_with_recorded_ask(
         event_bus: None,
         activity: Arc::new(ActivityTracker::new(compaction)),
         wait_registry: None,
+        command_fence_roots: None,
     })
 }
 
@@ -17987,6 +17992,7 @@ fn make_hooks_with_goal(
         event_bus: None,
         activity,
         wait_registry: None,
+        command_fence_roots: None,
     })
 }
 
@@ -18022,6 +18028,7 @@ fn make_hooks_with_goal_and_steer(
         event_bus: None,
         activity,
         wait_registry: None,
+        command_fence_roots: None,
     });
     (hooks, steer_buffer)
 }
@@ -18060,6 +18067,7 @@ fn make_hooks_with_goal_and_steer_and_recorder(
         event_bus: None,
         activity,
         wait_registry: None,
+        command_fence_roots: None,
     });
     (hooks, steer_buffer)
 }
@@ -18099,6 +18107,7 @@ fn make_hooks_with_goal_and_steer_and_recorder_and_todo(
         event_bus: None,
         activity,
         wait_registry: None,
+        command_fence_roots: None,
     });
     (hooks, steer_buffer)
 }

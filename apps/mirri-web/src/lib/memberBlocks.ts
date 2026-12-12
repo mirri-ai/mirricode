@@ -87,6 +87,14 @@ function argToString(input: unknown): string {
  * pair back onto the open tool card (status ok/error, output lines); a
  * result without its call (a journal starting mid-flight) is dropped — an
  * orphan has no card to belong to.
+ *
+ * Each ASSISTANT message boundary emits a `stepBoundary` block: the engine
+ * writes one assistant message per LLM round, so consecutive tool cards from
+ * different rounds split into per-step stacks at render time instead of one
+ * run-long mega-stack (a tool-only member — narrative only at the very start
+ * and end — would otherwise render every call of the run as one collapsed
+ * group). Tool-result-only messages emit nothing (no visible seam before
+ * them).
  */
 export function memberBlocksFromMessages(messages: AppMessage[]): TurnBlock[] {
   const blocks: TurnBlock[] = [];
@@ -110,6 +118,9 @@ export function memberBlocksFromMessages(messages: AppMessage[]): TurnBlock[] {
   };
 
   for (const message of messages) {
+    if (message.role === 'assistant' && blocks.length > 0) {
+      blocks.push({ kind: 'stepBoundary' });
+    }
     for (const part of message.content) {
       if (part.type === 'text') {
         // No trim — the main transcript's block builder skips only EMPTY
@@ -151,6 +162,13 @@ export function memberBlocksFromMessages(messages: AppMessage[]): TurnBlock[] {
  * text and tool cards interleave in true happening order — the same order the
  * settled journal restores. Blocks are rebuilt per call — this is a
  * projection, not an accumulation.
+ *
+ * Steps carrying a positive `stepIndex` emit a `stepBoundary` block when the
+ * index CHANGES between consecutive tool cards (a boundary after text
+ * segments would be redundant — any non-tool block already breaks the render
+ * plan's tool run). This mirrors the journal path's assistant-message seams,
+ * so a long tool-only run renders one stack per engine step instead of one
+ * mega-stack, and live→settled keeps the same grouping.
  */
 export function memberBlocksFromLive(
   segments: NarrativeSegment[] | undefined,
@@ -163,6 +181,7 @@ export function memberBlocksFromLive(
         seq: number;
         kind: 'tool';
         tool: { id: string; name: string; arg: string; status: AgentStep['status']; output?: string[] };
+        stepIndex: number;
       };
 
   const entries: LiveEntry[] = [];
@@ -178,6 +197,7 @@ export function memberBlocksFromLive(
         status: step.status,
         output: step.outputLines.length > 0 ? step.outputLines : undefined,
       },
+      stepIndex: step.stepIndex,
     });
   }
   // Single monotonic counter stamps both segments and steps, so one stable
@@ -199,8 +219,20 @@ export function memberBlocksFromLive(
     blocks.push(kind === 'text' ? { kind: 'text', text: value } : { kind: 'thinking', thinking: value });
   };
 
+  // The last tool card's step index — a change against the next tool entry
+  // mints the render seam. Tracked across text segments too (they never
+  // reset it: the settled journal also groups by message, not by text).
+  let lastToolStepIndex: number | undefined;
   for (const entry of entries) {
     if (entry.kind === 'tool') {
+      if (
+        entry.stepIndex > 0 &&
+        lastToolStepIndex !== undefined &&
+        entry.stepIndex !== lastToolStepIndex
+      ) {
+        blocks.push({ kind: 'stepBoundary' });
+      }
+      lastToolStepIndex = entry.stepIndex;
       blocks.push({ kind: 'tool', tool: entry.tool });
     } else {
       pushText(entry.kind, entry.text);
@@ -234,13 +266,13 @@ export function liveTextTail(segments: NarrativeSegment[] | undefined): string |
 }
 
 /**
- * The MemberFocus streaming decision (ADR-011 ③), as a pure function over the
- * member's live fields: a render block streams when the member is live, an
- * open segment exists, and the block IS the last render block — the position
- * the last segment maps to after normalization. A text block the tools grew
- * past is final on the spot (non-last → not streaming, so a new tool card
- * landing never flip-flops it back); a newly opened segment makes the last
- * block stream again. Tool/tool-stack blocks never stream.
+ * The streaming decision (ADR-011 ③), as a pure function over the member's
+ * live fields: a render block streams when the member is live, an open segment
+ * exists, and the block IS the last render block — the position the last
+ * segment maps to after normalization. A text block the tools grew past is
+ * final on the spot (non-last → not streaming, so a new tool card landing
+ * never flip-flops it back); a newly opened segment makes the last block
+ * stream again. Tool/tool-stack blocks never stream.
  */
 export function liveStreamingView(
   segments: NarrativeSegment[] | undefined,

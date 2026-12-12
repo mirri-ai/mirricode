@@ -5064,6 +5064,7 @@ async fn should_kill_the_real_process_when_a_background_bash_task_is_stopped() {
         session_id: "session-1".into(),
         dispatcher: "agent-main".into(),
         env_allowlist: Vec::new(),
+        fence: None,
     })
     .await;
     let started_text = match &started.output {

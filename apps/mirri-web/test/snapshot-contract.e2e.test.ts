@@ -574,12 +574,15 @@ describe.skipIf(skipRust)('rust snapshot wiring satisfies the shared protocol co
         : [],
     );
     expect(toolUseParts.length).toBeGreaterThanOrEqual(1);
+    // The id's exact value is provider-generated (the fake mints
+    // `call_Bash_<n>`): assert its prefix so the contract stays pinned to
+    // the tool identity without coupling to the uniqueness counter.
     expect(toolUseParts[0]).toMatchObject({
       type: 'tool_use',
-      tool_call_id: 'call_Bash',
       tool_name: 'Bash',
       input: { command: 'pwd' },
     });
+    expect(String(toolUseParts[0]!['tool_call_id'])).toMatch(/^call_Bash_\d+$/);
 
     const toolResultParts = rows.flatMap((row) =>
       Array.isArray(row['content'])
@@ -589,8 +592,10 @@ describe.skipIf(skipRust)('rust snapshot wiring satisfies the shared protocol co
     expect(toolResultParts.length).toBeGreaterThanOrEqual(1);
     expect(toolResultParts[0]).toMatchObject({
       type: 'tool_result',
-      tool_call_id: 'call_Bash',
     });
+    // The result pairs back onto the call's id — the same fake-minted
+    // `call_Bash_<n>` identity the tool_use part asserted above.
+    expect(String(toolResultParts[0]!['tool_call_id'])).toMatch(/^call_Bash_\d+$/);
     expect(typeof toolResultParts[0]['output']).toBe('string');
     expect(String(toolResultParts[0]['output'])).toContain('workspace');
 
@@ -662,10 +667,10 @@ describe.skipIf(skipRust)('rust snapshot wiring satisfies the shared protocol co
     expect(listToolCalls.length).toBeGreaterThanOrEqual(1);
     expect(listToolCalls[0]).toMatchObject({
       type: 'tool_use',
-      tool_call_id: 'call_Bash',
       tool_name: 'Bash',
       input: { command: 'pwd' },
     });
+    expect(String(listToolCalls[0]!['tool_call_id'])).toMatch(/^call_Bash_\d+$/);
   }, 60_000);
 
   it('should expose a running in_flight_turn with a string turn_id while a fire-mode turn is in flight (ADR-009 deviation)', async () => {

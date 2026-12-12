@@ -118,8 +118,10 @@ const emit = defineEmits<{
   'toggle-dock-panel': [panel: 'bash' | 'subagent' | 'todos'];
   'close-dock-panel': [];
   dismissTurnFailure: [index: number];
-  /** A background subagent chip was clicked — open its live detail panel. */
-  openAgent: [taskId: string];
+  /** A background subagent chip was clicked — open its agent surface (the
+   *  batch keyed by this task's parent tool call; a standalone task lands on
+   *  the synthetic surface). */
+  openSurface: [taskId: string];
   /** E9: a file chip in the composer was clicked — open its preview. */
   openFile: [target: FilePreviewRequest];
 }>();
@@ -249,7 +251,7 @@ defineExpose({ loadForEdit, loadAttachmentsForEdit, focus, handleStaleFileRefere
             v-else-if="dockPanel === 'subagent'"
             :tasks="subagentTasks"
             @cancel="emit('cancelTask', $event)"
-            @open="emit('openAgent', $event)"
+            @open="emit('openSurface', $event)"
           />
           <TodoCard
             v-else-if="dockPanel === 'todos'"

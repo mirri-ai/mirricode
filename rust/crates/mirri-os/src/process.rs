@@ -38,6 +38,11 @@ pub struct ExecOptions {
     /// that want a timeout should wrap the resulting [`ChildProcess`] wait
     /// with `tokio::time::timeout` or use [`run_to_completion`].
     pub timeout_ms: Option<u64>,
+    /// The command fence (P-006 M0): when `Some`, the spawned command tree's
+    /// file writes are confined to the fence's allow roots — on macOS via a
+    /// Seatbelt profile; other platforms fail closed. `None` (the default
+    /// at every legacy call site) spawns unfenced.
+    pub fence: Option<crate::fence::CommandFence>,
 }
 
 /// A running child process with access to its stdio streams.
@@ -254,6 +259,33 @@ fn configure_spawn_hygiene(command: &mut std::process::Command) {
     }
 }
 
+/// Wrap `cmd args` into a sandbox-exec invocation carrying the fence's
+/// Seatbelt profile (macOS; SDR-001 / ADR-001). sandbox-exec execs the
+/// target rather than forking a child, so the spawned pid/pgid identity is
+/// unchanged by the wrapper.
+#[cfg(target_os = "macos")]
+pub(crate) fn wrap_fenced_argv(
+    cmd: &str,
+    args: &[&str],
+    fence: &crate::fence::CommandFence,
+) -> anyhow::Result<(String, Vec<String>)> {
+    let profile = crate::fence::sbpl_profile(&fence.allow_roots);
+    let mut argv = vec!["-p".to_string(), profile, "--".to_string(), cmd.to_string()];
+    argv.extend(args.iter().map(|s| s.to_string()));
+    Ok(("/usr/bin/sandbox-exec".to_string(), argv))
+}
+
+/// Non-macOS M0 scope: a requested fence is a hard error, never a silent
+/// unfenced run (SDR-001 D5 fail-closed).
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn wrap_fenced_argv(
+    _cmd: &str,
+    _args: &[&str],
+    _fence: &crate::fence::CommandFence,
+) -> anyhow::Result<(String, Vec<String>)> {
+    anyhow::bail!("command fence requires macOS (P-006 M0 scope); refusing to spawn unfenced")
+}
+
 /// Create a pre-configured `std::process::Command`: Windows sets
 /// `CREATE_NO_WINDOW`; Unix sets `process_group(0)`. The caller keeps the
 /// native `Command` — chain `.args()`/`.env()`/`.current_dir()` freely.
@@ -308,7 +340,21 @@ impl OsProcess for LocalProcess {
         args: &[&str],
         opts: &ExecOptions,
     ) -> anyhow::Result<ChildProcess> {
-        let mut command = Self::build_command(cmd, args, opts);
+        // The fence wraps the argv before build_command: on macOS the wrapper
+        // is /usr/bin/sandbox-exec, which execs the target — so the pid we
+        // capture is the command itself and the pid/pgid identity the
+        // group-kill contract relies on survives. Other platforms fail closed
+        // (SDR-001 D5): a present fence must never degrade into an unfenced
+        // run.
+        let (wrapped_cmd, wrapped_args): (String, Vec<String>) = match &opts.fence {
+            Some(fence) => wrap_fenced_argv(cmd, args, fence)?,
+            None => (
+                cmd.to_string(),
+                args.iter().map(|s| s.to_string()).collect(),
+            ),
+        };
+        let arg_refs: Vec<&str> = wrapped_args.iter().map(String::as_str).collect();
+        let mut command = Self::build_command(&wrapped_cmd, &arg_refs, opts);
         let mut child = command
             .spawn()
             .with_context(|| format!("failed to spawn command: {cmd}"))?;
@@ -351,8 +397,15 @@ impl OsProcess for LocalProcess {
         let merged_opts = ExecOptions {
             cwd: opts.cwd.clone(),
             env: merged,
-            env_remove: Vec::new(),
+            // Carry the caller's remove set forward: the extra vars are
+            // merged into `env` above, which wins over `env_remove` in the
+            // child, so a set name stays removed exactly as the caller asked.
+            env_remove: opts.env_remove.clone(),
             timeout_ms: opts.timeout_ms,
+            // Rebuilding from `opts` must carry the caller's fence forward —
+            // dropping it here would silently degrade into an unfenced run
+            // (SDR-001 D5 fail-closed).
+            fence: opts.fence.clone(),
         };
         // Disambiguate from `DynOsProcess::exec` (LocalProcess implements
         // both traits): this impl's `exec_with_env` delegates to its own
@@ -943,8 +996,13 @@ pub trait DynOsProcess: Send + Sync {
             let merged_opts = ExecOptions {
                 cwd: opts.cwd.clone(),
                 env: merged,
-            env_remove: Vec::new(),
+                // Same fix as `OsProcess::exec_with_env`: the caller's remove
+                // set must survive the rebuild.
+                env_remove: opts.env_remove.clone(),
                 timeout_ms: opts.timeout_ms,
+                // Same fail-closed rule as `OsProcess::exec_with_env`: the
+                // rebuilt options keep the caller's fence (SDR-001 D5).
+                fence: opts.fence.clone(),
             };
             self.exec(cmd, args, &merged_opts).await
         })
@@ -1040,6 +1098,7 @@ mod tests {
             env: std::collections::HashMap::new(),
             env_remove: Vec::new(),
             timeout_ms: None,
+            fence: None,
         };
         let mut child: ChildProcess = OsProcess::exec(&process, "true", &[], &opts)
             .await
@@ -1182,13 +1241,18 @@ mod tests {
         assert!(!super::process_is_still_active(260));
         // ERROR_ACCESS_DENIED is the documented OpenProcess "exists but not
         // ours to open" error; every other error code reads as no-such-pid.
-        assert!(super::open_failure_is_access_denied(super::ERROR_ACCESS_DENIED));
+        assert!(super::open_failure_is_access_denied(
+            super::ERROR_ACCESS_DENIED
+        ));
         assert!(!super::open_failure_is_access_denied(87)); // ERROR_INVALID_PARAMETER
         // The FILETIME → start-ticks conversion must be exact and must map
         // the epoch origins the way the doc comment pins: 100 ns units
         // since 1601 in, nanoseconds since 1970 out. 0x19db1de_d53e8000 is
         // the FILETIME of the 1970 epoch itself.
-        assert_eq!(super::filetime_to_start_ticks((0xd53e_8000, 0x19d_b1de)), Some(0));
+        assert_eq!(
+            super::filetime_to_start_ticks((0xd53e_8000, 0x19d_b1de)),
+            Some(0)
+        );
         assert_eq!(
             super::filetime_to_start_ticks((0, 0)),
             None,
@@ -1259,6 +1323,154 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
     }
 
+    /// Given options that remove a variable and carry a fence, when the
+    /// command runs through the rebuild-and-delegate `exec_with_env`
+    /// default, then the child still loses the removed variable and the
+    /// rebuilt options keep the fence (on macOS the fenced write to the
+    /// allow root succeeds, to an outside path fails; off macOS the fence
+    /// stays fail-closed).
+    #[tokio::test]
+    async fn should_pass_env_remove_and_fence_through_when_exec_with_env_rebuilds() {
+        use super::{DynChildProcess, DynOsProcess, ExecOptions, LocalProcess};
+
+        #[derive(Debug, Default)]
+        struct DelegatingProcess;
+
+        impl DynOsProcess for DelegatingProcess {
+            fn exec<'a>(
+                &'a self,
+                cmd: &'a str,
+                args: &'a [&'a str],
+                opts: &'a ExecOptions,
+            ) -> super::DynProcessFuture<'a, anyhow::Result<Box<dyn DynChildProcess>>> {
+                // The process is stateless, so the concrete child type is
+                // fine here — this harness only needs the rebuilt options.
+                <LocalProcess as DynOsProcess>::exec(&LocalProcess, cmd, args, opts)
+            }
+        }
+
+        // The fence's allow root must be a path that is allowed ONLY through
+        // the fence: the crate's own directory, never the temp tree.
+        let allowed = std::env::current_dir()
+            .unwrap_or_else(|_| std::path::PathBuf::from("."))
+            .join("target")
+            .join("test-env-remove-fence")
+            .join(format!("{}", std::process::id()));
+        std::fs::create_dir_all(&allowed).expect("create allow root");
+
+        // Given options that remove a variable and fence the writes
+        let mut env = std::collections::HashMap::new();
+        env.insert(
+            "MIRRI_ENV_REMOVE_PROBE".to_string(),
+            "visible".to_string(),
+        );
+        let opts = ExecOptions {
+            env,
+            env_remove: vec!["MIRRI_ENV_REMOVE_PROBE".to_string()],
+            fence: Some(crate::fence::CommandFence {
+                allow_roots: vec![allowed.clone()],
+            }),
+            ..ExecOptions::default()
+        };
+        let process = DelegatingProcess;
+
+        #[cfg(target_os = "macos")]
+        {
+            let inside = allowed.join("inside.txt");
+            let _ = std::fs::remove_file(&inside);
+            let outside = std::path::PathBuf::from("/mirri-no-such-root/outside.txt");
+
+            // When the command runs via exec_with_env's rebuild-and-delegate path
+            let mut child = process
+                .exec_with_env(
+                    "sh",
+                    &[
+                        "-c",
+                        &format!(
+                            "test -z \"${{MIRRI_ENV_REMOVE_PROBE+x}}\" && echo REMOVED; \
+                             echo x > {inside:?} && echo INSIDE_OK",
+                        ),
+                    ],
+                    std::collections::HashMap::new(),
+                    &opts,
+                )
+                .await
+                .expect("fenced spawn through exec_with_env");
+            let mut stdout = String::new();
+            if let Some(mut out) = child.take_stdout() {
+                use tokio::io::AsyncReadExt;
+                let _ = out.read_to_string(&mut stdout).await;
+            }
+            let code = child.wait().await.expect("wait");
+
+            // Then the removed variable stayed removed and the fence survived
+            assert!(
+                stdout.contains("REMOVED"),
+                "env_remove must survive the rebuild: {stdout}"
+            );
+            assert_eq!(code, 0, "stdout: {stdout}");
+            assert!(inside.exists(), "the fenced inside write must land");
+            let _ = std::fs::remove_file(&inside);
+
+            // And an outside write is still denied — the fence was carried.
+            let mut child = process
+                .exec_with_env(
+                    "sh",
+                    &["-c", &format!("echo x > {outside:?}")],
+                    std::collections::HashMap::new(),
+                    &opts,
+                )
+                .await
+                .expect("fenced spawn through exec_with_env");
+            let _ = child.wait().await.expect("wait");
+            assert!(
+                !outside.exists(),
+                "the outside write must be denied: the fence was dropped by the rebuild"
+            );
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            // Off macOS a carried fence is fail-closed: the spawn errors
+            // before the child runs. So the env_remove contract is proven
+            // unfenced, and the fence contract is proven by the refusal — a
+            // fence dropped by the rebuild would let the command run.
+
+            // Then the removed variable stayed removed through the rebuild
+            let unfenced = ExecOptions {
+                fence: None,
+                ..opts.clone()
+            };
+            let mut child = process
+                .exec_with_env(
+                    "sh",
+                    &["-c", "test -z \"${MIRRI_ENV_REMOVE_PROBE+x}\" && echo REMOVED"],
+                    std::collections::HashMap::new(),
+                    &unfenced,
+                )
+                .await
+                .expect("env_remove spawn through exec_with_env");
+            let mut stdout = String::new();
+            if let Some(mut out) = child.take_stdout() {
+                use tokio::io::AsyncReadExt;
+                let _ = out.read_to_string(&mut stdout).await;
+            }
+            assert!(
+                stdout.contains("REMOVED"),
+                "env_remove must survive the rebuild: {stdout}"
+            );
+
+            // And a carried fence still fails closed through the rebuild
+            let result = process
+                .exec_with_env("true", &[], std::collections::HashMap::new(), &opts)
+                .await;
+            let err = result.err().expect("a carried fence off macOS must fail");
+            assert!(
+                err.to_string().contains("requires macOS"),
+                "the fence must survive the rebuild: {err}"
+            );
+        }
+    }
+
     #[test]
     #[cfg(unix)]
     fn should_terminate_an_empty_or_dead_group_when_terminating() {
@@ -1270,5 +1482,29 @@ mod tests {
         let pgid = child.id() as i32;
         let _ = child.wait();
         assert!(super::terminate_group(pgid).is_ok());
+    }
+
+    /// Given an exec request carrying a fence on a platform without a fence
+    /// mechanism, when the process is launched, then it fails closed with an
+    /// error and never spawns an unfenced run (SDR-001 D5). On macOS the
+    /// positive path is covered by `fence::integration_tests`.
+    #[tokio::test]
+    #[cfg(not(target_os = "macos"))]
+    async fn should_refuse_to_spawn_when_a_fence_is_requested_off_macos() {
+        use super::{ExecOptions, LocalProcess, OsProcess};
+
+        let opts = ExecOptions {
+            fence: Some(crate::fence::CommandFence {
+                allow_roots: vec![std::path::PathBuf::from("/ws")],
+            }),
+            ..ExecOptions::default()
+        };
+        // `true` would answer instantly if the fence were silently dropped.
+        let result = OsProcess::exec(&LocalProcess, "true", &[], &opts).await;
+        let err = result.err().expect("a fenced exec off macOS must fail");
+        assert!(
+            err.to_string().contains("requires macOS"),
+            "the error must name the missing platform mechanism: {err}"
+        );
     }
 }

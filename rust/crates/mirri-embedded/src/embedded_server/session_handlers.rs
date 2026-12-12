@@ -6975,6 +6975,33 @@ impl EmbeddedServer {
             );
         };
 
+        // The `!` face fences on the session's main-agent mode through the
+        // same policy the model's commands use (P-006 M1 Task 3, §3.3a
+        // "the fence semantics match the model's commands"). The mode is read
+        // at dispatch; the config section and the workspace sandbox come from
+        // the session's own state, exactly like the Bash tool's inputs.
+        let fence = {
+            let session_workspace = session.workspace_paths();
+            let fence_config = {
+                let agent_config = agent.config();
+                let agent_config = agent_config.read().unwrap_or_else(|e| e.into_inner());
+                agent_config.command_fence_config.clone()
+            };
+            let default_config = mirri_core::config::CommandFenceConfig::default();
+            match session_workspace {
+                Some(workspace) => mirri_core::tools::fence_policy::CommandFencePolicy::resolve(
+                    &agent.permission_manager().mode(),
+                    &workspace,
+                    fence_config.as_deref().unwrap_or(&default_config),
+                    &mirri_os::os_home_dir().unwrap_or_default(),
+                )
+                .fence,
+                // No workspace sandbox → no defined allow roots → unfenced
+                // (the same input-presence rule the tool registration uses).
+                None => None,
+            }
+        };
+
         let result = mirri_core::shell_command::run_shell_command(
             mirri_core::shell_command::ShellRunTarget {
                 session_id: params.session_id.clone(),
@@ -6986,6 +7013,7 @@ impl EmbeddedServer {
                 // default (the local host process) — AgentScopeConfig's
                 // `tool_io` default covers the agent-side tools.
                 process: Arc::new(mirri_os::LocalProcess::new()),
+                fence,
             },
             &params.command,
             params.command_id.as_deref(),

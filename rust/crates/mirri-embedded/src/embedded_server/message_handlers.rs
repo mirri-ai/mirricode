@@ -307,6 +307,11 @@ pub(super) struct RunEngineTurnInputs {
     pub turn_abort_guard: Option<mirri_core::loop_engine::TurnAbortGuard>,
     pub session_halted: Option<mirri_core::loop_engine::TurnAbortGuard>,
     pub stall_log_ids: (String, String),
+    /// The session sandbox the command fence's roots read from (P-006 M1);
+    /// `None` leaves the flow's fence reporting off.
+    pub workspace_paths: Option<Arc<mirri_core::tools::WorkspacePaths>>,
+    /// The `[command-fence]` section (P-006 M1).
+    pub command_fence_config: Option<Arc<mirri_core::config::CommandFenceConfig>>,
 }
 
 /// Run one engine turn on the blocking pool, under the
@@ -327,7 +332,7 @@ pub(super) struct RunEngineTurnInputs {
 /// `#[allow(clippy::too_many_arguments)]` matches the codebase convention
 /// for the engine-loop plumbing (see `TurnFlow::run_one_turn`).
 pub(super) async fn run_engine_turn(inputs: RunEngineTurnInputs) -> Result<TurnEndResult, EngineTurnError> {
-    let RunEngineTurnInputs { flow_handle, turn_origin, agent_hook_engine, external_hook_env, flag_registry, agent_tools, memory, llm_resolver, prompt, origin, with_skills, live_callback, wire_turn_id, wire_recorder, permission_manager, reverse_rpc_callback, task_manager, todo_list, interaction_kernel, cancel, stall_timeout, backstop_timeout, turn_abort_guard, session_halted, stall_log_ids } = inputs;
+    let RunEngineTurnInputs { flow_handle, turn_origin, agent_hook_engine, external_hook_env, flag_registry, agent_tools, memory, llm_resolver, prompt, origin, with_skills, live_callback, wire_turn_id, wire_recorder, permission_manager, reverse_rpc_callback, task_manager, todo_list, interaction_kernel, cancel, stall_timeout, backstop_timeout, turn_abort_guard, session_halted, stall_log_ids, workspace_paths, command_fence_config } = inputs;
     // The ADR-006 pull-model registry: fetch the turn's wait registry from
     // ADR-006: the registry handle is NOT taken here — the turn mints a
     // fresh registry per turn (run_one_turn_inner), so an up-front handle
@@ -388,6 +393,14 @@ pub(super) async fn run_engine_turn(inputs: RunEngineTurnInputs) -> Result<TurnE
         // layer, so the turn's hooks resolve flags through the same
         // env → config → defaults chain as the TS engine.
         turn_flow.set_flag_registry(flag_registry);
+        // P-006 M1: the same fence inputs the agent's Bash tool holds, so
+        // an auto-mode command run admitted unconfined becomes the
+        // `command_fence_auto_bypass` telemetry event.
+        turn_flow.set_command_fence_from(
+            Arc::clone(&permission_manager),
+            workspace_paths.clone(),
+            command_fence_config.clone(),
+        );
         turn_flow.set_permission_manager(permission_manager);
         turn_flow.set_reverse_rpc_callback(reverse_rpc_callback);
         turn_flow.set_task_manager(task_manager);
@@ -1811,6 +1824,8 @@ impl EmbeddedServer {
         turn_abort_guard,
         session_halted: None,
         stall_log_ids: (params.session_id.clone(), agent_id.clone()),
+        workspace_paths: session.workspace_paths(),
+        command_fence_config: session.config().command_fence_config.clone(),
     })
                 .await;
                 let turn_end = match turn_end {
@@ -2099,6 +2114,8 @@ impl EmbeddedServer {
         turn_abort_guard,
         session_halted: None,
         stall_log_ids: (session_id.clone(), task_agent_id.clone()),
+        workspace_paths: task_session.workspace_paths(),
+        command_fence_config: task_session.config().command_fence_config.clone(),
     })
                     .await;
 
@@ -3255,6 +3272,8 @@ impl EmbeddedServer {
         turn_abort_guard,
         session_halted: None,
         stall_log_ids: (session_id.clone(), agent_id.clone()),
+        workspace_paths: task_session.workspace_paths(),
+        command_fence_config: task_session.config().command_fence_config.clone(),
     })
             .await;
 

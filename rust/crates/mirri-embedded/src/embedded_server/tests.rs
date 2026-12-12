@@ -12028,6 +12028,159 @@ async fn should_detach_to_background_task_when_the_shell_foreground_timeout_elap
     assert!(saw_started, "shell.started must precede the detach");
 }
 
+/// A scratch directory guaranteed OUTSIDE every allow root of the tests
+/// below: the workspace `target/` tree (`CARGO_MANIFEST_DIR` skips the OS
+/// temp tree, which the fence unconditionally allows — a `tempdir()` there
+/// would make the write succeed and prove nothing).
+#[cfg(target_os = "macos")]
+fn fence_outside_scratch_dir(name: &str) -> std::path::PathBuf {
+    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("target")
+        .join("test-fence-outside-bang")
+        .join(format!("{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create outside scratch dir");
+    dir
+}
+
+/// Given a yolo-mode session with the fence flag on, when the user's `!`
+/// command writes outside the workspace, then the run fails with the
+/// additional-dirs guidance on stderr and the file never appears — the `!`
+/// face is fenced by the session's main-agent mode, exactly like the
+/// model's Bash commands.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn should_fence_a_bang_command_write_outside_the_workspace_when_yolo_and_flag_on() {
+    // Given
+    let mut env = mirri_test_support::env::async_lock().await;
+    env.set("MIRRI_COMMAND_FENCE", "1");
+    let (server, _tmp) = test_server(None);
+    let created = server
+        .call_method("createSession", json!({}))
+        .await
+        .unwrap();
+    let session_id = created["id"].as_str().unwrap().to_string();
+    server
+        .call_method(
+            "agent.setPermission",
+            json!({ "session_id": session_id, "mode": "yolo" }),
+        )
+        .await
+        .unwrap();
+    let target = fence_outside_scratch_dir("bang-yolo-deny").join("f.txt");
+    let _ = std::fs::remove_file(&target);
+
+    // When
+    let result = server
+        .call_method(
+            "runShellCommand",
+            json!({
+                "sessionId": session_id,
+                "command": format!("echo x > {target:?}"),
+                "commandId": "cmd-fenced-write",
+            }),
+        )
+        .await
+        .expect("shell.run must dispatch");
+
+    // Then
+    assert_eq!(result["isError"], true, "the denied write must fail: {result}");
+    assert!(
+        result["stderr"]
+            .as_str()
+            .is_some_and(|stderr| stderr.contains("[command-fence]")),
+        "a fenced failure carries the guidance: {result}"
+    );
+    assert!(!target.exists(), "the outside file must not be created");
+}
+
+/// Given a yolo-mode session with the fence flag on, when the user's `!`
+/// command writes INSIDE the workspace, then it succeeds and carries no
+/// guidance — the fence allows the authorized root.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn should_allow_a_bang_command_write_inside_the_workspace_when_yolo_and_flag_on() {
+    // Given
+    let mut env = mirri_test_support::env::async_lock().await;
+    env.set("MIRRI_COMMAND_FENCE", "1");
+    let (server, tmp) = test_server(None);
+    let created = server
+        .call_method("createSession", json!({}))
+        .await
+        .unwrap();
+    let session_id = created["id"].as_str().unwrap().to_string();
+    server
+        .call_method(
+            "agent.setPermission",
+            json!({ "session_id": session_id, "mode": "yolo" }),
+        )
+        .await
+        .unwrap();
+    let target = tmp.path().join("inside.txt");
+
+    // When
+    let result = server
+        .call_method(
+            "runShellCommand",
+            json!({
+                "sessionId": session_id,
+                "command": format!("echo x > {target:?}"),
+                "commandId": "cmd-fenced-inside",
+            }),
+        )
+        .await
+        .expect("shell.run must dispatch");
+
+    // Then
+    assert_eq!(result["isError"], false, "the workspace write must pass: {result}");
+    assert!(target.exists(), "the inside write must land");
+}
+
+/// Given an auto-mode session with the fence flag on, when the user's `!`
+/// command writes outside the workspace, then it lands — the `!` face reads
+/// the same no-fence auto semantics as the model's commands.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn should_allow_a_bang_command_write_outside_when_auto_and_flag_on() {
+    // Given
+    let mut env = mirri_test_support::env::async_lock().await;
+    env.set("MIRRI_COMMAND_FENCE", "1");
+    let (server, _tmp) = test_server(None);
+    let created = server
+        .call_method("createSession", json!({}))
+        .await
+        .unwrap();
+    let session_id = created["id"].as_str().unwrap().to_string();
+    server
+        .call_method(
+            "agent.setPermission",
+            json!({ "session_id": session_id, "mode": "auto" }),
+        )
+        .await
+        .unwrap();
+    let target = fence_outside_scratch_dir("bang-auto-allowed").join("f.txt");
+    let _ = std::fs::remove_file(&target);
+
+    // When
+    let result = server
+        .call_method(
+            "runShellCommand",
+            json!({
+                "sessionId": session_id,
+                "command": format!("echo x > {target:?}"),
+                "commandId": "cmd-auto-write",
+            }),
+        )
+        .await
+        .expect("shell.run must dispatch");
+
+    // Then
+    assert_eq!(result["isError"], false, "auto is unfenced: {result}");
+    assert!(target.exists(), "the auto-mode outside write must land");
+    let _ = std::fs::remove_file(&target);
+}
+
 /// Given a slow command under the default foreground window, when
 /// `cancelShellCommand` arrives, then the run settles as an error without
 /// registering a background task.

@@ -385,7 +385,11 @@ Translate these shell idioms to the dedicated tool instead — plain shell file 
 - `echo` / `printf` to talk to the user -> reply in text
 
 The dedicated tools resolve paths through the workspace access policy, cap their output, and render in the per-tool approval UI — that is why they are worth reaching for whenever one fits.
+
+Long output is safe: the model-visible view is capped (head + tail windows with an elision notice), the output is saved to a per-command log (when the command produced output; the retained tail when it overflows the in-memory cap — the elision notice states which), and the result carries the task id + log path to page through it. Never pipe a command through 'tail'/'head'/'sed -n' to save context — that hides the real exit code and makes the pre-pipe output unrecoverable. Redirect to a file and inspect it (Read/Grep) when you need to find something.
 ```
+
+`${SHELL_NAME}` 为模板占位（运行时替换为宿主 shell 名，如 `bash` / `zsh`）。末段「Long output is safe …」为批次 1 的输出契约声明（US-OC4）：断言与运行行为一一对应——视图有界（首尾窗口 + 省略披露）、输出自动落盘（仅当命令有输出；超内存上限时保留的是尾部，省略披露行说明保留口径）、结果携带 task_id + 日志路径、**勿在命令内自拼截断管道**。截断管道告警（US-OC3）与严格模式属批次 2，Bash 描述在此之间的落差（描述劝阻、行为未披露）按 US-OC3 批次交付补齐。
 
 描述要点（与代码现状一致）：
 - 命令缺省在会话工作目录执行；需要其他目录时**传 `cwd` 参数而不是在命令里 `cd`**——参数是工作区边界与授权规则可见的入口。
@@ -411,7 +415,10 @@ schema 级校验：后台 `timeout` 超上限 `timeout must be ≤ 86400s (backg
 - 前台成功有输出：stdout 与 stderr 按到达顺序交错合并（单一 merged 流式缓冲，无分隔标记）；无输出时 `Command executed successfully.`。
 - 前台非零退出：`Command failed with exit code: N.`；此前无已捕获输出时先补一行 `Process exited with code N`。
 - 前台内存保护（1 MiB 环形缓冲）：合并输出总量超过 1 MiB 时丢最旧保最新，丢弃发生时结果以披露行开头——`[Output truncated: kept the last {kept} bytes, dropped {dropped} bytes from the start]`；未触发丢弃时输出逐字节不变。
-- 前台超模型可见预算（50,000 字节）：完整输出经通用截断器落盘并替换为预览块（`Tool output exceeded 50000 bytes; showing a preview only.` + 元数据 + `output_path` + `next_step: Use Read with output_path to page through the full output.`）。
+- 模型可见视图（US-OC2，Bash 与 PowerShell 共享）：暴露给模型的命令输出有界于 16 KiB（首尾各 8 KiB）——预算内输出逐字节透传（**零侵扰**：输出内容与现状完全一致，不引入任何省略标记）；超出预算时保留首部窗口与尾部窗口，两者之间插入一行省略披露——`[Output elided: kept first 8 KiB + last 8 KiB of {total} bytes]`，有留存句柄时同一行以 `; saved output: {handle}]` 收尾（省略与取回指引成对出现，不出现「有省略但无指引」的悬空态）。`{total}` 播报视图输入的总字节（保留缓冲口径），头部丢弃量由上一行的内存保护披露单独陈述。窗口边界对齐 UTF-8 字符边界；行对齐是尽力语义（首窗对齐到行首、尾窗对齐到行尾，无换行的字节流退化为字节对齐）。视图先于通用截断器生成，16 KiB 视图恒在截断器 50,000 字节预算内——**Bash 的结果不落入通用截断器**（其结果到达截断器时恒在预算内）。
+- 前台命令**自然结束**（成功或失败）且存在留存时，结果尾部附一行取回句柄——`Output saved: {n} bytes. Retrieve with TaskOutput id: {task_id} (log: {path}).`；`{n}` 为本次实际落盘字节数（超长输出播报实际落盘量，不用「全量」措辞），TaskOutput 按任务 id 寻址为主取回姿势，日志路径为附带披露（按路径 Read 维持既有审批语义）。**行序固定**：正文 → 状态行 → 句柄行。**出现条件**：落盘成功且实际落盘字节数大于 0，且命令有输出——无持久层、落盘失败、零字节或空输出时**不**出现句柄行（宣称留存则必须真的留存）；取消路径不附句柄（取消结果大概率不可见，真实读取面是事后 TaskOutput）。
+- 前台超时转后台：`foreground_output:` 段（含丢弃披露行）同样经视图预算约束；发生省略时披露行以 `; saved output: task {task_id}]` 收尾——指向仍在运行的任务行，而非已结算的日志（任务未结束，字节数会失真）；task_id 元数据块不变。
+- 通用截断器（50,000 字节）对 Bash/PowerShell 结果恒不触发（视图层先于截断器、且压至 16 KiB），其预览块形态（`Tool output exceeded 50000 bytes; showing a preview only.` + 元数据 + `output_path`）不再是命令结果的恢复路径供给者。
 - 后台启动成功（元数据块）：`task_id`、`description`、`status: running`，及 `next_step: The task runs in the background — you will be automatically notified when it completes — that notification is the only completion signal. Continue with your current work. A single non-blocking TaskOutput snapshot is allowed only with a reason (unusual silence, the user asks, a suspected hang), at most once every few minutes; never wait on it with block=true.`、`next_step: Use TaskStop only if the task must be cancelled.`。
 - 前台超时转后台（默认行为）：可带 `reason: exceeded the foreground limit — automatically moved to background` 行（用户主动转后台无此行）；元数据块含 `task_id`、`description`、`status: running`、`automatic_notification: true`、`next_step: The task now runs in the background. You will be automatically notified when it completes — that notification is the only completion signal. Continue with your current work. A single non-blocking TaskOutput snapshot is allowed only with a reason (unusual silence, the user asks, a suspected hang), at most once every few minutes; never wait on it with block=true.`、`human_shell_hint: Tell the human to run /tasks to open the interactive background-task panel.`；前台已捕获输出追加 `foreground_output:` 段（含丢弃披露行）。任务 id 前缀 `task-`。
 - 静默预警（引擎侧兜底推送，B-ADR-16，与终态通知独立的注入路径）：后台命令任务静默时长超过会话配置阈值（`[task] silence_warn_secs`，默认 300 秒，0 = 关闭）时，注入一条**合成用户消息**（模型是受众；发起者忙则停靠至当前回合、闲则自起新回合）：`<background-task-silence-warning task_id="…" (command: …)>` 包裹的事实性陈述——任务描述 + 静默时长（`The background task "…" has produced no output for 5m30s.`）+ 尾部输出摘要（约 2 KB，无输出时如实说明）+ 行动指引（用 TaskOutput 查看明细、TaskStop 停止、或确认健康后继续）+ 任务带二次截止时的重布防剩余时长提示。每个静默周期至多一次（新输出到达即重置周期）；仅后台进程类任务；终态任务不预警；用户侧任务面板的静默标记是消费端参考项（非引擎对齐面）。
@@ -425,9 +432,11 @@ schema 级校验：后台 `timeout` 超上限 `timeout must be ≤ 86400s (backg
 | spawn 失败 | `Bash failed to execute: {error}`（前台）/ 任务行记 `Bash tool: {error}`（Windows shell 解析失败） |
 | 回合取消 | `command cancelled`（exit_code -1，任务行结算 stopped） |
 
-**非功能**：前台默认 60s、上限 300s（超上限钳制）；后台默认 600s、上限 86400s（超上限拒绝）；`disable_timeout` 前台后台均生效（前台无超时 + 回合取消仍可终止）；前台超时转后台并重布防为后台超时；两阶段杀灭（SIGTERM → 5s 宽限 → SIGKILL）；前台合并输出环形缓冲 1 MiB（丢头保尾 + 丢弃量披露）、模型可见预算 50,000 字节（通用截断器落盘恢复）；每次调用全新 shell（变量/目录/历史不保留）；cwd 经 `ExecOptions.cwd` 直接传给子进程（无 `cd` 包装）；stdin 立即关闭（交互命令收 EOF）；凭证类环境变量剔除（受管注入名永不入剔除集，`[bash] env_allowlist` 豁免）。
+**非功能**：前台默认 60s、上限 300s（超上限钳制）；后台默认 600s、上限 86400s（超上限拒绝）；`disable_timeout` 前台后台均生效（前台无超时 + 回合取消仍可终止）；前台超时转后台并重布防为后台超时；两阶段杀灭（SIGTERM → 5s 宽限 → SIGKILL）；前台合并输出环形缓冲 1 MiB（丢头保尾 + 丢弃量披露）、模型可见视图 16 KiB（首尾各半，通用截断器对命令结果恒不触发）、自然完成结果携带取回句柄（`task-` 任务 id + 落盘字节数 + 日志路径）；每次调用全新 shell（变量/目录/历史不保留）；cwd 经 `ExecOptions.cwd` 直接传给子进程（无 `cd` 包装）；stdin 立即关闭（交互命令收 EOF）；凭证类环境变量剔除（受管注入名永不入剔除集，`[bash] env_allowlist` 豁免）。
 
 **界面呈现**：工具行以目录徽标（workspace/worktree/子目录/其他目录）+ 命令文本呈现，`cd … &&` 前缀折叠为徽标；运行中显示实时耗时（ADR-7）、可主动转后台（US2.6）；任务行尾部增量与静默时长经任务面板可见。
+
+> **输出契约批次 1 已按代码收敛**（2026-12-09，见文末 SDR-011）：模型可见视图 16 KiB 首尾各半、自然完成结果的取回句柄行、行序（正文 → 状态行 → 句柄行）、零侵扰语义、转后台 `foreground_output` 段的视图与 notice 形态，以 [tools/output-contract-design.md](tools/output-contract-design.md) OC-ADR-1/2/3/5 为设计事实源。
 
 ### 2.2 FetchURL
 
@@ -1525,3 +1534,11 @@ Guidelines:
 
 - §2.1 Bash：命令判别为引号/转义/here-doc 感知的文本级匹配（引号内文本不产生独立命令段）；受保护目录判定覆盖 Windows 等价拼写与云重定向规范形，Windows 增系统类目（UAC 对应性待 Windows 环境实证）；系统类目扫描不做平台裁剪——Windows 拼写的命令文本在任何平台都触发类目询问（macOS/Linux 上属保守多问，方向是问而不放行），授权目标为折叠类目形（如 `c:/windows/system32`），非平台原生拼写。
 - §0.5 路径守卫："不解析符号链接"表述以 [path-guard-design.md](tools/path-guard-design.md) US-PG3 裁决为准（批次 B 收敛）。
+
+### SDR-011（2026-12-09）：前台输出契约批次 1 收敛（随 output-contract 批次 1，F-24）
+
+- §2.1 Bash 输出契约：模型可见视图由「50,000 字节通用截断器预览」收敛为 **16 KiB 首尾各半视图**（预算内逐字节透传、零侵扰；超预算 `[Output elided: kept first 8 KiB + last 8 KiB of {total} bytes]`，有句柄时同一行以 `; saved output: {handle}]` 收尾）；自然完成（成功或失败）且落盘成功 + 实际落盘字节数 > 0 + 命令有输出时，结果尾部附取回句柄 `Output saved: {n} bytes. Retrieve with TaskOutput id: {task_id} (log: {path}).`（行序 正文 → 状态行 → 句柄行，取消路径不附）；转后台 `foreground_output:` 段同受视图约束，省略时 notice 以 `saved output: task {task_id}` 收尾（任务仍在运行，不播报字节数）；通用截断器对命令结果恒不触发。设计事实源 [tools/output-contract-design.md](tools/output-contract-design.md) OC-ADR-1/2/3/5；Bash 描述末段「Long output is safe …」为同批落地（US-OC4，四断言行为钉住）。
+- §2.1 非功能：模型可见预算由 50,000 字节（通用截断器落盘恢复）改为 16 KiB 视图（通用截断器对命令结果恒不触发），新增自然完成结果的取回句柄。
+- 不在本批：US-OC3 管道截断警告与严格模式（批次 2）；其描述面（PowerShell 检测覆盖面限定语）随批次 2 同批落地——本批 PS 无检测，描述不声明不存在的能力（[tools/output-contract-design.md](tools/output-contract-design.md) §4.4/§6 已按批次 2 项标注）。
+- [tools/bash-design.md](tools/bash-design.md) US-BH2 第 3 条（恢复路径沿用既有截断契约）的取代注记登记于该条邻近（OC-ADR-7）。
+

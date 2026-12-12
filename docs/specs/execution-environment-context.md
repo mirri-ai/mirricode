@@ -181,4 +181,70 @@ Rust 终端产品面完备：`terminal_pool.rs` 全 API（create/write/resize/ki
 
 ### 6.5 D-35 web 侧接线结论（B11/T3，2026-09-13）
 
+## 7. Rust 执行链与 OS 级沙箱立项事实（2026-12-12 增量）
+
+> 依据 P-006（OS 级沙箱）立项评估的侦察输出。本节为增量快照，不改写上文基线口径；行号以 2026-12-12 代码为准。上文 §1-§6 为 TS 双栈时代快照，本节起记录 Rust 内核现状。
+
+### 7.1 Rust 侧进程生成收口（沙箱的唯一可靠插入点）
+
+| 事实 | 位置 |
+|---|---|
+| `ExecOptions` 仅 cwd/env/env_remove/timeout 四字段，无 `pre_exec` 钩子位、无 env_clear | `rust/crates/mirri-os/src/process.rs:20-41` |
+| 所有生产 spawn 强制走 `new_command`/`new_tokio_command` 工厂（静态门禁脚本） | `scripts/check-spawn-usage.mjs:1-25` |
+| spawn 卫生：Windows `CREATE_NO_WINDOW`；Unix `process_group(0)`（子进程自成进程组，pgid=pid） | `rust/crates/mirri-os/src/process.rs:242-255` |
+| `LocalProcess::build_command`（env 合并、无 env_clear）与 `exec`（唯一 OS spawn 实现） | `rust/crates/mirri-os/src/process.rs:280-338` |
+| Bash 前台直接 `process.exec(shell, [shell_flag, command], &opts)` | `rust/crates/mirri-core/src/tools/bash.rs:1245` |
+| Bash 后台骨架 `run_external_command`（bash/PowerShell 共用）→ `process.exec` | `rust/crates/mirri-core/src/tools/bash.rs:701-703` |
+| `run_shell_command` 平台分支：Unix `("sh","-c")`；Windows `git_bash_for_bash_tool()` + `-c`（WO3-R1） | `rust/crates/mirri-core/src/tools/bash.rs:632-657` |
+| PowerShell 工具走同一 `run_external_command` 骨架 | `rust/crates/mirri-core/src/tools/powershell.rs:404-409` |
+| `!` 用户 shell 命令服务：provider 硬编码 `LocalProcess::new()`，绕过 ToolIo 注入链 | `rust/crates/mirri-embedded/src/embedded_server/session_handlers.rs:6988` |
+| 终端池（PTY）是独立 spawn 链（`openpty`+`setsid`+`TIOCSCTTY`），Bash 工具不使用它 | `rust/crates/mirri-os/src/pty/unix.rs:190-241`（白名单注释 `:187-189`） |
+| kill 语义：Unix 先 `killpg(SIGTERM)` 等 5 秒再 `killpg(SIGKILL)`；Windows 仅 `start_kill()`，无 Job Object、无进程树终止 | `rust/crates/mirri-os/src/process.rs:108-145` |
+| pgid 硬编码 `Some(pid)`（依赖 `process_group(0)` 的 pgid=pid 不变式） | `rust/crates/mirri-os/src/process.rs:320-323` |
+| 孤儿治理按进程组成员枚举终止（非 Unix 明确 Unsupported） | `rust/crates/mirri-os/src/process.rs:765-794`（调用面 `rust/crates/mirri-core/src/orphan_sweep.rs:354` 等） |
+| 前台超时不 kill 而是 ADR-4 转后台；真正的 kill 只发生在取消/释放/后台超限/TaskStop | `rust/crates/mirri-core/src/tools/bash.rs:1289-1316`、`:1512-1538` |
+
+### 7.2 授权面可复用资产（沙箱允许根的既有来源）
+
+| 事实 | 位置 |
+|---|---|
+| `WorkspacePaths`：会话级共享沙箱根 + 运行时可扩展附加目录（canonicalize 去重），引擎内一切"工作区内"判定的数据源 | `rust/crates/mirri-core/src/tools/path_security.rs:94-139` |
+| 目录授权 RPC（嵌入引擎）`session.addAdditionalDir` → 落盘 `<projectRoot>/.mirri-code/local.toml` | `rust/crates/mirri-embedded/src/embedded_server/session_handlers.rs:6789`、`rust/crates/mirri-embedded/src/embedded_server/additional_dirs.rs:9-11` |
+| serve 侧授权 sink：`apply_grant` 幂等扩根 + 可选持久化 | `rust/crates/mirri-server/src/rpc.rs:878-892` |
+| 授权决定入口 `approval.decide`（serve） | `rust/crates/mirri-server/src/rpc.rs:981` |
+| 会话批准存储与策略消费 | `rust/crates/mirri-core/src/permission/mod.rs:155-188`（存储）、`rust/crates/mirri-core/src/permission/policies.rs:690-716`（消费） |
+| 授权决定 wire 回放（`permission.record_approval_result` → resume 恢复） | `rust/crates/mirri-core/src/session/journal_route.rs:197`、`rust/crates/mirri-core/src/session/manager/restore.rs:1480-1488` |
+
+### 7.3 平台矩阵与桌面宿主（沙箱的平台约束）
+
+| 事实 | 位置 |
+|---|---|
+| CI 构建目标：macOS arm64/x64、Windows x64/arm64、Linux x64/arm64（musl 静态链接、zigbuild） | `.github/workflows/rust-native-build.yml:51`、`:56`、`:61`、`:66`、`:71`、`:76` |
+| Linux 产物为 musl 静态链接（landlock 为内核 syscall 可用；bwrap 依赖外部可执行文件，需运行时探测） | 同上 `:51` |
+| 桌面宿主：Electron 主进程 `spawn(serverBinaryPath, args, {detached: true, ...})`，引擎跑在用户登录会话 | `apps/mirri-desktop/src/main/server/daemon.ts:147-152` |
+| 打包后引擎位于 `<resources>/bin/<target>/mirri`（extraResources） | `apps/mirri-desktop/src/main/server-binary.ts:59-60`、`apps/mirri-desktop/electron-builder.config.cjs:55` |
+| hardened runtime 开启，entitlements 仅 JIT/动态库/DYLD 四项；**无** `com.apple.security.app-sandbox`——引擎本身是未沙箱进程 | `apps/mirri-desktop/electron-builder.config.cjs:59`、`apps/mirri-desktop/build/entitlements.mac.plist:7-22` |
+| 桌面会透传用户交互 shell 环境（PATH 依赖） | `apps/mirri-desktop/src/main/server/daemon.ts:265-266` |
+| 引擎单进程多线程（tokio），多工作区进程内路由——沙箱只能施加在 spawn 边界，不能给引擎进程整体套沙箱 | `rust/crates/mirri-server/src/rpc.rs:565-579` |
+
+### 7.4 YOLO 边界现状与事件背景（本增量的触发场景）
+
+权限策略链装配顺序（`rust/crates/mirri-core/src/permission/mod.rs:747-812`）中，`AutoModeApprovePolicy` 位于链首段（`:774`），但 `BashExecutionDirectoryAskPolicy`（`:780`）位于 `YoloModeApprovePolicy`（`:798`）**之前**，且 `WorkspaceBoundaryPolicy`（`:805`）位于其后——即：yolo 模式下 Bash 的 cwd/`cd` 目录审查与受保护目录审查仍然生效（先于模式放行），但**文件工具的路径越界审查与命令参数中的非 cwd/cd 路径**均不触发（前者被 yolo 放行覆盖，后者不在任何边界治理范围内——US-BH10 范围定义，`docs/specs/tool-calling-path-guard-context.md:85`）。模式放行优先于文件工具边界审查的部分是用户裁决的既定范围（`docs/specs/tools/bash-design.md:380`，B-ADR-14 范围披露——注：该披露的"Auto/Yolo 均先于目录审查"措辞与当前代码不完全一致，目录审查实际先于 yolo 放行）。2026-12 实际事件：YOLO 会话中 subagent 执行触碰家目录工具链路径（`~/.m2` 等）的命令，产品零问询，macOS 系统层弹出 TCC 授权窗——产品权限体系被整体绕过（该问题族的完整分析见工具调用域 `tool-calling-path-guard-context.md` §3、`docs/specs/tools/bash-design.md` B-ADR-9 背景）。
+
+### 7.5 竞品调研：deepseek-harness 沙箱体系（2026-12-12 仓库快照）
+
+> 外部竞品仓库本地副本 `../deepseek-harness`（只读调查；行号为当日快照）。引用裁决见立项提案文档（P-006），此处只记事实。
+
+| 机制 | 事实 | 位置 |
+|---|---|---|
+| 模式体系 | 沙箱模式（`read-only`/`workspace-write`/`danger-full-access`）与审批策略（`ask`/`never`）**两个正交开关**；用户预设只是开关捆绑，不参与放行判定 | `packages/sandbox/sandbox-policy/src/session-mode.ts:42`、`packages/interaction/user-approval/src/index.ts:59-72`、`packages/interaction/permission-presets/src/index.ts:177-194` |
+| 命令文本治理 | **零命令文本路径分析**：Bash 工具原样透传命令给执行器，无 AST/正则扫描参数路径；`workdir` 只拼接到会话 cwd，不校验界外 | `packages/shell/tool-bash/src/index.ts:523-575`、`:177-183` |
+| 内核沙箱 | macOS `sandbox-exec` + SBPL profile（`(allow default)(deny file-write*)` + 按根 `(subpath ...)` 允许写）；Linux bwrap 优先、Landlock 兜底；Windows 受限令牌 + ACL 写入 SID（自报 partial） | `packages/sandbox/sandbox-local/src/profiles.ts:44-59`、`:16-36` |
+| 失败关闭 | 平台无可用 runner 抛 `SANDBOX_UNAVAILABLE`，命令永不执行；审批不可用一律拒绝 | `packages/sandbox/sandbox-local/src/index.ts:341`、`:546-564`；`packages/interaction/user-approval/src/index.ts:297-302` |
+| 升级协议 | 模型被拒后可携带成对的 `sandbox_permissions`+`justification` 重试；必须严格更宽（execution 期校验，不进 schema）；审批走同一 approver 通道；拒绝文案明令"不得绕行" | `packages/sandbox/sandbox/src/escalation.ts:209-262` |
+| 审批审计 | 每次问询成对写 `approval/asked`+`approval/decided`；`never` 策略不留事件对 | `packages/interaction/user-approval/src/index.ts:253-260` |
+| 读越界 | 所有模式**读永远放行**（文件工具与沙箱两侧同此语义）——TCC 类读弹窗不受治理 | `packages/fs/fs-sandbox/src/index.ts:6-8`、`packages/sandbox/sandbox-local/src/profiles.ts:53-59` |
+| 可写根来源 | 工作区 + 显式附加目录 + `/tmp` 与 `os.tmpdir()`，文件工具与 bash 同源派生（防漂移） | `packages/sandbox/sandbox/src/roots.ts:93-106` |
+| 已知缺口 | `danger-full-access` 下沙箱整体摘除、零路径审计；Auto review（LLM 审查器）自身跑在全放行上且不覆盖 PTC 间接执行路径 | `packages/shell/bash-sandbox/src/index.ts:92-97`、`packages/experimental/auto-review/src/index.ts:743` |
+
 web 终端面板接线落地（缺口 = 入口接线 + i18n 化，非新面板，见 B11 计划 R-5）：既有三层（`apps/mirri-web/src/api/daemon/ws-rpc-api.ts` 终端 RPC 桥含 F-P3-4 seq 游标 gap recovery、`src/composables/useTerminal.ts`、`src/components/Terminal.vue` xterm 面板）挂载进共享右侧 detail 层——`DetailTarget` 增 `'terminal'`（`src/composables/useFilePreview.ts`），入口 = ChatHeader 终端按钮（桌面，session 门控）+ MobileTopBar 镜像（≤640px，ChatHeader 在移动端不渲染）；工具栏 kill/dismiss 语义分离（End process = 杀进程+收面板，X = 仅收面板），Escape 对聚焦 xterm 表面穿透（VS Code 集成终端规则），全部文案 i18n en/zh 双写。接线中修复一处既有隐患：`useTerminal` 原先二次 `connectEvents` 会**替换** v3 单连接事件 handler 集（劫持聊天事件流）且 unmount `close()` 会拆共享传输——现 `WsRpcApi.connectTerminalEvents()` 以 additive `terminalSinks` 挂载（`ws-rpc-api.ts`，identity 校验释放、不触碰 app handler、不关传输），回归测试双层钉住（`test/use-terminal.test.ts`、`test/ws-rpc-terminal.test.ts`）。A1 实跑验收（attach 回放/resize/exit/移动端/刷新回放）留 B12 统筹实跑。

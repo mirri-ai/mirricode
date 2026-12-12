@@ -288,7 +288,11 @@ function buildToolCallChunks(
     });
   }
 
-  // First tool-call chunk: includes id + name + start of arguments
+  // First tool-call chunk: includes id + name + start of arguments.
+  // The id embeds a monotonic counter so every scripted tool call is unique
+  // (a real provider never reuses ids across responses — a constant
+  // `call_${name}` collapsed repeated same-tool calls into one identity in
+  // every id-keyed consumer).
   chunks.push({
     id: CHATCMPL_ID,
     object: 'chat.completion.chunk',
@@ -301,7 +305,7 @@ function buildToolCallChunks(
           tool_calls: [
             {
               index: 0,
-              id: `call_${name}`,
+              id: `call_${name}_${nextToolCallSeq()}`,
               type: 'function',
               function: { name, arguments: args },
             },
@@ -328,6 +332,16 @@ function buildToolCallChunks(
 // ---------------------------------------------------------------------------
 // HTTP helpers
 // ---------------------------------------------------------------------------
+
+/** Monotonic counter behind the fake's tool-call ids (see
+ *  `buildToolCallChunks`). Module-scoped on purpose: every server instance
+ *  scripts a single engine session's responses, and uniqueness across the
+ *  module keeps two servers' ids from colliding too. */
+let toolCallSeq = 0;
+function nextToolCallSeq(): number {
+  toolCallSeq += 1;
+  return toolCallSeq;
+}
 
 function normalizeHeaders(headers: node_http.IncomingHttpHeaders): Record<string, string> {
   const normalized: Record<string, string> = {};

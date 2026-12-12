@@ -21,6 +21,7 @@
 //! sections, never across `.await` points.
 
 pub mod activity;
+pub mod command_fence_telemetry;
 pub mod composite;
 pub mod dedup;
 pub mod hooks;
@@ -355,6 +356,14 @@ pub struct TurnFlow {
     /// fire-mode turn holds this `TurnFlow` locked. Observe-only: the
     /// recordings never alter loop control flow.
     activity: Arc<ActivityTracker>,
+    /// The command fence's inputs (P-006 M1), wired by the subagent host and
+    /// the session's turn dispatcher at the same points as
+    /// [`set_permission_manager`](Self::set_permission_manager). The turn
+    /// reads their allow-root count once per turn so the finalize hook can
+    /// complete an auto-mode command run's bypass marker before emitting
+    /// [`crate::telemetry::TelemetryEvent::CommandFenceAutoBypass`]. `None`
+    /// (standalone flows, tests) reports no fence state.
+    command_fence_inputs: Option<crate::tools::fence_policy::CommandFenceInputs>,
     /// The wire turn id (`turn-<uuid>`) of the turn this flow is about to
     /// run — plumbed down from the message-send dispatch (or the subagent
     /// host) via [`set_wire_turn_id`](Self::set_wire_turn_id) so the
@@ -487,6 +496,7 @@ impl TurnFlow {
             steer_buffer: Arc::new(Mutex::new(SteerBuffer::new())),
             active_turn_id: None,
             activity: Arc::new(ActivityTracker::new(Arc::clone(&compaction))),
+            command_fence_inputs: None,
             compaction,
             config,
             permission_manager: None,
@@ -617,7 +627,83 @@ impl TurnFlow {
     /// starting a turn.
     pub fn set_permission_manager(&mut self, pm: Arc<PermissionManager>) {
         self.permission_injector = Some(Arc::new(PermissionModeInjector::new(pm.clone())));
+        // P-006 M1: the fence inputs follow the manager that decides the
+        // mode — a flow that already holds them keeps its earlier wiring
+        // (the sandbox/config do not change with the manager).
+        if let Some(inputs) = self.command_fence_inputs.as_mut() {
+            inputs.permission_manager = pm.clone();
+        }
         self.permission_manager = Some(pm);
+    }
+
+    /// Wire the command fence (P-006 M1): the live permission manager, the
+    /// session sandbox, and the `[command-fence]` section — the same three
+    /// inputs the agent's Bash tool holds. An already-wired flow is left
+    /// alone (first wiring wins: the sandbox and the section do not change
+    /// with the turn, and the subagent host rewires the permission manager
+    /// through `set_permission_manager` on every resumed turn).
+    pub fn set_command_fence_from(
+        &mut self,
+        permission_manager: Arc<PermissionManager>,
+        workspace: Option<Arc<crate::tools::WorkspacePaths>>,
+        config: Option<Arc<crate::config::CommandFenceConfig>>,
+    ) {
+        if self.command_fence_inputs.is_some() {
+            return;
+        }
+        if let Some(workspace) = workspace {
+            self.command_fence_inputs = Some(crate::tools::fence_policy::CommandFenceInputs {
+                permission_manager,
+                workspace,
+                config,
+            });
+        }
+    }
+
+    /// The wired fence inputs, for tests building a tool over the same
+    /// session state the flow reports on.
+    #[cfg(test)]
+    pub(crate) fn command_fence_inputs_for_test(
+        &self,
+    ) -> Option<&crate::tools::fence_policy::CommandFenceInputs> {
+        self.command_fence_inputs.as_ref()
+    }
+
+    /// The per-turn hook chain this flow would install, for tests that drive
+    /// one seam directly (the chain is rebuilt per turn in production). The
+    /// memory and injector set are fresh — these tests exercise the tool
+    /// seams, never context injection.
+    #[cfg(test)]
+    pub(crate) fn hooks_for_test(&self) -> TurnFlowHooks {
+        let wait_registry = Arc::new(crate::turn_flow::WaitRegistry::new());
+        TurnFlowHooks::new(TurnFlowHooksParts {
+            memory: Arc::new(Mutex::new(ContextMemory::new())),
+            compaction: Arc::clone(&self.compaction),
+            steer_buffer: Arc::clone(&self.steer_buffer),
+            deduper: Arc::new(Mutex::new(ToolCallDeduplicator::new())),
+            injection: Arc::new(crate::turn_flow::injection::InjectionManager::new()),
+            config: TurnFlowHooksConfig::default(),
+            llm: Arc::new(crate::turn_flow::hooks::NoStepLlm),
+            permission_manager: self.permission_manager.clone(),
+            goal_manager: None,
+            telemetry: self.telemetry.clone(),
+            reverse_rpc_callback: None,
+            tool_result_truncator: None,
+            task_manager: self.task_manager.clone(),
+            event_bus: None,
+            activity: Arc::clone(&self.activity),
+            wait_registry: Some(wait_registry),
+            command_fence_roots: self.command_fence_roots(),
+        })
+    }
+
+    /// The allow-root count the fence would enforce for this session, or
+    /// `None` while the gate is closed or no fence inputs are wired.
+    /// Read once per turn (both the production chain and the test seam).
+    fn command_fence_roots(&self) -> Option<usize> {
+        self.command_fence_inputs
+            .as_ref()
+            .and_then(crate::tools::fence_policy::CommandFenceInputs::roots_len_when_fenced)
     }
 
     /// Wire (or clear) the reverse-RPC callback for `approval.ask` and
@@ -2219,6 +2305,10 @@ impl TurnFlow {
         event_bus: self.event_bus.clone(),
         activity: Arc::clone(&self.activity),
         wait_registry: Some(Arc::clone(&wait_registry)),
+        // P-006 M1: the fence's allow-root count for this session, read
+        // once per turn so the finalize hook completes an auto-mode command
+        // run's bypass marker without a second policy consultation per call.
+        command_fence_roots: self.command_fence_roots(),
     });
 
             let external_bridge = self.external_hooks.as_ref().map(|engine| {

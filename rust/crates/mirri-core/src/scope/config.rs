@@ -149,6 +149,11 @@ pub struct SessionScopeConfig {
     /// `[bash] env_allowlist`: variable names exempt from the Bash tool's
     /// credential filter. Seeded into every agent the session creates.
     pub bash_env_allowlist: Vec<String>,
+    /// `[command-fence]` seed (P-006 M1): the fence switch and the
+    /// pre-authorized dirs the session's command faces decide against.
+    /// Seeded into every agent the session creates; `None` (the default)
+    /// means the section was absent — the resolver reads the default config.
+    pub command_fence_config: Option<Arc<crate::config::CommandFenceConfig>>,
     /// The interactive-channel knobs (ADR-008): the question-delivery wait
     /// ceiling the session's `AskUserQuestion` tools run with. Seeded at
     /// construction by [`session_scope_config_from`](crate::session::manager::session_scope_config_from)
@@ -296,6 +301,7 @@ impl Default for SessionScopeConfig {
             load_project_agents_md: true,
             task_lifecycle: TaskLifecycleSettings::default(),
             bash_env_allowlist: Vec::new(),
+            command_fence_config: None,
             interaction: InteractionSettings::default(),
             user_permission_rules: Vec::new(),
             max_nesting_depth: crate::subagent::DEFAULT_MAX_NESTING_DEPTH,
@@ -479,6 +485,11 @@ pub struct AgentScopeConfig {
     pub max_swarm_items: Option<u32>,
     /// `[bash] env_allowlist` seed (see [`SessionScopeConfig::bash_env_allowlist`]).
     pub bash_env_allowlist: Vec<String>,
+    /// `[command-fence]` seed (see
+    /// [`SessionScopeConfig::command_fence_config`]) — the inputs the
+    /// agent's command-fence decisions read. `None` leaves the fence on the
+    /// default (dark) configuration.
+    pub command_fence_config: Option<Arc<crate::config::CommandFenceConfig>>,
     /// Session-scoped shared approval store (SDR-003 / D-07). `None` = the
     /// agent's [`PermissionManager`](crate::permission::PermissionManager)
     /// owns a private store (directly-constructed test scopes);
@@ -536,6 +547,7 @@ impl Default for AgentScopeConfig {
             subagent_timeout: None,
             max_swarm_items: None,
             bash_env_allowlist: Vec::new(),
+            command_fence_config: None,
             session_approvals: None,
             permission_rules: Vec::new(),
             workspace_id: None,

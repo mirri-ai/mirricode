@@ -85,7 +85,13 @@ export function renderBlocksFromBlocks(blocks: TurnBlock[]): AssistantRenderBloc
       return;
     }
 
+    // A step boundary flushes the tool stack without rendering anything —
+    // the member path's per-step grouping seam (see TurnBlock's doc). Any
+    // other block kind breaks the run too (text between batches).
     flushToolRun();
+    if (block.kind === 'stepBoundary') {
+      return;
+    }
     if (block.kind === 'thinking') {
       rendered.push({ kind: 'thinking', thinking: block.thinking, sourceIndex });
     } else if (block.kind === 'text') {

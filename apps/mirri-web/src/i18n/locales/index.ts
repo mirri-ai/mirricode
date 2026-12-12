@@ -61,8 +61,10 @@ import en_terminal from './en/terminal';
 import zh_terminal from './zh/terminal';
 import en_permissionRules from './en/permissionRules';
 import en_recovery from './en/recovery';
+import en_surface from './en/surface';
 import zh_permissionRules from './zh/permissionRules';
 import zh_recovery from './zh/recovery';
+import zh_surface from './zh/surface';
 
 export const messages = {
   en: {
@@ -98,6 +100,7 @@ export const messages = {
     terminal: en_terminal,
     permissionRules: en_permissionRules,
     recovery: en_recovery,
+    surface: en_surface,
   },
   zh: {
     common: zh_common,
@@ -132,6 +135,7 @@ export const messages = {
     terminal: zh_terminal,
     permissionRules: zh_permissionRules,
     recovery: zh_recovery,
+    surface: zh_surface,
   },
 } as const;
 

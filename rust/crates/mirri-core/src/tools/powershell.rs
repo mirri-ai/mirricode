@@ -27,12 +27,14 @@ use std::sync::Arc;
 use mirri_os::DynOsProcess;
 
 use crate::cancel::CancelToken;
+use crate::config::CommandFenceConfig;
 use crate::error::EngineResult;
 use crate::task::{TaskKind, TaskManager};
 use crate::tool::{
     AccessKind, AccessOperation, ExecutionPlan, Tool, ToolAccess, ToolExecution,
     ToolInputDisplay, ToolProgressHandle, ToolResult,
 };
+use crate::tools::fence_policy::CommandFenceInputs;
 use crate::tools::tool_execution_error;
 
 // The spawn-and-run phase rides these only on Windows (where the tool is
@@ -55,6 +57,7 @@ const DEFAULT_TIMEOUT_SECS: u64 = 60;
 /// the Bash foreground semantics.
 const MAX_TIMEOUT_SECS: u64 = 300;
 
+// layer: T2 — the Windows fence tests spawn real PowerShell children (cfg(windows) gated).
 /// `PowerShell` — execute a native PowerShell command (Windows only).
 ///
 /// The run is tracked as a foreground task row keyed by the model-side tool
@@ -72,6 +75,10 @@ pub struct PowerShellTool {
     process: Arc<dyn DynOsProcess>,
     /// The session's workDir used when the model omits `cwd`.
     default_cwd: Option<PathBuf>,
+    /// The command-fence policy inputs (P-006 M1) — the same bundle the Bash
+    /// tool holds. `None` for every tool built without
+    /// [`PowerShellTool::with_command_fence`] — such a tool never fences.
+    fence: Option<CommandFenceInputs>,
 }
 
 impl PowerShellTool {
@@ -93,6 +100,41 @@ impl PowerShellTool {
             session_id,
             process,
             default_cwd,
+            fence: None,
+        }
+    }
+
+    /// Attach the command-fence policy inputs (P-006 M1) — the same inputs
+    /// and the same decision as the Bash tool's foreground run (the agent's
+    /// permission mode, the session sandbox, the `[command-fence]` section).
+    /// Attaching them changes nothing until the fence is switched on.
+    pub fn with_command_fence(
+        mut self,
+        permission_manager: Arc<crate::permission::PermissionManager>,
+        workspace: Arc<crate::tools::WorkspacePaths>,
+        config: Option<Arc<CommandFenceConfig>>,
+    ) -> Self {
+        self.fence = Some(CommandFenceInputs {
+            permission_manager,
+            workspace,
+            config,
+        });
+        self
+    }
+
+    /// The fence decision for one run — the shared
+    /// [`CommandFenceInputs::command_fence`] delegation.
+    fn command_fence(&self) -> Option<mirri_os::fence::CommandFence> {
+        // The fence confines the Windows spawn phase only; on a non-Windows
+        // host the tool never spawns (the run errors before any ExecOptions
+        // exist), so the unused-on-this-host decision is not computed there.
+        #[cfg(windows)]
+        {
+            self.fence.as_ref()?.command_fence().fence
+        }
+        #[cfg(not(windows))]
+        {
+            None
         }
     }
 }
@@ -168,7 +210,13 @@ impl Tool for PowerShellTool {
          \n\
          The dedicated tools resolve paths through the workspace access policy, \
          cap their output, and render in the per-tool approval UI — that is why \
-         they are worth reaching for whenever one fits."
+         they are worth reaching for whenever one fits.\n\n\
+         Long output is safe: the model-visible view is capped (head + tail windows \
+         with an elision notice), the output is saved to a per-command log (when the \
+         command produced output; the retained tail when it overflows the in-memory \
+         cap — the elision notice states which), and the result carries the task id \
+         + log path to page through it. Redirect to a file and inspect it \
+         (Read/Grep) when you need to find something."
     }
 
     fn parameters(&self) -> &serde_json::Value {
@@ -241,10 +289,14 @@ impl Tool for PowerShellTool {
         let session_id = self.session_id.clone();
         let agent_id = self.agent_id.clone();
         let command = input.command;
+        // The same decision as the Bash foreground run (P-006 M1 Task 3),
+        // resolved once at dispatch.
+        let fence = self.command_fence();
+        let fenced = fence.is_some();
         Ok(ToolExecution::Runnable {
             plan,
             execute: Box::new(move |ctx| {
-                Box::pin(run_foreground(RunForegroundInputs {
+                let run = run_foreground(RunForegroundInputs {
         process,
         command,
         cwd,
@@ -255,7 +307,18 @@ impl Tool for PowerShellTool {
         session_id,
         agent_id,
         tool_call_id: ctx.tool_call_id,
-    }))
+        fence,
+    });
+                // P-006 M1: a FENCED run that failed closes with the same
+                // conditional remedy line the Bash faces use (the fence
+                // denial is indistinguishable from an ordinary failure).
+                Box::pin(async move {
+                    let mut result = run.await;
+                    if fenced && result.is_error {
+                        crate::shell_command::append_fenced_failure_marker(&mut result);
+                    }
+                    result
+                }) as crate::tool::ToolFuture
             }),
         })
     }
@@ -273,6 +336,9 @@ struct RunForegroundInputs {
     pub session_id: String,
     pub agent_id: String,
     pub tool_call_id: String,
+    /// The fence the dispatch resolved (`None` when the policy is dark or the
+    /// mode does not fence).
+    pub fence: Option<mirri_os::fence::CommandFence>,
 }
 
 /// Run one PowerShell command as a registered, detachable foreground task.
@@ -298,7 +364,7 @@ struct RunForegroundInputs {
 // the Windows spawn-and-run phase; the non-Windows fallback ignores them.
 #[cfg_attr(not(windows), allow(unused_variables))]
 async fn run_foreground(inputs: RunForegroundInputs) -> ToolResult {
-    let RunForegroundInputs { process, command, cwd, timeout_secs, cancel, progress, tasks, session_id, agent_id, tool_call_id } = inputs;
+    let RunForegroundInputs { process, command, cwd, timeout_secs, cancel, progress, tasks, session_id, agent_id, tool_call_id, fence } = inputs;
     let description: String = {
         let preview: String = command.chars().take(60).collect();
         if command.chars().count() > 60 {
@@ -333,6 +399,7 @@ async fn run_foreground(inputs: RunForegroundInputs) -> ToolResult {
         cancel,
         progress,
         tasks: &tasks,
+        fence,
     })
         .await;
     }
@@ -356,6 +423,8 @@ struct RunWindowsShellInputs<'a> {
     pub cancel: CancelToken,
     pub progress: ToolProgressHandle,
     pub tasks: &'a TaskManager,
+    /// The fence resolved at dispatch.
+    pub fence: Option<mirri_os::fence::CommandFence>,
 }
 
 /// The Windows spawn-and-run phase of [`run_foreground`]: resolves the
@@ -367,7 +436,7 @@ struct RunWindowsShellInputs<'a> {
 /// resolution failure converts into the caller's execution-error spelling.
 #[cfg(windows)]
 async fn run_windows_shell(inputs: RunWindowsShellInputs<'_>) -> ToolResult {
-    let RunWindowsShellInputs { process, task_id, command, cwd, timeout_secs, cancel, progress, tasks } = inputs;
+    let RunWindowsShellInputs { process, task_id, command, cwd, timeout_secs, cancel, progress, tasks, fence } = inputs;
     // Resolution failures surface at execution time (ADR-WO3-5): the tool
     // stays registered; the model sees the actionable error and can switch
     // to the Bash tool.
@@ -393,6 +462,7 @@ async fn run_windows_shell(inputs: RunWindowsShellInputs<'_>) -> ToolResult {
         env: bash::noninteractive_env(),
         env_remove: Vec::new(),
         timeout_ms: timeout_secs.map(|secs| secs * 1000),
+        fence,
     };
 
     let (exit_code, stdout, stderr, end_state) = match bash::run_external_command(RunExternalCommandInputs {
@@ -434,12 +504,29 @@ async fn run_windows_shell(inputs: RunWindowsShellInputs<'_>) -> ToolResult {
         // manager's stop path — the same mechanism the Bash foreground
         // runner's cancel arm uses — instead of Completed{-1}.
         tasks.stop(&task_id);
-        return bash::format_external_result(-1, stderr);
+        return bash::format_external_result(-1, stderr, None);
     }
-    tasks.append_output(&task_id, &stdout);
-    tasks.append_output(&task_id, &stderr);
+    // US-OC1: the two stream appends both mirror to the same log, so the
+    // handle must report the log's FINAL size. The later append wins: its
+    // probe already covers stdout's bytes, whereas stdout's own outcome
+    // predates the stderr write. (Both appends still run — each stream rides
+    // the log.) When stderr is empty its append returns early with `None`, so
+    // falling back to stdout's outcome is then exactly the final one. The
+    // handle exists only when at least one append really landed.
+    let stdout_outcome = tasks.append_output(&task_id, &stdout);
+    let stderr_outcome = tasks.append_output(&task_id, &stderr);
+    let outcome = stderr_outcome.or(stdout_outcome);
     tasks.complete(&task_id, exit_code);
-    bash::format_external_result(exit_code, merge_streams(&stdout, &stderr))
+    // US-OC2: the merged capture is bounded exactly like Bash's — the view
+    // applies first, then the formatter closes it with the status line and
+    // (non-empty results only) the retrieval handle.
+    // The handle rule lives on the shared side (`settled_handle`: persisted
+    // bytes must be non-zero, the same gate Bash applies) so the two
+    // runners cannot drift on when a read-back may be promised.
+    let handle = bash::settled_handle(&task_id, outcome.as_ref());
+    let merged =
+        bash::bounded_view(&merge_streams(&stdout, &stderr)).with_handle(handle.as_deref());
+    bash::format_external_result(exit_code, merged, handle.as_deref())
 }
 
 /// Join separately captured stdout/stderr (the shared skeleton reads them
@@ -498,6 +585,33 @@ mod tests {
         }
     }
 
+    #[test]
+    fn should_state_the_output_contract_in_the_powershell_description() {
+        // Given the PowerShell tool description
+        let tool = test_tool();
+        let description = tool.description();
+        // Then it states the bounded view, retention, and the handle — but
+        // not the truncating-pipe prohibition: PS pipe exit-code semantics
+        // differ (`$LASTEXITCODE` belongs to the native command), so the
+        // `hides the real exit code` reason does not hold there.
+        assert!(
+            description.contains("model-visible view is capped"),
+            "the bounded-view promise must be stated: {description}"
+        );
+        assert!(
+            description.contains("saved to a per-command log"),
+            "the retention promise must be stated: {description}"
+        );
+        assert!(
+            description.contains("the result carries the task id"),
+            "the retrieval handle must be stated: {description}"
+        );
+        assert!(
+            !description.contains("Never pipe"),
+            "the Unix truncating-pipe prohibition must not be stated: {description}"
+        );
+    }
+
     /// Given a user command, when the -Command payload is built, then it
     /// opens with the UTF-8 encoding prelude, runs the command inside the
     /// `& { ... }` invocation operator, and closes with the exit-code
@@ -510,5 +624,152 @@ mod tests {
         assert!(payload.contains("& { Write-Output hi };"));
         assert!(payload.contains("if ($LASTEXITCODE -ne $null) { exit $LASTEXITCODE }"));
         assert!(payload.contains("elseif (-not $?) { exit 1 } else { exit 0 }"));
+    }
+
+    /// P-006 M1 Task 3: the PowerShell face fences on the same matrix as the
+    /// Bash face. Windows-only (the tool spawns only there); macOS hosts get
+    /// the compile-level proof only — M2 owns the Windows-runtime acceptance.
+    #[cfg(windows)]
+    mod fence_tests {
+        use super::*;
+        use crate::permission::{PermissionManager, PermissionMode};
+        use crate::tools::WorkspacePaths;
+        use std::path::PathBuf;
+
+        const FENCE_FLAG: &str = "MIRRI_COMMAND_FENCE";
+
+        fn fenced_ps_tool(mode: PermissionMode, workspace: Arc<WorkspacePaths>) -> PowerShellTool {
+            let permission_manager = Arc::new(PermissionManager::new(mode, vec![]));
+            PowerShellTool::new(
+                Arc::new(TaskManager::new()),
+                "agent-test".to_string(),
+                "session-test".to_string(),
+                Arc::new(mirri_os::LocalProcess::new()),
+                Some(workspace.root().to_path_buf()),
+            )
+            .with_command_fence(permission_manager, workspace, None)
+        }
+
+        /// A scratch directory guaranteed OUTSIDE every allow root: under
+        /// the crate's own target dir (the OS temp tree is always allowed).
+        fn outside_scratch_dir(name: &str) -> PathBuf {
+            let dir = std::env::current_dir()
+                .unwrap_or_else(|_| PathBuf::from("."))
+                .join("target")
+                .join("test-fence-outside-powershell")
+                .join(format!("{name}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).expect("create outside scratch dir");
+            dir
+        }
+
+        async fn run_ps(tool: &PowerShellTool, command: String) -> crate::tool::ToolResult {
+            let execution = tool
+                .resolve_execution(serde_json::json!({ "command": command }))
+                .expect("resolve");
+            match execution {
+                crate::tool::ToolExecution::Runnable { execute, .. } => {
+                    execute(crate::tool::ExecutableToolContext {
+                        approval_metadata: None,
+                        wait_registry: None,
+                        turn_id: "test-turn".to_string(),
+                        tool_call_id: "test-call".to_string(),
+                        cancel: crate::cancel::CancelToken::new(),
+                        progress: crate::tool::ToolProgressHandle::default(),
+                        turn_origin: Default::default(),
+                    })
+                    .await
+                }
+                crate::tool::ToolExecution::Error(error) => {
+                    crate::tool::ToolResult::error(error.message)
+                }
+            }
+        }
+
+        /// Given a yolo-mode session with the fence flag opted in, when the
+        /// PowerShell tool writes outside the workspace root, then the run
+        /// fails and the file never appears — the PS face is confined by the
+        /// same policy as Bash.
+        #[tokio::test]
+        async fn should_fail_the_outside_write_when_yolo_and_fenced() {
+            // Given
+            let mut env = mirri_test_support::env::async_lock().await;
+            env.set(FENCE_FLAG, "1");
+            let ws = tempfile::tempdir().unwrap();
+            let target = outside_scratch_dir("yolo-deny").join("f.txt");
+            let _ = std::fs::remove_file(&target);
+            let workspace = Arc::new(WorkspacePaths::new(ws.path().to_path_buf()));
+            let tool = fenced_ps_tool(PermissionMode::Yolo, workspace);
+
+            // When
+            let result = run_ps(
+                &tool,
+                format!("Set-Content -Path '{}' -Value 'x'", target.display()),
+            )
+            .await;
+
+            // Then
+            assert!(result.is_error, "the denied write must fail: {result:?}");
+            assert!(!target.exists(), "the outside file must not be created");
+        }
+
+        /// Given a yolo session and no fence flag, when the PowerShell tool
+        /// writes outside the workspace, then the write lands — the control
+        /// proving the denial above is the fence's doing.
+        #[tokio::test]
+        async fn should_not_fence_when_the_flag_is_absent() {
+            // Given
+            let mut env = mirri_test_support::env::async_lock().await;
+            env.remove(FENCE_FLAG);
+            let ws = tempfile::tempdir().unwrap();
+            let target = outside_scratch_dir("flag-absent").join("f.txt");
+            let _ = std::fs::remove_file(&target);
+            let workspace = Arc::new(WorkspacePaths::new(ws.path().to_path_buf()));
+            let tool = fenced_ps_tool(PermissionMode::Yolo, workspace);
+
+            // When
+            let result = run_ps(
+                &tool,
+                format!("Set-Content -Path '{}' -Value 'x'", target.display()),
+            )
+            .await;
+
+            // Then
+            assert!(
+                !result.is_error,
+                "without the flag nothing may be fenced: {result:?}"
+            );
+            assert!(target.exists(), "the unfenced outside write must land");
+            let _ = std::fs::remove_file(&target);
+        }
+
+        /// Given an auto-mode session with the fence flag on, when the
+        /// PowerShell tool writes outside the workspace, then the write
+        /// lands — auto is the no-fence mode on every face.
+        #[tokio::test]
+        async fn should_allow_the_outside_write_when_auto_and_fenced_flag_on() {
+            // Given
+            let mut env = mirri_test_support::env::async_lock().await;
+            env.set(FENCE_FLAG, "1");
+            let ws = tempfile::tempdir().unwrap();
+            let target = outside_scratch_dir("auto-allowed").join("f.txt");
+            let _ = std::fs::remove_file(&target);
+            let workspace = Arc::new(WorkspacePaths::new(ws.path().to_path_buf()));
+            let tool = fenced_ps_tool(PermissionMode::Auto, workspace);
+
+            // When
+            let result = run_ps(
+                &tool,
+                format!("Set-Content -Path '{}' -Value 'x'", target.display()),
+            )
+            .await;
+
+            // Then
+            assert!(
+                !result.is_error,
+                "auto mode must stay unfenced: {result:?}"
+            );
+            assert!(target.exists(), "the outside write must land in auto mode");
+            let _ = std::fs::remove_file(&target);
+        }
     }
 }

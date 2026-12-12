@@ -185,6 +185,11 @@ impl ServerConfig {
                 serde_json::json!({ "envAllowlist": bash.env_allowlist }),
             );
         }
+        if let Some(fence) = &self.command_fence {
+            // Emitted under the ADR-002 spelling (`[command-fence]`); the
+            // parser maps it onto the struct's field (see `from_toml`).
+            wire.insert("command-fence".into(), command_fence_to_wire(fence));
+        }
         if let Some(v) = self.telemetry {
             wire.insert("telemetry".into(), Value::Bool(v));
         }
@@ -526,6 +531,7 @@ pub(crate) const KNOWN_CONFIG_TOP_LEVEL_KEYS: &[&str] = &[
     "model_catalog",
     "retention",
     "bash",
+    "command_fence",
     "telemetry",
     "disable_model_prompts",
 ];
@@ -940,12 +946,20 @@ fn retention_to_wire(retention: &RetentionConfig) -> Value {
     })
 }
 
-/// Serialize a typed [`SubagentConfig`] with the wire's camelCase key.
+/// Serialize a [`SubagentConfig`] with the wire's camelCase key.
 fn subagent_to_wire(subagent: &SubagentConfig) -> Value {
     match subagent.timeout_ms {
         Some(ms) => serde_json::json!({ "timeoutMs": ms }),
         None => serde_json::json!({}),
     }
+}
+
+/// Serialize a [`CommandFenceConfig`] with the wire's camelCase keys.
+fn command_fence_to_wire(fence: &CommandFenceConfig) -> Value {
+    serde_json::json!({
+        "enabled": fence.enabled,
+        "preauthorizedDirs": fence.preauthorized_dirs,
+    })
 }
 
 /// Serialize a typed [`InteractionConfig`] with the wire's camelCase key
@@ -1319,6 +1333,10 @@ pub(crate) const KNOWN_SECTION_KEYS: &[(&str, &[&str])] = &[
     ),
     ("model_catalog", &["persist_cache", "persistCache"]),
     ("bash", &["env_allowlist", "envAllowlist"]),
+    (
+        "command-fence",
+        &["enabled", "preauthorized_dirs", "preauthorizedDirs"],
+    ),
     (
         "retention",
         &[

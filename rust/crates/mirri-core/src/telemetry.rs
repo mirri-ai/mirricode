@@ -203,6 +203,24 @@ pub enum TelemetryEvent {
         attempt_count: u32,
     },
 
+    // -- Command fence (P-006 M1) --
+    /// An auto-mode command run was ADMITTED UNCONFINED: the fence is enabled
+    /// by configuration, but the mode (`Auto`) is the adjudicated no-fence
+    /// mode, so the run proceeded without write confinement.
+    ///
+    /// This records a *decision fact*, not a violation: at this point the
+    /// engine does not know whether the run wrote outside the authorized
+    /// roots (it cannot see past an unfenced child). Expect roughly one event
+    /// per auto-mode command call — it measures how much of an auto session's
+    /// command surface ran unconfined, not how often the fence was crossed.
+    CommandFenceAutoBypass {
+        /// The allow roots the fence would have enforced for the session.
+        roots_len: usize,
+        /// The std `DefaultHasher` digest of the command text — never the
+        /// text itself.
+        command_hash: u64,
+    },
+
     // -- API / errors --
     ApiError {
         provider: String,
@@ -401,6 +419,7 @@ impl TelemetryEvent {
             Self::ToolCallDedupDetected { .. } => "tool_call_dedup_detected",
             Self::ToolCallRepeat { .. } => "tool_call_repeat",
             Self::ToolExchangeAbandoned { .. } => "tool_exchange_abandoned",
+            Self::CommandFenceAutoBypass { .. } => "command_fence_auto_bypass",
             Self::ApiError { .. } => "api_error",
             Self::SkillInvoked { .. } => "skill_invoked",
             Self::FlowInvoked { .. } => "flow_invoked",
@@ -494,6 +513,13 @@ impl TelemetryEvent {
             } => {
                 props.insert("tool_name".into(), tool_name.as_str().into());
                 props.insert("attempt_count".into(), attempt_count.into());
+            }
+            Self::CommandFenceAutoBypass {
+                roots_len,
+                command_hash,
+            } => {
+                props.insert("roots_len".into(), roots_len.into());
+                props.insert("command_hash".into(), command_hash.into());
             }
             Self::ApiError {
                 provider,
@@ -1189,6 +1215,22 @@ mod tests {
             Some(&TelemetryValue::Str("anthropic".into()))
         );
         assert_eq!(props.get("status_code"), Some(&TelemetryValue::Int(429)));
+    }
+
+    /// Given a command-fence auto-bypass decision, when the event is
+    /// converted, then its name and the root-count / digest properties are
+    /// exactly the telemetry contract (no command text, ever).
+    #[test]
+    fn should_expose_roots_len_and_command_hash_when_converting_an_auto_bypass_to_properties() {
+        let event = TelemetryEvent::CommandFenceAutoBypass {
+            roots_len: 8,
+            command_hash: 42,
+        };
+        let props = event.to_properties();
+        assert_eq!(event.event_name(), "command_fence_auto_bypass");
+        assert_eq!(props.get("roots_len"), Some(&TelemetryValue::Int(8)));
+        assert_eq!(props.get("command_hash"), Some(&TelemetryValue::Int(42)));
+        assert_eq!(props.len(), 2, "no property beyond the decision fields");
     }
 
     #[test]

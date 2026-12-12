@@ -1492,6 +1492,7 @@ impl ProfileManager {
             subagent_timeout: None,
             max_swarm_items: None,
             bash_env_allowlist: Vec::new(),
+            command_fence_config: None,
             session_approvals: None,
             permission_rules: Vec::new(),
         })
@@ -3077,6 +3078,10 @@ const AGENT_PROFILE_TOOLS: &[&str] = &[
     "Grep",
     "Glob",
     "Bash",
+    // P-006 M1: the fence's upgrade-request loop. A delegating agent runs
+    // fenced commands too, so without this entry its denials would have no
+    // remedy (the grant ask is the only way to widen the fence).
+    "RequestDirectoryGrant",
     "TaskList",
     "TaskOutput",
     "TaskStop",
@@ -3114,6 +3119,7 @@ const CODER_PROFILE_TOOLS: &[&str] = &[
     "Read",
     "ReadMediaFile",
     "CreateScheduledTask",
+    "RequestDirectoryGrant",
     "SetTimer",
     "Skill",
     "TaskList",
@@ -3306,6 +3312,11 @@ mod tests {
             agent_tools.contains(&"mcp__*".to_string()),
             "the default agent whitelist must carry the MCP glob"
         );
+        assert!(
+            agent_tools.contains(&"RequestDirectoryGrant".to_string()),
+            "the default agent whitelist must carry the fence upgrade-request tool \
+             (a fenced subagent's denials need the grant path)"
+        );
 
         let coder = manager.get("coder").expect("builtin coder profile");
         let coder_tools = coder.tools.as_ref().expect("coder whitelist");
@@ -3318,6 +3329,11 @@ mod tests {
         assert!(
             coder_tools.contains(&"CreateScheduledTask".to_string()),
             "coder keeps CreateScheduledTask"
+        );
+        assert!(
+            coder_tools.contains(&"RequestDirectoryGrant".to_string()),
+            "coder holds Bash like the agent profile, so a fenced deployment's \
+             denials need the same grant path"
         );
 
         let explore = manager.get("explore").expect("builtin explore profile");

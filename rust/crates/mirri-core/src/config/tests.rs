@@ -4652,3 +4652,96 @@ fn should_round_trip_the_bash_env_allowlist_through_the_config_wire() {
     );
     assert!(!validate_config_str("[bash]\nenv_allowlist = []\n", "config.toml", &[]).has_errors());
 }
+
+#[test]
+fn should_round_trip_the_command_fence_section_through_the_config_wire() {
+    // Given a config file with the ADR-002 `[command-fence]` spelling
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("config.toml");
+    std::fs::write(
+        &path,
+        "[command-fence]\nenabled = true\npreauthorized_dirs = [\"/opt/tool\", \"~/.m2\"]\n",
+    )
+    .unwrap();
+    let config = ServerConfig::load_without_env(&path, &LocalSyncFs).expect("should load");
+
+    // When saved, reloaded, and projected on the wire
+    config.save_to(&path).expect("should save");
+    let reloaded = ServerConfig::load_without_env(&path, &LocalSyncFs).expect("should reload");
+
+    // Then the section survives the round trip and the wire carries it under
+    // the same `[command-fence]` section name (the write must not drop it as
+    // unknown passthrough)
+    let fence = reloaded
+        .command_fence
+        .as_ref()
+        .expect("section survives the save/load cycle");
+    assert!(fence.enabled);
+    assert_eq!(
+        fence.preauthorized_dirs,
+        vec!["/opt/tool".to_string(), "~/.m2".to_string()]
+    );
+    assert_eq!(
+        reloaded.to_mirri_config_wire()["command-fence"]["preauthorizedDirs"],
+        json!(["/opt/tool", "~/.m2"])
+    );
+    // And config validation accepts the section with either nested spelling
+    for text in [
+        "[command-fence]\nenabled = true\npreauthorized_dirs = [\"/opt/tool\"]\n",
+        "[command-fence]\nenabled = true\npreauthorizedDirs = [\"/opt/tool\"]\n",
+    ] {
+        assert!(!validate_config_str(text, "config.toml", &[]).has_errors(), "{text}");
+    }
+}
+
+#[test]
+fn should_read_the_command_fence_section_from_the_snake_case_spelling_too() {
+    // Given a config file with the field-name spelling instead of the
+    // hyphenated section name
+    let config = ServerConfig::from_toml("[command_fence]\nenabled = true\n")
+        .expect("the field-name spelling loads");
+
+    // Then it lands on the same typed section
+    assert!(config.command_fence.expect("section present").enabled);
+}
+
+#[test]
+fn should_leave_command_fence_lookalikes_in_string_values_untouched() {
+    // Given a document whose string value merely mentions the section name
+    // and a section whose name only shares the prefix
+    let doc = "[command-fence-notes]\ntext = \"[command-fence]\"\n";
+    let normalized = normalize_hyphenated_sections(doc);
+
+    // Then only real table headers are re-spelled — the value and the
+    // prefix-sharing section keep their spelling
+    assert_eq!(normalized, doc);
+}
+
+#[test]
+fn should_default_to_disabled_with_the_adr_002_preauthorized_dirs_when_the_command_fence_section_is_absent()
+ {
+    // Given a config file without a [command-fence] section
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("config.toml");
+    std::fs::write(&path, "").unwrap();
+    let config = ServerConfig::load_without_env(&path, &LocalSyncFs).expect("should load");
+
+    // When reading the typed section
+    // Then the section is absent and the typed default is dark with the
+    // seven pre-authorized dirs
+    assert!(config.command_fence.is_none());
+    let default = CommandFenceConfig::default();
+    assert!(!default.enabled);
+    assert_eq!(
+        default.preauthorized_dirs,
+        vec![
+            "~/.m2".to_string(),
+            "~/.gradle".to_string(),
+            "~/.sdkman".to_string(),
+            "~/.npm".to_string(),
+            "~/.cache".to_string(),
+            "~/.cargo".to_string(),
+            "~/Library/Caches".to_string(),
+        ]
+    );
+}

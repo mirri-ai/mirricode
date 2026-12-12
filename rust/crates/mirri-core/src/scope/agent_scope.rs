@@ -131,6 +131,11 @@ pub struct AgentScope {
     /// [`SessionScope::refresh_agent_system_prompt`]:
     ///     super::session_scope::SessionScope::refresh_agent_system_prompt
     base_system_prompt: RwLock<Option<String>>,
+    /// The `[command-fence]` section the scope was built with (P-006 M1),
+    /// handed to the turn flow next to the live permission manager and the
+    /// session sandbox — the same three inputs the Bash tool holds. See
+    /// [`AgentScope::command_fence_inputs`].
+    command_fence_config: Option<Arc<crate::config::CommandFenceConfig>>,
 }
 
 /// Parameter object for `new` — one argument instead of 14.
@@ -149,6 +154,11 @@ pub struct AgentScopeParts {
     pub skill_catalog: Arc<SkillCatalog>,
     pub workspace_paths: Option<Arc<WorkspacePaths>>,
     pub wire_recorder: crate::scope::SessionWireLog,
+    /// The `[command-fence]` section for the agent's fence inputs (P-006
+    /// M1). The parts carry it next to `workspace_paths` so the scope can
+    /// build the tools on the same section it hands to the turn flow
+    /// ([`AgentScope::command_fence_config`]).
+    pub command_fence_config: Option<Arc<crate::config::CommandFenceConfig>>,
 }
 
 impl AgentScope {
@@ -171,7 +181,7 @@ impl AgentScope {
     /// session's wire-log handle — the goal/plan tools persist their
     /// mutations through it (an empty-slot handle records nothing).
     pub fn new(inputs: AgentScopeParts) -> Self {
-        let AgentScopeParts { id, config, session_id, todo_list, tasks, cron, goal, plan, collaboration, hook_engine, swarm_mode, skill_catalog, workspace_paths, wire_recorder } = inputs;
+        let AgentScopeParts { id, config, session_id, todo_list, tasks, cron, goal, plan, collaboration, hook_engine, swarm_mode, skill_catalog, workspace_paths, wire_recorder, command_fence_config } = inputs;
         // Build the shared tool manager FIRST (B1 D-50): the Agent tool's
         // background gate consults the live activation state, so it must
         // capture a handle to the same manager the tools register into.
@@ -191,6 +201,40 @@ impl AgentScope {
                     .unwrap_or(false)
             })
         };
+        // The permission manager is built before registration: the Bash
+        // tool's command fence reads its mode per run (P-006 M0), so the
+        // tool must hold a handle to the same manager the scope publishes.
+        let permission_services = PermissionServices {
+            hook_engine: Some(Arc::clone(&hook_engine)),
+            plan: Some(Arc::clone(&plan)),
+            swarm_mode: Some(Arc::clone(&swarm_mode)),
+            // The boundary policy classifies tool paths against the same
+            // session sandbox the file tools use (plan D2).
+            workspace_paths: workspace_paths.clone(),
+            // The protected-directory review expands `~` against the OS
+            // user home (US-BH11 / B-ADR-17) — not the product data home.
+            os_home: mirri_os::os_home_dir().map(Arc::new),
+        };
+        // Session agents share the session's approval store (D-07): when
+        // the config carries it, the manager is built over that store so a
+        // session-scoped approval recorded through one agent reaches every
+        // other agent of the session. Without a store (directly-constructed
+        // scopes) the manager self-owns one. The user-config rules (D-34)
+        // ride the config's permission_rules channel.
+        let permission_rules = config.permission_rules.clone();
+        let permission_manager = Arc::new(match config.session_approvals.clone() {
+            Some(store) => PermissionManager::with_shared_approvals(
+                config.permission_mode,
+                permission_rules,
+                permission_services,
+                store,
+            ),
+            None => PermissionManager::with_services(
+                config.permission_mode,
+                permission_rules,
+                permission_services,
+            ),
+        });
         register_builtin_tools(
             &mut tool_manager.write(),
             &BuiltinToolServices {
@@ -220,6 +264,8 @@ impl AgentScope {
                 question_channel_wait: config.question_channel_wait,
                 workspace_id: config.workspace_id.clone(),
                 scheduled_task_creator: config.scheduled_task_creator.clone(),
+                permission_manager: Some(Arc::clone(&permission_manager)),
+                command_fence_config: config.command_fence_config.clone(),
             },
         );
         match config.enabled_tools.clone() {
@@ -234,37 +280,6 @@ impl AgentScope {
                 tool_manager.write().enable_all_registered();
             }
         }
-        let permission_services = PermissionServices {
-            hook_engine: Some(Arc::clone(&hook_engine)),
-            plan: Some(Arc::clone(&plan)),
-            swarm_mode: Some(Arc::clone(&swarm_mode)),
-            // The boundary policy classifies tool paths against the same
-            // session sandbox the file tools use (plan D2).
-            workspace_paths,
-            // The protected-directory review expands `~` against the OS
-            // user home (US-BH11 / B-ADR-17) — not the product data home.
-            os_home: mirri_os::os_home_dir().map(Arc::new),
-        };
-        // Session agents share the session's approval store (D-07): when
-        // the config carries it, the manager is built over that store so a
-        // session-scoped approval recorded through one agent reaches every
-        // other agent of the session. Without a store (directly-constructed
-        // scopes) the manager self-owns one. The user-config rules (D-34)
-        // ride the config's permission_rules channel.
-        let permission_rules = config.permission_rules.clone();
-        let permission_manager = Arc::new(match config.session_approvals.clone() {
-            Some(store) => PermissionManager::with_shared_approvals(
-                config.permission_mode,
-                permission_rules,
-                permission_services,
-                store,
-            ),
-            None => PermissionManager::with_services(
-                config.permission_mode,
-                permission_rules,
-                permission_services,
-            ),
-        });
 
         // Pre-populate the usage service with initial values when the agent is
         // created from a resumed session, so cumulative totals reflect the
@@ -307,6 +322,7 @@ impl AgentScope {
             tool_select,
             config: Arc::new(RwLock::new(config)),
             base_system_prompt: RwLock::new(None),
+            command_fence_config,
         }
     }
 
@@ -335,6 +351,14 @@ impl AgentScope {
     /// Shared handle to the permission manager.
     pub fn permission_manager(&self) -> Arc<PermissionManager> {
         Arc::clone(&self.permission_manager)
+    }
+
+    /// The `[command-fence]` section this agent's command tools were built
+    /// with (P-006 M1) — the third input of the fence decision, alongside
+    /// the live permission manager and the session's workspace sandbox. The
+    /// turn flow is wired from the same three so both report one decision.
+    pub fn command_fence_config(&self) -> Option<Arc<crate::config::CommandFenceConfig>> {
+        self.command_fence_config.clone()
     }
 
     /// Shared handle to the session-scoped todo list.

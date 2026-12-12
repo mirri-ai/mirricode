@@ -3,6 +3,7 @@
 //! Provides filesystem, process, search, glob, path-access, and PTY
 //! abstractions that the agent engine uses to interact with the host system.
 
+pub mod fence;
 pub mod file_index;
 pub mod fs;
 pub mod glob;

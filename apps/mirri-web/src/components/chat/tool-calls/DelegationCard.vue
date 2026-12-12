@@ -47,8 +47,10 @@ const liveTime = computed(() =>
 const emit = defineEmits<{
   openMedia: [media: ToolMedia];
   openFile: [target: FilePreviewRequest];
-  openToolDiff: [id: string];
-  openAgent: [toolCallId: string, memberId?: string];
+  openToolDiff: [tool: ToolCall];
+  /** Open (or focus) the agent surface of this delegation batch, optionally
+   *  focusing one member (a member row was clicked). */
+  openSurface: [batchKey: string, memberId?: string];
 }>();
 
 const resolveSwarmMembers = inject<(id: string) => Parameters<typeof delegationSummary>[0]['members'] | undefined>(
@@ -183,7 +185,7 @@ function toggle(): void {
           v-if="canOpen"
           type="button"
           class="dc-open"
-          @click.stop="emit('openAgent', tool.id)"
+          @click.stop="emit('openSurface', tool.id)"
         >
           {{ t('tasks.openDetail') }}
         </button>
@@ -206,7 +208,7 @@ function toggle(): void {
       type="button"
       class="dc-row"
       :class="{ err: row.phase === 'failed', frozen }"
-      @click="emit('openAgent', tool.id, row.id)"
+      @click="emit('openSurface', tool.id, row.id)"
     >
       <i class="dc-mdot" :style="{ background: memberColorFor(row.id) }" />
       <span class="dc-mname">{{ row.name }}</span>

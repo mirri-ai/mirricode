@@ -78,6 +78,7 @@ pub async fn run_hook(
         env,
         env_remove: Vec::new(),
         timeout_ms: None,
+        fence: None,
     };
 
     let arg_refs: Vec<&str> = shell_args.iter().map(String::as_str).collect();

@@ -34,6 +34,65 @@ pub fn derive_step_stop_reason(stop_reason: &StopReason, _has_tool_calls: bool) 
     }
 }
 
+/// Per-turn tool-call id registry (the id-uniqueness gate).
+///
+/// A provider is expected to mint a unique id per tool call, but not all do:
+/// OpenAI-compatible gateways and test fakes have been observed reusing the
+/// same id for different calls (e.g. `call_<tool>`), which breaks every
+/// consumer that keys by the id — the UI's per-call cards (a subagent's live
+/// step list collapses repeated ids into one card), the memory's
+/// result-pairing (a second call with a pending id is silently dropped), and
+/// replayed sessions. The registry holds the ids the CURRENT run has already
+/// seen and mints an engine-unique replacement for an empty or already-seen
+/// id, so the id that enters preflight — and everything downstream of it:
+/// live events, context memory, the wire log, approvals, detach — is unique
+/// per call for the whole turn.
+///
+/// The registry lives for one `run_turn` invocation: it is created by the
+/// outer loop and shared (`&mut`) into every step, so a step N+1 reusing a
+/// step 1 id is caught the same way a within-response duplicate is.
+#[derive(Debug, Default)]
+pub struct ToolCallIdRegistry {
+    seen: std::collections::HashSet<String>,
+}
+
+impl ToolCallIdRegistry {
+    /// Whether the id has already been observed this run.
+    pub fn contains(&self, id: &str) -> bool {
+        self.seen.contains(id)
+    }
+
+    /// Normalize one tool call's id against the run's history.
+    ///
+    /// A non-empty id seen for the first time passes through unchanged (the
+    /// normal-provider path is byte-identical); an empty id, or one the run
+    /// has already used, is replaced with an engine-minted id. Either way
+    /// the returned id is recorded as seen.
+    fn normalize(&mut self, id: &str) -> String {
+        if id.is_empty() || self.seen.contains(id) {
+            let minted = format!("call-{}", uuid::Uuid::new_v4());
+            self.seen.insert(minted.clone());
+            minted
+        } else {
+            self.seen.insert(id.to_string());
+            id.to_string()
+        }
+    }
+
+    /// Normalize a whole batch in provider order, returning the rewritten
+    /// calls. Within one batch, a duplicate is caught by the earlier call
+    /// having already registered the id.
+    pub(crate) fn normalize_batch(&mut self, calls: Vec<LlmToolCall>) -> Vec<LlmToolCall> {
+        calls
+            .into_iter()
+            .map(|mut call| {
+                call.id = self.normalize(&call.id);
+                call
+            })
+            .collect()
+    }
+}
+
 /// Parameter object for `execute_tool_calls` — one argument instead of 10.
 pub struct ExecuteToolCallsInputs<'a> {
     pub tool_calls: &'a [LlmToolCall],

@@ -60,6 +60,10 @@ impl CheckReport {
 /// `hook-command-rewrite`); experimental keys outside it warn.
 pub fn validate_config_str(text: &str, file_path: &str, known_flags: &[String]) -> CheckReport {
     let mut issues: Vec<CheckIssue> = Vec::new();
+    // Hyphenated section spellings (`[command-fence]`) are re-spelled onto
+    // their field names exactly as the loader does, so the scan below judges
+    // the document the engine would parse.
+    let text = &super::normalize_hyphenated_sections(text);
 
     // Stage 1: TOML syntax.
     let raw: toml::Value = match toml::from_str(text) {

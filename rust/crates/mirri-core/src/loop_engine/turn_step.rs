@@ -23,7 +23,7 @@ use crate::llm::{Llm, LlmChatParams};
 use crate::loop_engine::events::{LiveEvent, LiveEventCallback};
 use crate::loop_engine::retry::{ChatResult, chat_with_retry};
 use crate::loop_engine::tool_call_batch::{
-    derive_step_stop_reason, execute_tool_calls, record_unexecuted_tool_calls,
+    ToolCallIdRegistry, derive_step_stop_reason, execute_tool_calls, record_unexecuted_tool_calls,
 };
 use crate::loop_engine::{
     MessageBuilders, RecordStepUsageFn, StepResult, StepStopReason, TurnAbortGuard, WireOpRecorder,
@@ -97,6 +97,11 @@ pub struct TurnStepDeps<'a> {
     /// (inside `chat_with_retry`) and `WaitingTool` around the tool batch.
     /// `None` (standalone tests, non-flow callers) registers nothing.
     pub wait_registry: Option<std::sync::Arc<crate::turn_flow::WaitRegistry>>,
+    /// The turn's tool-call id registry: shared across every step of the
+    /// run so a provider-reused or empty id is minted unique before it
+    /// reaches preflight (and everything downstream — live events, memory,
+    /// the wire log — keys on the normalized id). Owned by `run_turn`.
+    pub seen_tool_call_ids: &'a mut ToolCallIdRegistry,
 }
 
 /// The model-visible interrupted anchor appended to a partially-delivered
@@ -221,6 +226,7 @@ pub async fn execute_loop_step(deps: TurnStepDeps<'_>) -> EngineResult<StepResul
         turn_abort_guard,
         cache_root_id,
         wait_registry,
+        seen_tool_call_ids,
     } = deps;
 
     // The model this step's usage is attributed to: the alias (M1) the
@@ -377,6 +383,7 @@ pub async fn execute_loop_step(deps: TurnStepDeps<'_>) -> EngineResult<StepResul
         media_stripped_used: stripped,
         turn_abort_guard: turn_abort_guard.as_ref(),
         wait_registry: wait_registry.as_ref(),
+        seen_tool_call_ids,
     })
                     .await;
                 }
@@ -404,6 +411,7 @@ pub async fn execute_loop_step(deps: TurnStepDeps<'_>) -> EngineResult<StepResul
         media_stripped_used: false,
         turn_abort_guard: turn_abort_guard.as_ref(),
         wait_registry: wait_registry.as_ref(),
+        seen_tool_call_ids,
     })
     .await
 }
@@ -581,6 +589,9 @@ struct FinalizeStepInputs<'a> {
     pub media_stripped_used: bool,
     pub turn_abort_guard: Option<&'a TurnAbortGuard>,
     pub wait_registry: Option<&'a std::sync::Arc<crate::turn_flow::WaitRegistry>>,
+    /// The turn's id registry — normalizes the response's tool-call ids
+    /// before anything consumes them (see [`ToolCallIdRegistry`]).
+    pub seen_tool_call_ids: &'a mut ToolCallIdRegistry,
 }
 
 /// Finalize the step: record events, execute tools, run hooks, return result.
@@ -592,12 +603,25 @@ struct FinalizeStepInputs<'a> {
 /// mutex for a short synchronous critical section, never across `.await`
 /// points.
 async fn finalize_step(inputs: FinalizeStepInputs<'_>) -> EngineResult<StepResult> {
-    let FinalizeStepInputs { chat_result, step_id, step, turn_id, memory, cancel, hooks, validators, tools, live_callback, record_step_usage, wire_recorder, model_name, media_degraded_used, media_stripped_used, turn_abort_guard, wait_registry } = inputs;
+    let FinalizeStepInputs { chat_result, step_id, step, turn_id, memory, cancel, hooks, validators, tools, live_callback, record_step_usage, wire_recorder, model_name, media_degraded_used, media_stripped_used, turn_abort_guard, wait_registry, seen_tool_call_ids } = inputs;
     let ChatResult {
         response,
         think_text,
         interrupted,
     } = chat_result;
+    let mut response = response;
+    // --- 11b. Tool-call id normalization (the id-uniqueness gate) ---
+    // Every consumer keys on the tool-call id — the memory's result
+    // pairing, the live `ToolCallStarted` events, the wire log's replay,
+    // approvals and detach — so a provider that reuses an id (or sends an
+    // empty one) collapses distinct calls onto one identity. Rewrite the
+    // batch's ids against the run's registry BEFORE anything consumes
+    // them: first-seen non-empty ids pass through byte-identical (the
+    // normal-provider path is untouched), duplicates and empties are
+    // minted `call-<uuid>`.
+    if !response.tool_calls.is_empty() {
+        response.tool_calls = seen_tool_call_ids.normalize_batch(response.tool_calls);
+    }
     let usage = response.usage.clone();
     let has_tool_calls = !response.tool_calls.is_empty();
 
@@ -995,5 +1019,347 @@ pub(crate) async fn record_loop_event_wire(
                 event: event.to_wire_value(),
             })
             .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // layer: T0
+    use super::*;
+    use crate::hooks::NoopHooks;
+    use crate::llm::{LlmEvent, LlmEventStream, ModelCapability};
+    use crate::message::ContentPart;
+    use crate::tool::{ExecutionPlan, Tool, ToolExecution, ToolInputDisplay, ToolResult};
+    use serde_json::{Value, json};
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    /// An LLM stub that replays scripted event batches in FIFO order, one
+    /// per `chat()` call — the same shape `retry.rs`'s tests use.
+    struct ScriptedLlm {
+        outcomes: Mutex<Vec<Vec<LlmEvent>>>,
+        chat_calls: AtomicU32,
+    }
+
+    impl ScriptedLlm {
+        fn new(outcomes: Vec<Vec<LlmEvent>>) -> Self {
+            Self {
+                outcomes: Mutex::new(outcomes),
+                chat_calls: AtomicU32::new(0),
+            }
+        }
+    }
+
+    impl Llm for ScriptedLlm {
+        fn system_prompt(&self) -> &str {
+            ""
+        }
+        fn model_name(&self) -> &str {
+            "scripted"
+        }
+        fn capability(&self) -> &ModelCapability {
+            static CAP: std::sync::OnceLock<ModelCapability> = std::sync::OnceLock::new();
+            CAP.get_or_init(ModelCapability::default)
+        }
+        fn chat(&self, _params: LlmChatParams) -> EngineResult<LlmEventStream> {
+            self.chat_calls.fetch_add(1, Ordering::SeqCst);
+            let mut queue = self.outcomes.lock().unwrap();
+            let events = queue.remove(0);
+            Ok(Box::pin(futures::stream::iter(events)))
+        }
+    }
+
+    /// A tool that succeeds immediately and echoes its `message` argument —
+    /// the minimal `Tool` impl the batch can dispatch.
+    struct EchoTool;
+
+    impl Tool for EchoTool {
+        fn name(&self) -> &str {
+            "Echo"
+        }
+        fn description(&self) -> &str {
+            "Echoes back the input"
+        }
+        fn parameters(&self) -> &Value {
+            static SCHEMA: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+            SCHEMA.get_or_init(|| {
+                json!({
+                    "type": "object",
+                    "properties": { "message": { "type": "string" } },
+                    "required": ["message"]
+                })
+            })
+        }
+        fn resolve_execution(&self, input: Value) -> EngineResult<ToolExecution> {
+            let msg = input
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("no message")
+                .to_string();
+            Ok(ToolExecution::Runnable {
+                plan: ExecutionPlan {
+                    accesses: Vec::new(),
+                    display: ToolInputDisplay::Generic {
+                        summary: crate::session::approval_payload::NonEmptyString::new(format!(
+                            "Echo: {msg}"
+                        ))
+                        .expect("summary carries a literal prefix"),
+                    },
+                    approval_rule: "Echo".to_string(),
+                    stop_batch_after_this: false,
+                },
+                execute: Box::new(move |_ctx| Box::pin(async move { ToolResult::success(msg) })),
+            })
+        }
+    }
+
+    fn tool_use_stream(calls: &[(&str, &str, &str)]) -> Vec<LlmEvent> {
+        let mut events = Vec::new();
+        for (name, message, call_id) in calls {
+            events.push(LlmEvent::ToolCall {
+                tool: name.to_string(),
+                args: json!({ "message": message }),
+                call_id: call_id.to_string(),
+            });
+        }
+        events.push(LlmEvent::Done {
+            stop_reason: "tool_calls".to_string(),
+        });
+        events
+    }
+
+    /// The tool-call ids recorded into memory across the whole turn —
+    /// `LoopEvent::ToolCall` appends, in happening order.
+    fn recorded_tool_call_ids(memory: &ContextMemory) -> Vec<String> {
+        memory
+            .history()
+            .iter()
+            .flat_map(|row| row.message.tool_calls.iter().map(|tc| tc.id.clone()))
+            .collect()
+    }
+
+    /// The tool-call ids observed on the live stream (what the web's
+    /// subagent panel keys its step cards by).
+    fn live_started_ids(events: &[LiveEvent]) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                LiveEvent::ToolCallStarted { tool_call_id, .. } => Some(tool_call_id.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    struct StepHarness {
+        memory: Arc<Mutex<ContextMemory>>,
+        tools: ToolManager,
+        live_events: Arc<Mutex<Vec<LiveEvent>>>,
+    }
+
+    impl StepHarness {
+        fn new() -> Self {
+            let mut tools = ToolManager::new();
+            tools.register_builtin(Arc::new(EchoTool));
+            let live_events = Arc::new(Mutex::new(Vec::new()));
+            Self {
+                memory: Arc::new(Mutex::new(ContextMemory::new())),
+                tools,
+                live_events,
+            }
+        }
+
+        fn live_callback(&self) -> LiveEventCallback {
+            let sink = Arc::clone(&self.live_events);
+            Arc::new(move |event: LiveEvent| {
+                sink.lock().unwrap().push(event);
+            })
+        }
+
+        async fn run_step(&self, llm: &dyn Llm, seen_ids: &mut ToolCallIdRegistry, step: u32) {
+            let mut validators = ValidatorCache::new();
+            let hooks = NoopHooks;
+            let cancel = crate::cancel::CancelToken::new();
+            let message_builders = MessageBuilders::from_shared_memory(Arc::clone(&self.memory));
+            let live_callback = self.live_callback();
+            let _result = execute_loop_step(TurnStepDeps {
+                llm,
+                hooks: &hooks,
+                tools: &self.tools,
+                validators: &mut validators,
+                memory: Arc::clone(&self.memory),
+                cancel: &cancel,
+                turn_id: "turn-id-norm",
+                step,
+                message_builders: &message_builders,
+                media_degraded_active: false,
+                media_stripped_active: false,
+                max_retry_attempts: 3,
+                live_callback: Some(&live_callback),
+                record_step_usage: None,
+                wire_recorder: None,
+                model_alias: None,
+                turn_abort_guard: None,
+                cache_root_id: None,
+                wait_registry: None,
+                seen_tool_call_ids: seen_ids,
+            })
+            .await
+            .expect("the scripted step must succeed");
+        }
+    }
+
+    #[tokio::test]
+    async fn should_assign_distinct_ids_when_the_provider_reuses_one_across_steps() {
+        // Given a provider that reuses the SAME call id for two tool calls
+        // in consecutive steps (the e2e fake provider's `call_<tool>` shape)
+        let llm = ScriptedLlm::new(vec![
+            tool_use_stream(&[("Echo", "first", "call_Echo")]),
+            tool_use_stream(&[("Echo", "second", "call_Echo")]),
+            vec![
+                LlmEvent::TextPart {
+                    text: "done".to_string(),
+                },
+                LlmEvent::Done {
+                    stop_reason: "completed".to_string(),
+                },
+            ],
+        ]);
+        let harness = StepHarness::new();
+        let mut seen_ids = ToolCallIdRegistry::default();
+
+        // When the steps run against the same per-run registry
+        harness.run_step(&llm, &mut seen_ids, 1).await;
+        harness.run_step(&llm, &mut seen_ids, 2).await;
+
+        // Then the two calls carry DISTINCT ids in memory (two cards, not
+        // one card refreshed in place), the first keeps the provider's id,
+        // and the second is minted by the engine.
+        let ids = recorded_tool_call_ids(&harness.memory.lock().unwrap());
+        assert_eq!(ids.len(), 2, "two tool calls must record two entries");
+        assert_eq!(
+            ids[0], "call_Echo",
+            "the first use of a provider id passes through unchanged"
+        );
+        assert_ne!(ids[1], ids[0], "the reused id must be minted to a distinct one");
+        assert!(
+            seen_ids.contains(&ids[1]),
+            "the minted id must be registered as seen"
+        );
+    }
+
+    #[tokio::test]
+    async fn should_assign_distinct_ids_when_the_provider_reuses_one_within_a_batch() {
+        // Given a provider that reuses the same id TWICE in one response
+        let llm = ScriptedLlm::new(vec![tool_use_stream(&[
+            ("Echo", "first", "call_dup"),
+            ("Echo", "second", "call_dup"),
+        ])]);
+        let harness = StepHarness::new();
+        let mut seen_ids = ToolCallIdRegistry::default();
+
+        harness.run_step(&llm, &mut seen_ids, 1).await;
+
+        // Then both calls carry distinct ids — the batch's dedup pairing
+        // (result → call) keys by id, so a within-response duplicate would
+        // otherwise collapse the second call onto the first.
+        let ids = recorded_tool_call_ids(&harness.memory.lock().unwrap());
+        assert_eq!(ids.len(), 2, "two tool calls must record two entries");
+        assert_eq!(ids[0], "call_dup");
+        assert_ne!(ids[1], ids[0]);
+    }
+
+    #[tokio::test]
+    async fn should_mint_an_id_when_the_provider_sends_an_empty_one() {
+        // Given a provider whose tool call carries an empty id (a malformed
+        // or permissive gateway)
+        let llm = ScriptedLlm::new(vec![tool_use_stream(&[("Echo", "hello", "")])]);
+        let harness = StepHarness::new();
+        let mut seen_ids = ToolCallIdRegistry::default();
+
+        harness.run_step(&llm, &mut seen_ids, 1).await;
+
+        // Then the empty id is replaced by an engine-minted non-empty id
+        let ids = recorded_tool_call_ids(&harness.memory.lock().unwrap());
+        assert_eq!(ids.len(), 1);
+        assert!(!ids[0].is_empty(), "an empty provider id must be minted");
+    }
+
+    #[tokio::test]
+    async fn should_pass_a_unique_provider_id_through_unchanged() {
+        // Given a well-behaved provider that mints unique ids per call
+        let llm = ScriptedLlm::new(vec![tool_use_stream(&[("Echo", "hello", "call_abc123")])]);
+        let harness = StepHarness::new();
+        let mut seen_ids = ToolCallIdRegistry::default();
+
+        harness.run_step(&llm, &mut seen_ids, 1).await;
+
+        // Then the id rides through the engine verbatim — the normal path
+        // is untouched.
+        let ids = recorded_tool_call_ids(&harness.memory.lock().unwrap());
+        assert_eq!(ids, vec!["call_abc123".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn should_emit_the_normalized_ids_on_the_live_stream() {
+        // Given a provider that reuses an id across two steps, and a live
+        // consumer (the web subagent panel keys its step cards by this id)
+        let llm = ScriptedLlm::new(vec![
+            tool_use_stream(&[("Echo", "first", "call_Echo")]),
+            tool_use_stream(&[("Echo", "second", "call_Echo")]),
+        ]);
+        let harness = StepHarness::new();
+        let mut seen_ids = ToolCallIdRegistry::default();
+
+        harness.run_step(&llm, &mut seen_ids, 1).await;
+        harness.run_step(&llm, &mut seen_ids, 2).await;
+
+        // Then the live ToolCallStarted events carry the SAME normalized
+        // ids memory recorded — the id is the cross-face identity, so the
+        // UI's fold and the journal stay joinable call-for-call.
+        let live = harness.live_events.lock().unwrap().clone();
+        let live_ids = live_started_ids(&live);
+        let memory_ids = recorded_tool_call_ids(&harness.memory.lock().unwrap());
+        assert_eq!(live_ids.len(), 2, "two started events must fire");
+        assert_eq!(live_ids, memory_ids, "live and memory ids must agree");
+    }
+
+    #[tokio::test]
+    async fn should_pair_each_result_with_its_own_call_when_ids_were_minted() {
+        // Given a provider that reuses an id for two calls in one batch
+        let llm = ScriptedLlm::new(vec![tool_use_stream(&[
+            ("Echo", "first", "call_dup"),
+            ("Echo", "second", "call_dup"),
+        ])]);
+        let harness = StepHarness::new();
+        let mut seen_ids = ToolCallIdRegistry::default();
+
+        harness.run_step(&llm, &mut seen_ids, 1).await;
+
+        // Then every ToolCallCompleted lands on its own call: the memory
+        // holds exactly two tool-result messages (one per call), not one
+        // result silently dropped because a duplicate id was already
+        // pending.
+        let memory = harness.memory.lock().unwrap();
+        let tool_result_rows = memory
+            .history()
+            .iter()
+            .filter(|row| row.message.role == crate::message::Role::Tool)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            tool_result_rows.len(),
+            2,
+            "both duplicated-id calls must bank their own result"
+        );
+        let texts: Vec<String> = tool_result_rows
+            .iter()
+            .flat_map(|row| {
+                row.message.content.iter().filter_map(|p| match p {
+                    ContentPart::Text { text } => Some(text.clone()),
+                    _ => None,
+                })
+            })
+            .collect();
+        assert!(texts.contains(&"first".to_string()), "texts were {texts:?}");
+        assert!(texts.contains(&"second".to_string()), "texts were {texts:?}");
     }
 }
