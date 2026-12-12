@@ -1357,9 +1357,6 @@ mod tests {
             .join("test-env-remove-fence")
             .join(format!("{}", std::process::id()));
         std::fs::create_dir_all(&allowed).expect("create allow root");
-        let inside = allowed.join("inside.txt");
-        let _ = std::fs::remove_file(&inside);
-        let outside = std::path::PathBuf::from("/mirri-no-such-root/outside.txt");
 
         // Given options that remove a variable and fence the writes
         let mut env = std::collections::HashMap::new();
@@ -1377,36 +1374,40 @@ mod tests {
         };
         let process = DelegatingProcess;
 
-        // When the command runs via exec_with_env's rebuild-and-delegate path
-        let mut child = process
-            .exec_with_env(
-                "sh",
-                &[
-                    "-c",
-                    &format!(
-                        "test -z \"${{MIRRI_ENV_REMOVE_PROBE+x}}\" && echo REMOVED; \
-                         echo x > {inside:?} && echo INSIDE_OK",
-                    ),
-                ],
-                std::collections::HashMap::new(),
-                &opts,
-            )
-            .await
-            .expect("fenced spawn through exec_with_env");
-        let mut stdout = String::new();
-        if let Some(mut out) = child.take_stdout() {
-            use tokio::io::AsyncReadExt;
-            let _ = out.read_to_string(&mut stdout).await;
-        }
-        let code = child.wait().await.expect("wait");
-
-        // Then the removed variable stayed removed and the fence survived
-        assert!(
-            stdout.contains("REMOVED"),
-            "env_remove must survive the rebuild: {stdout}"
-        );
         #[cfg(target_os = "macos")]
         {
+            let inside = allowed.join("inside.txt");
+            let _ = std::fs::remove_file(&inside);
+            let outside = std::path::PathBuf::from("/mirri-no-such-root/outside.txt");
+
+            // When the command runs via exec_with_env's rebuild-and-delegate path
+            let mut child = process
+                .exec_with_env(
+                    "sh",
+                    &[
+                        "-c",
+                        &format!(
+                            "test -z \"${{MIRRI_ENV_REMOVE_PROBE+x}}\" && echo REMOVED; \
+                             echo x > {inside:?} && echo INSIDE_OK",
+                        ),
+                    ],
+                    std::collections::HashMap::new(),
+                    &opts,
+                )
+                .await
+                .expect("fenced spawn through exec_with_env");
+            let mut stdout = String::new();
+            if let Some(mut out) = child.take_stdout() {
+                use tokio::io::AsyncReadExt;
+                let _ = out.read_to_string(&mut stdout).await;
+            }
+            let code = child.wait().await.expect("wait");
+
+            // Then the removed variable stayed removed and the fence survived
+            assert!(
+                stdout.contains("REMOVED"),
+                "env_remove must survive the rebuild: {stdout}"
+            );
             assert_eq!(code, 0, "stdout: {stdout}");
             assert!(inside.exists(), "the fenced inside write must land");
             let _ = std::fs::remove_file(&inside);
@@ -1429,22 +1430,44 @@ mod tests {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            // Off macOS a carried fence is fail-closed: the spawn returns an
-            // error before the child runs, so `exec_with_env` itself fails.
-            let result = process
+            // Off macOS a carried fence is fail-closed: the spawn errors
+            // before the child runs. So the env_remove contract is proven
+            // unfenced, and the fence contract is proven by the refusal — a
+            // fence dropped by the rebuild would let the command run.
+
+            // Then the removed variable stayed removed through the rebuild
+            let unfenced = ExecOptions {
+                fence: None,
+                ..opts.clone()
+            };
+            let mut child = process
                 .exec_with_env(
-                    "true",
-                    &[],
+                    "sh",
+                    &["-c", "test -z \"${MIRRI_ENV_REMOVE_PROBE+x}\" && echo REMOVED"],
                     std::collections::HashMap::new(),
-                    &opts,
+                    &unfenced,
                 )
+                .await
+                .expect("env_remove spawn through exec_with_env");
+            let mut stdout = String::new();
+            if let Some(mut out) = child.take_stdout() {
+                use tokio::io::AsyncReadExt;
+                let _ = out.read_to_string(&mut stdout).await;
+            }
+            assert!(
+                stdout.contains("REMOVED"),
+                "env_remove must survive the rebuild: {stdout}"
+            );
+
+            // And a carried fence still fails closed through the rebuild
+            let result = process
+                .exec_with_env("true", &[], std::collections::HashMap::new(), &opts)
                 .await;
             let err = result.err().expect("a carried fence off macOS must fail");
             assert!(
                 err.to_string().contains("requires macOS"),
                 "the fence must survive the rebuild: {err}"
             );
-            let _ = code;
         }
     }
 
