@@ -206,6 +206,10 @@ mod tests {
     /// crate's own `target/` dir. Never `tempfile::tempdir()` — the OS temp
     /// tree is an unconditional allow root, so a "tempfile outside" is in
     /// fact inside and its writes would be allowed. Caller-unique name.
+    /// Only the macOS `integration_tests` consume it (the fence mechanism
+    /// is macOS-only), so it compiles there alone — otherwise it is dead
+    /// code on every other platform.
+    #[cfg(target_os = "macos")]
     pub(super) fn outside_scratch_dir(name: &str) -> PathBuf {
         let dir = std::env::current_dir()
             .unwrap_or_else(|_| PathBuf::from("."))
