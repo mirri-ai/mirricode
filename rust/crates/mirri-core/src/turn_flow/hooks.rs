@@ -4840,6 +4840,39 @@ mod tests {
 
         const FENCE_FLAG: &str = "MIRRI_COMMAND_FENCE";
 
+        /// A process provider that strips the fence before spawning. These
+        /// wiring tests cover the flow's fence decision (the telemetry events
+        /// and markers), not the OS fence mechanism — which is macOS-only and
+        /// fail-closed elsewhere (SDR-001 D5), so on Linux CI a fenced spawn
+        /// refuses instead of running `echo`. The mechanism is proven by the
+        /// Bash face's macOS-gated `fence_tests`.
+        #[derive(Default)]
+        struct UnfencedProcess(mirri_os::LocalProcess);
+
+        impl mirri_os::DynOsProcess for UnfencedProcess {
+            fn exec<'a>(
+                &'a self,
+                program: &'a str,
+                args: &'a [&'a str],
+                opts: &'a mirri_os::ExecOptions,
+            ) -> mirri_os::DynProcessFuture<'a, anyhow::Result<Box<dyn mirri_os::DynChildProcess>>>
+            {
+                Box::pin(async move {
+                    let unfenced = mirri_os::ExecOptions {
+                        fence: None,
+                        ..opts.clone()
+                    };
+                    <mirri_os::LocalProcess as mirri_os::DynOsProcess>::exec(
+                        &self.0,
+                        program,
+                        args,
+                        &unfenced,
+                    )
+                    .await
+                })
+            }
+        }
+
         /// A flow over `permission_manager` whose fence inputs name
         /// `workspace` and whose telemetry collects into `sink`. The
         /// workspace is a real directory so the tool can run in it.
@@ -4880,7 +4913,7 @@ mod tests {
                 Arc::new(TaskManager::new()),
                 "agent-m1".to_string(),
                 "session-m1".to_string(),
-                Arc::new(mirri_os::LocalProcess::new()),
+                Arc::new(UnfencedProcess::default()),
                 Vec::new(),
                 None,
             )

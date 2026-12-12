@@ -946,6 +946,33 @@ mod tests {
         target
     }
 
+    /// A process provider that strips the fence before spawning. The tests
+    /// below cover `run_shell_command`'s own fenced-run handling (the
+    /// guidance line), not the OS fence mechanism — which is macOS-only and
+    /// fail-closed elsewhere (SDR-001 D5), so on Linux CI a fenced spawn
+    /// refuses instead of running the command. The real mechanism is proven
+    /// by the Bash face's macOS-gated `fence_tests`.
+    #[derive(Default)]
+    struct UnfencedProcess(mirri_os::LocalProcess);
+
+    impl DynOsProcess for UnfencedProcess {
+        fn exec<'a>(
+            &'a self,
+            program: &'a str,
+            args: &'a [&'a str],
+            opts: &'a ExecOptions,
+        ) -> mirri_os::DynProcessFuture<'a, anyhow::Result<Box<dyn DynChildProcess>>> {
+            Box::pin(async move {
+                let unfenced = ExecOptions {
+                    fence: None,
+                    ..opts.clone()
+                };
+                <mirri_os::LocalProcess as DynOsProcess>::exec(&self.0, program, args, &unfenced)
+                    .await
+            })
+        }
+    }
+
     /// Given a fenced `!` run whose command fails, when it settles, then the
     /// failure carries the conditional additional-dirs guidance on stderr
     /// (and the same line streams as a `shell.output` event) — the `!` face
@@ -953,7 +980,8 @@ mod tests {
     #[tokio::test]
     async fn should_append_the_additional_dirs_guidance_when_a_fenced_bang_command_fails() {
         // Given
-        let target = target_with_fence(Some(stub_fence()));
+        let mut target = target_with_fence(Some(stub_fence()));
+        target.process = Arc::new(UnfencedProcess::default());
         let mut events = target.event_bus.subscribe();
 
         // When
@@ -1033,7 +1061,8 @@ mod tests {
     #[tokio::test]
     async fn should_not_append_guidance_when_a_fenced_bang_command_succeeds() {
         // Given
-        let target = target_with_fence(Some(stub_fence()));
+        let mut target = target_with_fence(Some(stub_fence()));
+        target.process = Arc::new(UnfencedProcess::default());
 
         // When
         let result = run_shell_command(
