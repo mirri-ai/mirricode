@@ -1,5 +1,0 @@
----
-"@mirri-ai/release": minor
----
-
-File tool contract and conversation cards: `Read` and `Edit` use canonical `reads[]` and `changes[]` tool arguments, with machine-readable result footers for batch continuation and optimistic locking (`revision`), and `Write` accepts an optional `revision` parameter for optimistic concurrency control on existing files, appending a machine-readable `<<<write_meta>>>` footer with the new revision. Legacy wire shapes (including `expected_revision`) still work through the normal tool-call pipeline, and the agent-facing guidance in the `Bash`/`PowerShell` tool descriptions and `Read` truncation hints now teaches the canonical parameter names instead of deprecated ones. web: file tool cards are redesigned — batch reads group per file with read-progress status, edit previews show multi-hunk diffs again (including replace-all hunks and dry-run badges), write cards label append vs overwrite, and revision conflicts render as a human-readable comparison instead of a raw error line.
