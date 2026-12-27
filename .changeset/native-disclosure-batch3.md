@@ -1,5 +1,0 @@
----
-"@mirri-ai/release": minor
----
-
-When a session uses **Claude (Anthropic Messages)** or **OpenAI Responses** and the model is on the native progressive-disclosure tier, deferred MCP tool schemas are included on each request with provider-side retrieval (`defer_loading`, plus Anthropic’s BM25 search tool or OpenAI’s `tool_search`). Unloaded tools no longer disappear from the wire on those lines — request payloads can grow; the win is context-side retrieval, not smaller HTTP bodies on Anthropic. Expect an extra provider search round-trip when many tools stay deferred (Anthropic recommends keeping a small set non-deferred). MCP tools still cannot execute until `select_tools` loads them. **Kimi (Chat Completions)** and all other Chat Completions–style providers are unchanged (append-only fallback; deferred tools stay out of the top-level `tools` array).
