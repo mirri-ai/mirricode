@@ -330,6 +330,11 @@ pub enum LlmEvent {
     TextPart { text: String },
     /// A complete think part (block-level, ordered).
     ThinkPart { text: String },
+    /// A thinking block's replay credential (block-level, ordered — the
+    /// thinking-replay capture channel, architecture §2.2).
+    ThinkCredential {
+        credentials: crate::message::ThinkCredentials,
+    },
     /// Token usage accounting.
     Usage {
         input_tokens: u64,
@@ -355,6 +360,43 @@ pub struct ModelCapability {
     pub dynamically_loaded_tools: bool,
 }
 
+/// How dynamic-tool definitions ride a provider's chat requests (ADR-10 §7).
+///
+/// Providers disagree on where a tool definition that was disclosed
+/// mid-conversation may be carried: Kimi accepts a mid-history `system`
+/// message anchored after the load exchange, while everyone else on the Chat
+/// Completions line only sees the request's top-level `tools` array. An
+/// adapter self-reports its transport anchor through
+/// [`Llm::chat_injection_style`]; the engine picks the injection shape from
+/// that report instead of sniffing the provider type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatInjectionStyle {
+    /// Kimi official: mid-history system messages carry loaded tool defs
+    /// as a sibling `tools` field, anchored after each load exchange.
+    TrailingSystem,
+    /// Everything else on the Chat Completions line: append-only top-level.
+    ///
+    /// This states only that the adapter claims no Chat-line anchor of its
+    /// own: the adapters that do have one natively (Anthropic, OpenAI
+    /// Responses — their tier rides `ModelCapability::dynamically_loaded_tools`)
+    /// answer `AppendOnly` here too.
+    AppendOnly,
+}
+
+/// The tool-selection constraint a chat request may carry.
+///
+/// The engine sets this, the adapter spells it on its own wire: a
+/// `TrailingSystem` transport forces one tool call on the first turn of a
+/// disclosure session so the model retrieves what it cannot yet see
+/// (ADR-10-R3), and `None` restores the provider default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolChoice {
+    /// The model decides whether to call a tool (the provider default).
+    Auto,
+    /// The model must call a tool on this request.
+    Required,
+}
+
 /// Parameters for an LLM chat call.
 #[derive(Debug, Clone)]
 pub struct LlmChatParams {
@@ -372,6 +414,10 @@ pub struct LlmChatParams {
     /// `state.json` as `cacheRootId`; `None` on fresh sessions and legacy
     /// states — providers then omit the cache-routing field entirely.
     pub cache_root_id: Option<String>,
+    /// The tool-selection constraint this request carries. `None` (every
+    /// request but a disclosure session's opening one) leaves the provider
+    /// default in place and omits the field entirely.
+    pub tool_choice: Option<ToolChoice>,
 }
 
 /// The response from an LLM chat call (after stream completes).
@@ -470,6 +516,21 @@ pub trait Llm: Send + Sync {
 
     /// Model capability flags.
     fn capability(&self) -> &ModelCapability;
+
+    /// How dynamically disclosed tool definitions ride this provider's chat
+    /// requests (ADR-10 §7).
+    ///
+    /// The default is [`ChatInjectionStyle::AppendOnly`] — the top-level
+    /// `tools` array, which every Chat Completions endpoint accepts. An
+    /// adapter whose transport offers a better mechanism overrides this to
+    /// self-report it; the engine then picks the matching injection shape.
+    /// Declaration lives in the adapter, never in a shared base: one base
+    /// adapter can serve several vendors (the OpenAI base serves Kimi,
+    /// DeepSeek and GLM), so only the vendor-specific wrapper can tell which
+    /// anchor applies.
+    fn chat_injection_style(&self) -> ChatInjectionStyle {
+        ChatInjectionStyle::AppendOnly
+    }
 
     /// Whether an error is retryable (for exponential backoff).
     ///
@@ -660,6 +721,52 @@ mod resolver_tests {
         let a = resolver.resolve().unwrap();
         let b = resolver.resolve().unwrap();
         assert!(Arc::ptr_eq(&a, &b));
+    }
+}
+
+#[cfg(test)]
+mod injection_style_tests {
+    use super::*;
+
+    /// The minimal adapter: an [`Llm`] that implements only the required
+    /// methods and inherits every optional one — what a test mock or an
+    /// in-house provider looks like.
+    struct MinimalLlm {
+        capability: ModelCapability,
+    }
+
+    impl Llm for MinimalLlm {
+        fn system_prompt(&self) -> &str {
+            ""
+        }
+
+        fn model_name(&self) -> &str {
+            "minimal"
+        }
+
+        fn capability(&self) -> &ModelCapability {
+            &self.capability
+        }
+
+        fn chat(&self, _params: LlmChatParams) -> EngineResult<LlmEventStream> {
+            unimplemented!()
+        }
+    }
+
+    #[test]
+    fn should_report_append_only_when_the_adapter_does_not_override_the_injection_style() {
+        // Given an adapter that implements only the required trait methods
+        let llm = MinimalLlm {
+            capability: ModelCapability::default(),
+        };
+
+        // When the adapter self-reports how loaded tool definitions ride its
+        // chat requests
+        let style = llm.chat_injection_style();
+
+        // Then the trait default is the append-only fallback — providers that
+        // never opted into a transport-specific anchor are unaffected
+        assert_eq!(style, ChatInjectionStyle::AppendOnly);
     }
 }
 

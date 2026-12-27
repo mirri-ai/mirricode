@@ -2054,6 +2054,19 @@ impl OverlayHarness {
         }
     }
 
+    /// Overlay conformance predates the MCP unified façade: tests assert
+    /// qualified `mcp__…` names on `tool.list` and direct overlay execution.
+    fn overlay_engine_config() -> mirri_core::ServerConfig {
+        mirri_core::ServerConfig {
+            default_model: Some("conformance-default-model".to_string()),
+            progressive_disclosure: Some(mirri_core::config::ProgressiveDisclosureConfig {
+                enabled: false,
+                ..mirri_core::config::ProgressiveDisclosureConfig::default()
+            }),
+            ..mirri_core::ServerConfig::default()
+        }
+    }
+
     /// One engine of the pool: a mock-LLM embedded server rooted at the
     /// given cwd, optionally carrying the workspace MCP pool.
     fn build_engine(
@@ -2068,7 +2081,7 @@ impl OverlayHarness {
         ));
         let manager = std::sync::Arc::new(mirri_core::SessionManager::new(scope));
         let factory = std::sync::Arc::new(mirri_test_harness::MockLlmFactory::new(mock));
-        let engine = seeded_engine(manager, Some(factory));
+        let engine = seeded_engine_with_config(manager, Some(factory), Self::overlay_engine_config());
         match workspace_mcp {
             Some(manager) => engine.with_mcp_manager(manager),
             None => engine,

@@ -12,6 +12,7 @@ import { getMirriWebApi } from '../../../api';
 import { formatTokens } from '../../../lib/formatTokens';
 import { resolveAlias } from '../../../lib/resolveAlias';
 import { isCompositionKeyEvent } from '../../../lib/keyboard';
+import { nativeToolSearchUserPatchWhenCapabilitiesChange } from '../../../lib/modelAliasNativeToolSearchPatch';
 import Field from '../../ui/Field.vue';
 import Input from '../../ui/Input.vue';
 import Textarea from '../../ui/Textarea.vue';
@@ -40,7 +41,15 @@ const emit = defineEmits<{
 // -------------------------------------------------------------------------
 // Capabilities — preset chips, custom additions allowed
 // -------------------------------------------------------------------------
-const CAPABILITY_PRESETS = ['image_in', 'video_in', 'audio_in', 'thinking', 'tool_use', 'dynamically_loaded_tools'] as const;
+const CAPABILITY_PRESETS = [
+  'image_in',
+  'video_in',
+  'audio_in',
+  'thinking',
+  'tool_use',
+  'dynamically_loaded_tools',
+  'provider_tool_search',
+] as const;
 const EFFORT_PRESETS = ['low', 'medium', 'high', 'max'] as const;
 
 // -------------------------------------------------------------------------
@@ -348,6 +357,13 @@ function buildPatch(): Partial<AppModelAlias> {
   const origCaps = [...(o.capabilities ?? [])].sort().join(',');
   if (formCaps !== origCaps) {
     patch.capabilities = form.capabilities.length > 0 ? [...form.capabilities] : undefined;
+    const nativeUserFlag = nativeToolSearchUserPatchWhenCapabilitiesChange(
+      o.capabilities,
+      form.capabilities,
+    );
+    if (nativeUserFlag !== undefined) {
+      patch.nativeToolSearchUser = nativeUserFlag;
+    }
   }
 
   const formEfforts = [...form.supportEfforts].sort().join(',');

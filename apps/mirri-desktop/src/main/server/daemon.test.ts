@@ -14,6 +14,14 @@ import { join } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import {
+  ensureServerTokenPrivate,
+  killStaleDaemon,
+  resolveServerLogLevel,
+  startMirriServer,
+} from './daemon';
+import { mirriHome, readDesktopState, writeDesktopState } from './state';
+
 vi.mock('node:child_process', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:child_process')>();
   return { ...actual, spawn: vi.fn() };
@@ -25,14 +33,6 @@ const { mockedApp } = vi.hoisted(() => ({
     getAppPath: vi.fn(() => '/default/app-path'),
   },
 }));
-
-import {
-  ensureServerTokenPrivate,
-  killStaleDaemon,
-  resolveServerLogLevel,
-  startMirriServer,
-} from './daemon';
-import { mirriHome, readDesktopState, writeDesktopState } from './state';
 
 vi.mock('electron', () => ({ app: mockedApp }));
 

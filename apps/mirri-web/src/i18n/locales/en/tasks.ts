@@ -2,6 +2,10 @@ export default {
   tag: 'tasks',
   summary: '{run} running · {done} done',
   stop: 'stop',
+  /** The accessible name of a single member's stop entry in the dock's batch
+   *  rows: several stop buttons can be on screen at once, so the visible
+   *  "stop" alone does not say WHICH member it stops (US5.1). */
+  stopMember: 'Stop {name}',
   defaultDescription: 'Background task',
   dockTasks: 'Background tasks',
   dockBash: 'Bash',

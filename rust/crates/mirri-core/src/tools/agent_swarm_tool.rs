@@ -750,6 +750,7 @@ mod tests {
                     cancel,
                     progress: crate::tool::ToolProgressHandle::default(),
                     turn_origin,
+                    turn_scope: None,
                 };
                 execute(ctx).await
             }

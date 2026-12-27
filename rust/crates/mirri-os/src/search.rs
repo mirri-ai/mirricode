@@ -15,6 +15,7 @@ use tokio::io::AsyncReadExt;
 
 use crate::path_access::PathAccess;
 use crate::process::new_tokio_command;
+use crate::search_domain::SearchDomainResolver;
 
 /// Maximum stdout size we will read from ripgrep before killing the process.
 ///
@@ -163,6 +164,19 @@ pub struct SearchResult {
     /// `true` the count reflects only the (partial) stream that was read.
     #[serde(default)]
     pub excluded_matches: usize,
+    /// Ignored directories that no search domain covers, relative to the
+    /// search root that resolved them (requirement N2.1) — the union over
+    /// [`SearchParams::paths`], deduplicated in first-seen order.
+    ///
+    /// The empty-result note's raw material: a search that finds nothing while
+    /// having skipped part of its own scope says so, and each path listed here
+    /// can be searched by naming it explicitly. Directories only — a file is
+    /// never a directory-level skip (N2.3). Empty when
+    /// [`SearchParams::include_ignored`] is set (every ignore source is off, so
+    /// no directory is skipped), when no root resolves a skipped directory, and
+    /// on payloads that predate the field.
+    #[serde(default)]
+    pub skipped_ignored_paths: Vec<String>,
 }
 
 /// Async content search abstraction.
@@ -176,20 +190,128 @@ pub trait ContentSearch: Send + Sync {
 }
 
 /// [`ContentSearch`] implementation backed by the `rg` (ripgrep) subprocess.
+///
+/// The resolver is held as a field so its per-root memo survives across
+/// searches (architecture ADR-3): discovery is paid once per process, not once
+/// per grep.
 #[derive(Debug, Default)]
-pub struct RipgrepSearch;
+pub struct RipgrepSearch {
+    /// Resolves a search root into its disjoint search domains.
+    resolver: SearchDomainResolver,
+}
 
 impl RipgrepSearch {
     /// Create a new `RipgrepSearch`.
     pub fn new() -> Self {
-        Self
+        Self::default()
     }
 }
 
 impl ContentSearch for RipgrepSearch {
     async fn search(&self, params: &SearchParams) -> anyhow::Result<SearchResult> {
-        search_with_ripgrep(params).await
+        search_with_ripgrep(params, &self.resolver).await
     }
+}
+
+/// Expand the caller's search roots with the nested-repository domains each one
+/// resolves into (architecture §2.3, ADR-4).
+///
+/// Each domain root is appended to the caller's roots as an extra `rg` argv
+/// path, so a single subprocess covers the primary domain under its own ignore
+/// chain and every nested repository under its own — the argv-path semantics
+/// ripgrep already has, rather than a second mechanism that would have to
+/// reproduce them. The caller's roots stay first and verbatim, which is what
+/// makes a search that resolves no domain produce exactly the legacy argv
+/// (requirement V4).
+///
+/// Three filters keep the argv honest:
+///
+/// - `include_ignored` short-circuits the expansion. With every ignore source
+///   off the primary root already reaches everything below it, so adding the
+///   domains would report their files twice.
+/// - A domain covered by another domain is dropped. rg emits a record per argv
+///   path that reaches a file, so an inner repository reachable through an
+///   outer domain would otherwise be reported twice (ADR-6's disjoint union).
+/// - A domain that no longer exists is dropped. The resolver memo lives as long
+///   as the process (ADR-3), so a repository removed after discovery is still
+///   in the memo — and rg fails the whole search on a missing path.
+fn effective_search_roots(
+    resolver: &SearchDomainResolver,
+    params: &SearchParams,
+) -> Vec<PathBuf> {
+    let roots = params.paths.clone();
+    if params.include_ignored {
+        return roots;
+    }
+
+    let mut domains: Vec<PathBuf> = Vec::new();
+    for root in &params.paths {
+        // The default params carry a single empty path — the legacy "rg's own
+        // cwd" shape, which names no directory whose domains could be resolved
+        // — and a file root has nothing below it.
+        if root.as_os_str().is_empty() || !root.is_dir() {
+            continue;
+        }
+        for relative in resolver.resolve(root).nested_repo_roots {
+            let domain = root.join(relative);
+            if domain.is_dir() {
+                domains.push(domain);
+            }
+        }
+    }
+
+    // Keep only the maximal domains; a covered one is reachable through the
+    // domain covering it.
+    let domains: Vec<PathBuf> = domains
+        .iter()
+        .filter(|domain| {
+            !domains
+                .iter()
+                .any(|other| other != *domain && domain.starts_with(other))
+        })
+        .cloned()
+        .collect();
+    let domains: Vec<PathBuf> = domains
+        .into_iter()
+        .filter(|domain| !roots.contains(domain))
+        .collect();
+
+    let mut roots = roots;
+    roots.extend(domains);
+    roots
+}
+
+/// The ignored directories the search leaves unsearched, over every caller
+/// root (requirement N2.1).
+///
+/// This is the empty-result note's raw material rather than part of the argv:
+/// it reports the blind spots of the search, while [`effective_search_roots`]
+/// decides where rg is pointed. The resolver memo (ADR-3) makes the second
+/// `resolve` per root free — the walk behind it already ran for the argv.
+///
+/// A root naming no directory (the legacy empty path, or a file) resolves no
+/// domain, mirroring the argv expansion. `include_ignored` short-circuits the
+/// same way: with every ignore source off nothing is skipped. A drill-down that
+/// exhausted its budget needs no separate signal — the directories it never
+/// probed are already reported as skipped, which is what the note speaks to.
+fn unsearched_ignored_paths(resolver: &SearchDomainResolver, params: &SearchParams) -> Vec<String> {
+    if params.include_ignored {
+        return Vec::new();
+    }
+
+    let mut skipped: Vec<String> = Vec::new();
+    for root in &params.paths {
+        if root.as_os_str().is_empty() || !root.is_dir() {
+            continue;
+        }
+        for relative in resolver.resolve(root).skipped_ignored_paths {
+            let path = relative.to_string_lossy().into_owned();
+            if !skipped.contains(&path) {
+                skipped.push(path);
+            }
+        }
+    }
+    skipped
 }
 
 /// Build the `rg` argument list from [`SearchParams`].
@@ -517,6 +639,10 @@ struct Submatch {
 /// Compute the rg search paths, subprocess cwd, and resolve roots for a
 /// search.
 ///
+/// `roots` are the search roots of the invocation — the caller's paths plus
+/// whatever [`effective_search_roots`] appended for their nested repositories
+/// (architecture §2.3).
+///
 /// When a glob filter is active, ripgrep matches a `--glob` pattern
 /// containing a `/` against paths relative to its own cwd — with absolute
 /// search paths such a pattern is matched against absolute paths and
@@ -528,6 +654,12 @@ struct Submatch {
 /// nothing depends on rg's cwd, so the legacy invocation — absolute paths,
 /// no cwd pinning — is kept.
 ///
+/// A domain set takes the pinned shape too: several argv paths need a stable
+/// relative form, and their common ancestor is the search root that resolved
+/// them. Without a domain set the condition is the caller's own multi-path
+/// case, so a search over one root keeps the byte-identical legacy argv
+/// (requirement V4).
+///
 /// Multi-path searches validate every root up front: a missing root is
 /// named explicitly in a `search path does not exist: ...` error (rg's own
 /// message for a missing path among several is generic; naming the element
@@ -537,13 +669,12 @@ struct Submatch {
 /// only for the common-ancestor case; `resolve_roots` is non-empty only
 /// then, and carries the original (absolute) roots for record resolution.
 fn rg_invocation(
-    params: &SearchParams,
+    roots: &[PathBuf],
+    glob: Option<&str>,
 ) -> anyhow::Result<(Vec<String>, Option<PathBuf>, Vec<PathBuf>)> {
-    let glob_has_separator = params
-        .glob
-        .as_deref()
-        .is_some_and(|g| g.contains(std::path::MAIN_SEPARATOR) || g.contains('/'));
-    let pin_common_ancestor = glob_has_separator || params.paths.len() > 1;
+    let glob_has_separator =
+        glob.is_some_and(|g| g.contains(std::path::MAIN_SEPARATOR) || g.contains('/'));
+    let pin_common_ancestor = glob_has_separator || roots.len() > 1;
 
     if !pin_common_ancestor {
         // Legacy shape: absolute paths on argv, no cwd pinning, no resolve
@@ -554,8 +685,7 @@ fn rg_invocation(
         // A missing single root is reported by rg itself; the spawn does
         // not fail on a nonexistent cwd.
         return Ok((
-            params
-                .paths
+            roots
                 .iter()
                 .map(|p| p.to_string_lossy().into_owned())
                 .collect(),
@@ -565,15 +695,15 @@ fn rg_invocation(
     }
 
     // Validate every root before spawning — name the missing element.
-    for path in &params.paths {
+    for path in roots {
         if !path.try_exists().unwrap_or(false) {
             anyhow::bail!("search path does not exist: {}", path.display());
         }
     }
 
-    let ancestor = common_ancestor(&params.paths);
-    let mut search_paths = Vec::with_capacity(params.paths.len());
-    for path in &params.paths {
+    let ancestor = common_ancestor(roots);
+    let mut search_paths = Vec::with_capacity(roots.len());
+    for path in roots {
         // The ancestor is computed as a path-component prefix, so
         // stripping always succeeds for well-formed inputs; a degenerate
         // empty ancestor degrades to the absolute form (rg still resolves
@@ -590,7 +720,7 @@ fn rg_invocation(
         search_paths.push(arg);
     }
 
-    Ok((search_paths, Some(ancestor), params.paths.clone()))
+    Ok((search_paths, Some(ancestor), roots.to_vec()))
 }
 
 /// Compute the common ancestor directory of `paths`.
@@ -740,8 +870,15 @@ fn parse_count_matches_excluded(
 
 /// Run the full search pipeline: spawn rg, parse output, filter sensitive
 /// files, apply head_limit.
-async fn search_with_ripgrep(params: &SearchParams) -> anyhow::Result<SearchResult> {
-    let (rg_search_paths, rg_cwd, _resolve_roots) = rg_invocation(params)?;
+async fn search_with_ripgrep(
+    params: &SearchParams,
+    resolver: &SearchDomainResolver,
+) -> anyhow::Result<SearchResult> {
+    let roots = effective_search_roots(resolver, params);
+    let skipped_ignored_paths = unsearched_ignored_paths(resolver, params);
+    let (rg_search_paths, rg_cwd, _resolve_roots) =
+        rg_invocation(&roots, params.glob.as_deref())?;
+    let search_roots = roots;
 
     // files/count × exclude_line_pattern cannot be answered by rg's own
     // --files-with-matches/--count-matches (they know nothing of the exclude
@@ -774,7 +911,10 @@ async fn search_with_ripgrep(params: &SearchParams) -> anyhow::Result<SearchResu
 
     // One PathAccess per search root: every record is judged by the root it
     // belongs to (longest-prefix match), so sensitive-file detection stays
-    // correct across disjoint roots.
+    // correct across disjoint roots. Nested domains need no entry of their own:
+    // a domain path starts with the root that resolved it, and for a sensitive
+    // file the owning root and the domain disagree only on the leading
+    // workspace prefix, which is not a sensitive component.
     let roots = RootContext {
         roots: params.paths.clone(),
         cwd: rg_cwd,
@@ -828,15 +968,19 @@ async fn search_with_ripgrep(params: &SearchParams) -> anyhow::Result<SearchResu
         }
     };
 
-    if mode == "content" && params.paths.len() > 1 {
+    if mode == "content" && search_roots.len() > 1 {
         // Stable group ordering: rg's multi-path output order is
         // nondeterministic, so content matches are re-ordered by their
-        // owning root's position in `params.paths` (longest-prefix match).
+        // owning root's position in the search roots (longest-prefix match).
         // `sort_by_key` is stable, so within a group rg's original order
         // (file order, line order) is preserved. This makes offset/head_limit
         // pagination reproducible across runs.
+        //
+        // The roots are the expanded ones: a single caller path whose nested
+        // repositories made the invocation multi-path is ordered the same
+        // way, with the domains following their caller root.
         matches.sort_by_key(|m| {
-            group_index(std::path::Path::new(&m.path), &params.paths).unwrap_or(usize::MAX)
+            group_index(std::path::Path::new(&m.path), &search_roots).unwrap_or(usize::MAX)
         });
     }
 
@@ -846,6 +990,7 @@ async fn search_with_ripgrep(params: &SearchParams) -> anyhow::Result<SearchResu
         truncated: truncated || truncated_by_size,
         truncated_by_size,
         excluded_matches,
+        skipped_ignored_paths,
     })
 }
 
@@ -1731,6 +1876,446 @@ exit 0
         assert_eq!(r.excluded_matches, 2, "both of a.txt's hits were dropped");
     }
 
+    // -------------------------------------------------------------------------
+    // Nested-repository search domains (architecture §2.3, ADR-4)
+    // -------------------------------------------------------------------------
+
+    /// Build a workspace that is itself a repository.
+    ///
+    /// The `.git` directory is the only signal discovery and the ignore chain
+    /// need — no git binary is ever invoked. A real `rg` is required (CI
+    /// installs ripgrep), matching the other end-to-end tests in this module.
+    fn repo_workspace(gitignore: &str) -> tempfile::TempDir {
+        let workspace = tempfile::tempdir().expect("temp workspace");
+        std::fs::create_dir_all(workspace.path().join(".git")).expect("main .git");
+        write_file(workspace.path(), ".gitignore", gitignore);
+        workspace
+    }
+
+    /// Mark the directory at `dir` as a repository root.
+    fn mark_repo(dir: &Path) {
+        std::fs::create_dir_all(dir.join(".git")).expect("nested .git");
+    }
+
+    /// The content-search params for `pattern` under `root`.
+    fn search_params(root: &Path, pattern: &str) -> SearchParams {
+        SearchParams {
+            pattern: pattern.to_string(),
+            paths: vec![root.to_path_buf()],
+            ..Default::default()
+        }
+    }
+
+    /// The matched paths of a search result, in result order.
+    fn matched_paths(result: &SearchResult) -> Vec<String> {
+        result.matches.iter().map(|m| m.path.clone()).collect()
+    }
+
+    #[tokio::test]
+    async fn should_find_matches_inside_nested_repos_from_workspace_root() {
+        let _lock = mirri_test_support::env::async_lock().await;
+        // Given an aggregate workspace whose ignore chain hides `agg/`, with an
+        // independent repository inside it holding the only match
+        let workspace = repo_workspace("/agg/\n");
+        let root = workspace.path();
+        mark_repo(&root.join("agg/product-a"));
+        write_file(
+            &root.join("agg/product-a"),
+            "README.md",
+            "the needle lives inside a product repo\n",
+        );
+        write_file(root, "notes.txt", "nothing relevant here\n");
+
+        // When the workspace root is searched
+        let result = ContentSearch::search(&RipgrepSearch::new(), &search_params(root, "needle"))
+            .await
+            .expect("search succeeds");
+
+        // Then the nested repository's file is found even though the workspace
+        // ignore chain prunes `agg/` on the primary walk
+        assert_eq!(
+            matched_paths(&result),
+            vec![root.join("agg/product-a/README.md").to_string_lossy()],
+            "the nested repository is a search domain of the workspace root"
+        );
+    }
+
+    #[tokio::test]
+    async fn should_apply_nested_repos_own_ignore_chain_for_grep() {
+        let _lock = mirri_test_support::env::async_lock().await;
+        // Given a workspace that ignores `agg/` and every `*.log`, holding a
+        // repository whose own chain ignores `node_modules/`
+        let workspace = repo_workspace("/agg/\n*.log\n");
+        let root = workspace.path();
+        let repo = root.join("agg/product-a");
+        mark_repo(&repo);
+        write_file(&repo, ".gitignore", "/node_modules/\n");
+        write_file(&repo, "debug.log", "needle in the log\n");
+        std::fs::create_dir_all(repo.join("node_modules")).unwrap();
+        write_file(&repo.join("node_modules"), "pkg.js", "needle in the package\n");
+
+        // When the workspace root is searched
+        let result = ContentSearch::search(&RipgrepSearch::new(), &search_params(root, "needle"))
+            .await
+            .expect("search succeeds");
+
+        // Then the repository's own chain governs its subtree: the parent's
+        // `*.log` rule does not cross the `.git` boundary, while the
+        // repository's own `node_modules/` rule still filters
+        assert_eq!(
+            matched_paths(&result),
+            vec![repo.join("debug.log").to_string_lossy()],
+            "the nested repo's ignore chain applies inside its own domain"
+        );
+    }
+
+    #[tokio::test]
+    async fn should_keep_single_repo_workspace_unchanged() {
+        let _lock = mirri_test_support::env::async_lock().await;
+        // Given a single-repository workspace that ignores `target/`
+        let workspace = repo_workspace("/target/\n");
+        let root = workspace.path();
+        std::fs::create_dir_all(root.join("target")).unwrap();
+        write_file(&root.join("target"), "x.txt", "needle in the build output\n");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        write_file(&root.join("src"), "a.txt", "needle in the source\n");
+
+        // When the workspace root is searched
+        let result = ContentSearch::search(&RipgrepSearch::new(), &search_params(root, "needle"))
+            .await
+            .expect("search succeeds");
+
+        // Then only the tracked file matches — an ignored directory holding no
+        // repository keeps the historical pruning (requirement V4)
+        assert_eq!(
+            matched_paths(&result),
+            vec![root.join("src/a.txt").to_string_lossy()],
+            "a workspace without nested repositories behaves exactly as before"
+        );
+    }
+
+    #[tokio::test]
+    async fn should_report_each_match_once_when_nested_repo_domains_overlap() {
+        let _lock = mirri_test_support::env::async_lock().await;
+        // Given a repository holding a nested repository of its own, both under
+        // the ignored `agg/` directory
+        let workspace = repo_workspace("/agg/\n");
+        let root = workspace.path();
+        let outer = root.join("agg/product-a");
+        mark_repo(&outer);
+        write_file(&outer, "README.md", "needle in the outer repo\n");
+        mark_repo(&outer.join("sub"));
+        write_file(&outer.join("sub"), "x.txt", "needle in the inner repo\n");
+
+        // When the workspace root is searched
+        let result = ContentSearch::search(&RipgrepSearch::new(), &search_params(root, "needle"))
+            .await
+            .expect("search succeeds");
+
+        // Then each file is reported once. rg emits a record per argv path that
+        // reaches a file, so passing both domains would double-report the inner
+        // repository (ADR-6 keeps the domain set a disjoint union).
+        let mut paths = matched_paths(&result);
+        paths.sort();
+        let mut expected = vec![
+            outer.join("README.md").to_string_lossy().into_owned(),
+            outer.join("sub/x.txt").to_string_lossy().into_owned(),
+        ];
+        expected.sort();
+        assert_eq!(paths, expected, "overlapping domains must not double-report");
+        assert_eq!(result.total_matches, 2, "the inner file is counted once");
+    }
+
+    #[tokio::test]
+    async fn should_not_expand_domains_when_ignored_files_are_included() {
+        let _lock = mirri_test_support::env::async_lock().await;
+        // Given the aggregate layout and a search that includes ignored files
+        let workspace = repo_workspace("/agg/\n");
+        let root = workspace.path();
+        let repo = root.join("agg/product-a");
+        mark_repo(&repo);
+        write_file(&repo, "README.md", "needle in the readme\n");
+        write_file(&repo, "debug.log", "needle in the log\n");
+
+        // When the search runs with include_ignored
+        let params = SearchParams {
+            include_ignored: true,
+            ..search_params(root, "needle")
+        };
+        let result = ContentSearch::search(&RipgrepSearch::new(), &params)
+            .await
+            .expect("search succeeds");
+
+        // Then each file is reported exactly once: with every ignore source
+        // off, the primary root already reaches the nested repository, so
+        // expanding domains would duplicate every record
+        let mut paths = matched_paths(&result);
+        paths.sort();
+        let mut expected = vec![
+            repo.join("README.md").to_string_lossy().into_owned(),
+            repo.join("debug.log").to_string_lossy().into_owned(),
+        ];
+        expected.sort();
+        assert_eq!(paths, expected, "include_ignored must not expand domains");
+    }
+
+    #[tokio::test]
+    async fn should_not_disclose_sensitive_files_inside_a_nested_repo_domain() {
+        let _lock = mirri_test_support::env::async_lock().await;
+        // Given a nested repository that holds both a secret and an ordinary
+        // file carrying the pattern
+        let workspace = repo_workspace("/agg/\n");
+        let root = workspace.path();
+        let repo = root.join("agg/product-a");
+        mark_repo(&repo);
+        write_file(&repo, ".env", "needle=secret\n");
+        write_file(&repo, "README.md", "needle in the readme\n");
+
+        // When the workspace root is searched
+        let result = ContentSearch::search(&RipgrepSearch::new(), &search_params(root, "needle"))
+            .await
+            .expect("search succeeds");
+
+        // Then the secret is filtered out of the new domain exactly as it is
+        // from the primary one, and neither the matches nor the total disclose
+        // that it exists (requirement N1.4 / V3)
+        assert_eq!(
+            matched_paths(&result),
+            vec![repo.join("README.md").to_string_lossy()],
+            "a sensitive file inside a nested repository stays filtered"
+        );
+        assert_eq!(result.total_matches, 1, "the secret is not counted either");
+    }
+
+    #[tokio::test]
+    async fn should_order_nested_domain_matches_after_the_root_group_for_stable_paging() {
+        let _lock = mirri_test_support::env::async_lock().await;
+        // Given a workspace with its own match plus two nested repositories,
+        // each holding one
+        let workspace = repo_workspace("/agg/\n");
+        let root = workspace.path();
+        let product_a = root.join("agg/product-a");
+        let product_b = root.join("agg/product-b");
+        mark_repo(&product_a);
+        mark_repo(&product_b);
+        write_file(root, "a.txt", "needle in the root\n");
+        write_file(&product_a, "README.md", "needle in product a\n");
+        write_file(&product_b, "README.md", "needle in product b\n");
+
+        // When the workspace root is searched
+        let result = ContentSearch::search(&RipgrepSearch::new(), &search_params(root, "needle"))
+            .await
+            .expect("search succeeds");
+
+        // Then the result is grouped by search root in argv order — the caller
+        // root first, then the domains — so `offset`/`head_limit` page over a
+        // stable order instead of whatever order rg's parallel walk finished in
+        assert_eq!(
+            matched_paths(&result),
+            vec![
+                root.join("a.txt").to_string_lossy().into_owned(),
+                product_a.join("README.md").to_string_lossy().into_owned(),
+                product_b.join("README.md").to_string_lossy().into_owned(),
+            ],
+            "domain groups follow the caller root, in argv order"
+        );
+    }
+
+    #[tokio::test]
+    async fn should_search_an_explicitly_named_nested_repo_under_an_ignored_dir() {
+        let _lock = mirri_test_support::env::async_lock().await;
+        // Given a workspace whose ignore chain hides `agg/`, holding a nested
+        // repository with a file of its own plus a `*.log` file the workspace's
+        // non-anchored rule would exclude outside the repository
+        let workspace = repo_workspace("/agg/\n*.log\n");
+        let root = workspace.path();
+        let repo = root.join("agg/product-a");
+        mark_repo(&repo);
+        write_file(&repo, "README.md", "needle in the readme\n");
+        write_file(&repo, "debug.log", "needle in the log\n");
+
+        // When the nested repository is named explicitly as the search path
+        let result = ContentSearch::search(&RipgrepSearch::new(), &search_params(&repo, "needle"))
+            .await
+            .expect("search succeeds");
+
+        // Then its files are found — an explicit argv path is not blocked by
+        // the parent's directory-level ignore (V2) — including the `*.log` file,
+        // because the workspace's non-anchored rule does not cross the `.git`
+        // boundary and the repository's own chain governs its subtree
+        let mut paths = matched_paths(&result);
+        paths.sort();
+        let mut expected = vec![
+            repo.join("README.md").to_string_lossy().into_owned(),
+            repo.join("debug.log").to_string_lossy().into_owned(),
+        ];
+        expected.sort();
+        assert_eq!(
+            paths, expected,
+            "naming the nested repository as `path` reaches its files"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Search-root expansion (pure argv assembly — no ripgrep involved)
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn should_append_nested_repo_roots_as_extra_search_paths_when_expanding_roots() {
+        // Given a workspace ignoring `agg/`, with a repository inside it
+        let workspace = repo_workspace("/agg/\n");
+        let root = workspace.path();
+        mark_repo(&root.join("agg/product-a"));
+
+        // When the search roots are expanded for the resolver
+        let roots = effective_search_roots(
+            &SearchDomainResolver::new(),
+            &search_params(root, "needle"),
+        );
+
+        // Then the caller root stays first and its domain follows as an extra
+        // argv path, in the same absolute form rg receives
+        assert_eq!(
+            roots,
+            vec![root.to_path_buf(), root.join("agg/product-a")],
+            "the nested repository joins the caller root as an extra search path"
+        );
+    }
+
+    #[test]
+    fn should_drop_a_nested_domain_covered_by_another_domain_when_expanding_roots() {
+        // Given a repository holding a nested repository of its own
+        let workspace = repo_workspace("/agg/\n");
+        let root = workspace.path();
+        let outer = root.join("agg/product-a");
+        mark_repo(&outer);
+        mark_repo(&outer.join("sub"));
+
+        // When the search roots are expanded
+        let roots = effective_search_roots(
+            &SearchDomainResolver::new(),
+            &search_params(root, "needle"),
+        );
+
+        // Then only the covering domain is kept: the inner repository is
+        // reachable through the outer domain's argv path
+        assert_eq!(
+            roots,
+            vec![root.to_path_buf(), outer],
+            "a domain inside another domain is not passed twice"
+        );
+    }
+
+    #[test]
+    fn should_skip_a_domain_that_vanished_after_discovery_when_expanding_roots() {
+        // Given a resolver whose memo already holds the domain (ADR-3: the memo
+        // lives as long as the process)
+        let workspace = repo_workspace("/agg/\n");
+        let root = workspace.path();
+        let repo = root.join("agg/product-a");
+        mark_repo(&repo);
+        let resolver = SearchDomainResolver::new();
+        resolver.resolve(root);
+
+        // And the repository removed afterwards
+        std::fs::remove_dir_all(&repo).unwrap();
+
+        // When the search roots are expanded
+        let roots = effective_search_roots(&resolver, &search_params(root, "needle"));
+
+        // Then the stale domain is not passed on: rg would otherwise fail the
+        // whole search on the missing path
+        assert_eq!(
+            roots,
+            vec![root.to_path_buf()],
+            "a domain deleted after discovery must not break the search"
+        );
+    }
+
+    #[test]
+    fn should_keep_the_legacy_empty_search_path_when_expanding_roots() {
+        // Given the default params, whose single path is the empty "rg's own
+        // cwd" shape
+        let params = SearchParams::default();
+
+        // When the search roots are expanded
+        let roots = effective_search_roots(&SearchDomainResolver::new(), &params);
+
+        // Then the empty path is passed through untouched — there is no
+        // directory whose domains could be resolved
+        assert_eq!(roots, params.paths, "the legacy shape is preserved");
+    }
+
+    // -------------------------------------------------------------------------
+    // Skipped ignored paths (the empty-result note's raw material, N2.1)
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn should_report_unsearched_ignored_paths_relative_to_each_root() {
+        // Given a workspace ignoring `target/` and `agg/`, where only part of
+        // `agg/` holds a repository
+        let workspace = repo_workspace("/target/\n/agg/\n");
+        let root = workspace.path();
+        std::fs::create_dir_all(root.join("target")).unwrap();
+        std::fs::create_dir_all(root.join("agg/infra")).unwrap();
+        mark_repo(&root.join("agg/product-a"));
+
+        // When the unsearched ignored paths are collected
+        let skipped =
+            unsearched_ignored_paths(&SearchDomainResolver::new(), &search_params(root, "needle"));
+
+        // Then each root-relative directory no domain covers is reported, so
+        // the note can name it as a search path
+        assert_eq!(
+            skipped,
+            vec!["agg/infra".to_string(), "target".to_string()],
+            "skipped paths are reported relative to the search root"
+        );
+    }
+
+    #[test]
+    fn should_report_no_unsearched_paths_when_ignored_files_are_included() {
+        // Given the aggregate layout and a search that includes ignored files
+        let workspace = repo_workspace("/agg/\n");
+        let root = workspace.path();
+        std::fs::create_dir_all(root.join("agg/infra")).unwrap();
+        let params = SearchParams {
+            include_ignored: true,
+            ..search_params(root, "needle")
+        };
+
+        // When the unsearched ignored paths are collected
+        let skipped = unsearched_ignored_paths(&SearchDomainResolver::new(), &params);
+
+        // Then nothing was skipped: the primary root already reaches every
+        // path when every ignore source is off
+        assert!(skipped.is_empty(), "nothing is skipped: {skipped:?}");
+    }
+
+    #[test]
+    fn should_deduplicate_unsearched_paths_across_repeated_roots() {
+        // Given a workspace whose root is named twice (a multi-path search that
+        // names the same directory more than once), with part of the ignored
+        // `agg/` holding a repository so the remainder is the widest skip
+        let workspace = repo_workspace("/agg/\n");
+        let root = workspace.path();
+        std::fs::create_dir_all(root.join("agg/infra")).unwrap();
+        mark_repo(&root.join("agg/product-a"));
+        let mut params = search_params(root, "needle");
+        params.paths = vec![root.to_path_buf(), root.to_path_buf()];
+
+        // When the unsearched ignored paths are collected
+        let skipped = unsearched_ignored_paths(&SearchDomainResolver::new(), &params);
+
+        // Then the directory is reported once, so the note's count is the
+        // number of distinct blind spots, not the number of root mentions
+        assert_eq!(
+            skipped,
+            vec!["agg/infra".to_string()],
+            "a path resolved from two roots must not duplicate"
+        );
+    }
+
     #[test]
     fn should_exclude_vcs_directories_and_pin_hidden_when_building_args() {
         // Given default params, When args are built,
@@ -1838,6 +2423,21 @@ exit 0
             cached,
             Some(PathBuf::from("/home/u").join("bin").join("rg"))
         );
+    }
+
+    #[test]
+    fn should_accept_a_payload_predating_the_skipped_paths_field() {
+        // Given a serialized search result from before the field existed
+        let old_payload = r#"{"matches":[],"totalMatches":3,"truncated":false}"#;
+
+        // When it is deserialized
+        let result: SearchResult =
+            serde_json::from_str(old_payload).expect("old payload must still deserialize");
+
+        // Then the new field defaults to empty rather than failing the parse —
+        // the empty-result note just never fires for such a payload
+        assert_eq!(result.total_matches, 3);
+        assert!(result.skipped_ignored_paths.is_empty());
     }
 }
 

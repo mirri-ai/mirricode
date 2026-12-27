@@ -41,6 +41,7 @@
 | P-029 | 僵死看门狗三代架构：推模型心跳改拉模式探活 | turn-scheduling | 2026-10-18 | 已裁决通过（ADR-006，实现未排期） |
 | P-030 | 前台输出全量落盘（MergedOutput 层） | tool-calling | 2026-12-09 | 未裁决 |
 | P-031 | 管道截断→重跑率的遥测度量 | tool-calling | 2026-12-09 | 未裁决 |
+| P-032 | Read/Write/Edit 前端展示重设计（尾块解析层 + 专用卡片群） | tool-calling | 2026-12-22 | 已裁决通过（方向 A，SDR-001~003） |
 
 ## 明细
 
@@ -243,6 +244,12 @@
 - **背景**：ADR-004 重设计（2026-10-15）后的 48 小时内，看门狗又连续误杀三起健康回合（等模型首响应、等转后台进程、等子代理）——每次都落在"喂线缺失"的新等待点上。推模型的等待点集合是开放的：每个新等待类别都是新的误杀源，补丁清单不收敛（证据快照见回合调度域 context §3.5）。
 - **提案**：看门狗判据从"全局静默 + 各等待点自觉喂信号"改为"回合等待状态机（WaitKind）+ 向被等待对象的 owner 拉取活体事实"（HTTP 连接/进程生命周期/子代理宿主/用户决策门——探活信息已在运行时中）；看门狗降级为 30–60 分钟长窗口死锁兜底，触发先 dump 诊断再取消。设计全文见 [turn-scheduling-watchdog-pull-model-proposal.md](turn-scheduling-watchdog-pull-model-proposal.md)。
 - **关联**：回合调度域 ADR-004/ADR-005（二代形态）、US5.5/SDR-003（本提案是其结构性达成）；子代理运行态事实属代理监督域、任务心跳语义属后台任务域——裁决时需跨域对齐。
+
+### P-032 Read/Write/Edit 前端展示重设计（尾块解析层 + 专用卡片群）
+
+- **背景**：批量读（`reads[]`）与 revision CAS 落地后，引擎在工具结果内固定携带机读尾块（`<<<read_meta>>>` 等，截断时优先保全）；前端仍在按旧单文件键 / 旧 hunk 键从人读正文里启发式猜——Read 摘要退化为截断 JSON、Edit diff 恒失效、尾块原样入展开体并污染行数 chip、冲突只是一行英文错误码（现状证据见 [tools/file-operations-ui-context.md](tools/file-operations-ui-context.md)）。
+- **提案**：前端新增文件 IO 尾块解析层（单入口纯函数，宽容降级），Read 换专用卡片（批次分组展开），Edit 恢复 `changes[]` 多 hunk diff，Write 明示新建/覆盖/追加，冲突结构化呈现；同步消费 started 事件的 `display` 元数据。不动引擎与 wire。
+- **裁决**：**已裁决通过（2026-12-22，用户选定方向 A：前端解析 + 专用组件；结构化事件通道（方向 B）与最小修补（方向 C）被否决；消费 started 事件 display 元数据的子项经 builder-check 核实需动引擎与协议，随方向 A 一并否决，多文件摘要改从参数自解析）**。设计沉淀为 tools 域 [file-operations-ui-design.md](tools/file-operations-ui-design.md)（SDR-001~003），执行状态归 [tools/file-operations-ROADMAP.md](tools/file-operations-ROADMAP.md) F-10（F-10a/b/c）。
 
 ### P-030 前台输出全量落盘（MergedOutput 层）
 

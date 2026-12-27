@@ -645,6 +645,7 @@ impl EmbeddedServer {
                 cancel: CancelToken::new(),
                 request_log_fields: None,
                 cache_root_id: None,
+                tool_choice: None,
             })
             .map_err(|e| engine_error(CoreEngineError::ProviderError(e.to_string())))?;
 
@@ -722,6 +723,10 @@ impl EmbeddedServer {
                     );
                 }
                 LlmEvent::TextPart { .. } | LlmEvent::ThinkPart { .. } => {}
+                // The credential channel is not surfaced over this
+                // generate (text) endpoint; credentials are consumed by the
+                // engine loop, which runs its own collection.
+                LlmEvent::ThinkCredential { .. } => {}
                 LlmEvent::Usage {
                     input_tokens,
                     output_tokens,

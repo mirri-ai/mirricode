@@ -2,8 +2,10 @@
 // Helpers for tool display. Labels/chips are localized via the shared i18n instance.
 
 import { i18n } from '../i18n';
+import { countReadBodyLines, splitFileIoMeta } from './fileIoMeta';
 import { iconSvg, type IconName } from './icons';
 import { bashPrefixText, summarizeBashCommand } from './bashDisplay';
+import { isMcpFacadeToolName, mcpToolRowSummary } from './mcpToolDisplay';
 
 const t = i18n.global.t;
 
@@ -73,6 +75,13 @@ export function normalizeToolName(name: string): string {
 }
 
 export function toolLabel(name: string): string {
+  if (isMcpFacadeToolName(name)) {
+    const lower = (name ?? '').trim().toLowerCase();
+    if (lower === 'getdynamictools') return t('tools.label.mcp_discover');
+    if (lower === 'calldynamictool') return t('tools.label.mcp_invoke');
+    if (lower === 'select_tools') return t('tools.label.mcp_select');
+    if (name.startsWith('mcp__')) return t('tools.label.mcp_remote');
+  }
   const key = TOOL_LABEL_KEYS[normalizeToolName(name)];
   return key ? t(key) : name;
 }
@@ -146,7 +155,8 @@ export interface ToolChipInput {
 // ---------------------------------------------------------------------------
 // toolSummary: a concise, per-tool-kind header string derived from the tool's
 // arguments (`arg` holds the JSON-stringified tool input, or a plain string).
-// Read → path + line range, Write/Edit → path, Bash → command (truncated),
+// Read → first file's path + line range (+ remaining file count for a batch),
+// Write/Edit → path, Bash → command (truncated),
 // Grep/Search → pattern, Glob/LS → path/pattern, Fetch → host/url,
 // Skill → skill name (+ args in the expanded body).
 // Falls back to the raw arg for unknown tools. Defensive: never throws.
@@ -194,6 +204,11 @@ function num(v: unknown): number | undefined {
   return typeof v === 'number' && Number.isFinite(v) ? v : undefined;
 }
 
+/** Narrow an unknown value (e.g. one `reads[]` entry) to a plain record. */
+function record(v: unknown): Record<string, unknown> | undefined {
+  return typeof v === 'object' && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : undefined;
+}
+
 /** Reduce a URL to "host[/first-segment]" for a compact fetch summary. */
 function urlHost(url: string): string {
   try {
@@ -216,6 +231,9 @@ function filePath(d: Record<string, unknown>): string | undefined {
  *   collapsed header passes the default (clipped) form.
  */
 export function toolSummary(name: string, arg: string, full = false): string {
+  if (isMcpFacadeToolName(name)) {
+    return mcpToolRowSummary(name, arg, full);
+  }
   // Local clip that becomes a no-op (trim only) in `full` mode.
   const c = (s: string, max = SUMMARY_MAX): string => (full ? s.trim() : clip(s, max));
   try {
@@ -229,6 +247,41 @@ export function toolSummary(name: string, arg: string, full = false): string {
 
     switch (normalizeToolName(name)) {
       case 'read': {
+        // Canonical batch argument: `{ reads: [{ path, from_line?, max_lines? }] }`
+        // (a single-file read is a one-element array). Only parameters are read
+        // here — the authoritative delivered range lives in the result footer and
+        // belongs to the Read card, not to this parameter-only summary.
+        const reads = Array.isArray(d.reads) ? d.reads : undefined;
+        const entry = record(reads?.[0]);
+        const firstPath = entry ? str(entry.path) : undefined;
+        if (reads && firstPath && entry) {
+          const start = num(entry.from_line);
+          const count = num(entry.max_lines);
+          // A range is stated only when the entry asks for one with a usable
+          // value: `from_line` defaults to 1 and `max_lines` to the engine's
+          // per-call cap, so an entry carrying neither is a whole-file read —
+          // showing the implied defaults would invent a range the file may not
+          // even have. Non-positive values are rejected by the engine (1-based,
+          // `max_lines` ≥ 1), so they degrade to "unspecified" rather than
+          // rendering a nonsense range.
+          const from = start !== undefined && start >= 1 ? start : undefined;
+          const len = count !== undefined && count >= 1 ? count : undefined;
+          // A negative `from_line` is a tail window: its first delivered line is
+          // only knowable after the read, so no range can be stated at all.
+          const tailWindow = start !== undefined && start < 0;
+          let range = '';
+          if (!tailWindow && (from !== undefined || len !== undefined)) {
+            const first = from ?? 1;
+            // `max_lines` is a count, not an end line, so the end is derived
+            // (`from + count - 1`). Without it the range is open-ended.
+            range = `:${first}-${len !== undefined ? first + len - 1 : ''}`;
+          }
+          // Clip `path:range` first and append the remaining-file count after,
+          // so a long path can never eat the `· +N` segment (spec 决策摘要 2).
+          const head = c(`${firstPath}${range}`);
+          return reads.length > 1 ? `${head} · +${reads.length - 1}` : head;
+        }
+        // Legacy single-file keys: old sessions and pre-canonical transcripts.
         const path = filePath(d);
         if (!path) return fallback();
         const start = num(d.offset) ?? num(d.line_start) ?? num(d.start_line);
@@ -239,8 +292,13 @@ export function toolSummary(name: string, arg: string, full = false): string {
         return c(path);
       }
       case 'write': {
+        // Path only: whether the call creates, overwrites or appends cannot be
+        // told from the parameters alone (a blind overwrite and a create are
+        // the same input), so the operation kind is the card's badge — a
+        // component that can also read the result — never this
+        // parameter-only summary (spec 决策摘要 4 / 6).
         const path = filePath(d);
-        return path ? c(`${path}  ${t('tools.chip.created')}`) : fallback();
+        return path ? c(path) : fallback();
       }
       case 'edit':
       case 'multi_edit': {
@@ -322,35 +380,41 @@ export function toolChip(tool: ToolChipInput): string {
         return '';
       }
       case 'read': {
-        // Count output lines
-        if (tool.output && tool.output.length > 0) {
-          const count = tool.output.length;
-          return t('tools.chip.lines', { count });
-        }
-        return '';
+        // Count delivered lines, not output lines: the result text ends with the
+        // engine's machine-readable footer (`<<<read_meta>>>` … `<<<end>>>`) and
+        // also carries presentation lines (`--- path ---` section headers,
+        // inline errors), so the raw line count overstates what the user got.
+        // Strip the footer, then count only numbered non-empty body lines.
+        //
+        // The footer is parsed only on a terminal result (SDR-001「时机」): a
+        // running call is still streaming and has nothing settled to count.
+        if (tool.status === 'running') return '';
+        const text = (tool.output ?? []).join('\n');
+        if (!text) return '';
+        const count = countReadBodyLines(splitFileIoMeta(text).body);
+        return count > 0 ? t('tools.chip.lines', { count }) : '';
       }
-      case 'edit':
-      case 'multi_edit':
+      // edit / multi_edit are absent on purpose: the registry routes both to
+      // EditTool, which computes its own edit chip from the constructed diff
+      // (multi_edit gets no diff and therefore no chip — same as before).
       case 'write': {
-        // Try to parse +A −B from output (unified diff summary)
-        if (tool.output) {
-          for (const line of tool.output) {
-            const m = line.match(/\+(\d+).*[-−](\d+)/);
-            if (m) return `+${m[1]} −${m[2]}`;
-          }
-          // Also check for simple "N lines" style
-          const summary = tool.output.find(l => /\d+/.test(l));
-          if (summary) {
-            const addMatch = summary.match(/\+(\d+)/);
-            const remMatch = summary.match(/[-−](\d+)/);
-            if (addMatch || remMatch) {
-              return `${addMatch ? `+${addMatch[1]}` : ''} ${remMatch ? `−${remMatch[1]}` : ''}`.trim();
-            }
-          }
-          // Succeeded but no diff counts available → just signal "edited".
-          if (tool.status !== 'error') return t('tools.chip.edited');
-        }
-        return '';
+        // Parameter-side count, like the summary (spec 决策摘要 4 / builtin-tools
+        // §1.2): the content being written is the fact worth showing, and the
+        // result text is prose (`Wrote 15 bytes …`) plus a machine footer — it
+        // never carried a line count to scavenge. A running call has nothing
+        // settled yet, so the chip stays empty (same rule as Read).
+        if (tool.status === 'running') return '';
+        // A failed write wrote nothing, so a line count would read as "written
+        // N lines" on a red card — same rule as Edit's error branch.
+        if (tool.status === 'error') return '';
+        const d = parseArg(tool.arg);
+        const content = d ? str(d.content) : undefined;
+        if (content === undefined) return '';
+        // A single trailing newline terminates the last line rather than
+        // starting another one — the rule diffLines applies to an edit's text.
+        const lines = content.split('\n');
+        if (lines.at(-1) === '') lines.pop();
+        return lines.length > 0 ? t('tools.chip.lines', { count: lines.length }) : '';
       }
       case 'grep':
       case 'search': {

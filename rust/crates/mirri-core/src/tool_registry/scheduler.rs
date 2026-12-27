@@ -450,6 +450,7 @@ mod tests {
             cancel: CancelToken::new(),
             progress: crate::tool::ToolProgressHandle::default(),
             turn_origin: Default::default(),
+            turn_scope: None,
         };
         PendingToolTask {
             tool_call_id: tool_call_id.to_string(),
@@ -505,6 +506,7 @@ mod tests {
             cancel: CancelToken::new(),
             progress: crate::tool::ToolProgressHandle::default(),
             turn_origin: Default::default(),
+            turn_scope: None,
         };
         let result_text = tool_call_id.to_string();
         PendingToolTask {
@@ -902,6 +904,7 @@ mod tests {
             cancel: CancelToken::new(),
             progress: crate::tool::ToolProgressHandle::default(),
             turn_origin: Default::default(),
+            turn_scope: None,
         };
         PendingToolTask {
             tool_call_id: tool_call_id.to_string(),
@@ -936,6 +939,7 @@ mod tests {
             cancel: CancelToken::new(),
             progress: crate::tool::ToolProgressHandle::default(),
             turn_origin: Default::default(),
+            turn_scope: None,
         };
         PendingToolTask {
             tool_call_id: tool_call_id.to_string(),
@@ -1123,6 +1127,7 @@ mod tests {
             cancel: CancelToken::new(),
             progress: crate::tool::ToolProgressHandle::default(),
             turn_origin: Default::default(),
+            turn_scope: None,
         };
         let task = PendingToolTask {
             tool_call_id: tool_call_id.to_string(),

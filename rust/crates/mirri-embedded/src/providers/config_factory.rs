@@ -1037,6 +1037,7 @@ mod tests {
             cancel: CancelToken::new(),
             request_log_fields: None,
             cache_root_id: None,
+            tool_choice: None,
         }
     }
 
@@ -1852,6 +1853,7 @@ mod tests {
             cancel: CancelToken::new(),
             request_log_fields: None,
             cache_root_id: None,
+            tool_choice: None,
         }
     }
 

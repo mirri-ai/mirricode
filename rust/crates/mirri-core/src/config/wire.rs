@@ -190,6 +190,15 @@ impl ServerConfig {
             // parser maps it onto the struct's field (see `from_toml`).
             wire.insert("command-fence".into(), command_fence_to_wire(fence));
         }
+        if let Some(disclosure) = &self.progressive_disclosure {
+            // Same ADR-002 spelling treatment as `[command-fence]`: the
+            // section is `[progressive-disclosure]` on the wire, mapped onto
+            // the struct's `progressive_disclosure` field by `from_toml`.
+            wire.insert(
+                "progressive-disclosure".into(),
+                progressive_disclosure_to_wire(disclosure),
+            );
+        }
         if let Some(v) = self.telemetry {
             wire.insert("telemetry".into(), Value::Bool(v));
         }
@@ -532,6 +541,7 @@ pub(crate) const KNOWN_CONFIG_TOP_LEVEL_KEYS: &[&str] = &[
     "retention",
     "bash",
     "command_fence",
+    "progressive_disclosure",
     "telemetry",
     "disable_model_prompts",
 ];
@@ -803,6 +813,9 @@ fn models_to_wire(models: &HashMap<String, ModelAlias>) -> Value {
         if let Some(v) = &alias.thinking_off {
             entry.insert("thinkingOff".into(), Value::String(v.clone()));
         }
+        if let Some(v) = alias.native_tool_search_user {
+            entry.insert("nativeToolSearchUser".into(), Value::Bool(v));
+        }
         map.insert(alias_id.clone(), Value::Object(entry));
     }
     Value::Object(map)
@@ -959,6 +972,15 @@ fn command_fence_to_wire(fence: &CommandFenceConfig) -> Value {
     serde_json::json!({
         "enabled": fence.enabled,
         "preauthorizedDirs": fence.preauthorized_dirs,
+    })
+}
+
+/// Serialize a typed [`ProgressiveDisclosureConfig`] with the wire's camelCase
+/// inner keys, under the `[progressive-disclosure]` section name (ADR-002).
+fn progressive_disclosure_to_wire(disclosure: &ProgressiveDisclosureConfig) -> Value {
+    serde_json::json!({
+        "enabled": disclosure.enabled,
+        "residentServers": disclosure.resident_servers,
     })
 }
 
@@ -1215,6 +1237,7 @@ pub(crate) const KNOWN_MODEL_ENTRY_KEYS: &[&str] = &[
     "protocol",
     "beta_api",
     "thinking_off",
+    "native_tool_search_user",
 ];
 
 /// camelCase serde aliases of [`ModelAlias`] fields (see `config/mod.rs`) —
@@ -1233,6 +1256,7 @@ pub(crate) const KNOWN_MODEL_ENTRY_ALIAS_KEYS: &[&str] = &[
     "supportEfforts",
     "defaultEffort",
     "betaApi",
+    "nativeToolSearchUser",
     "thinkingOff",
 ];
 
@@ -1337,6 +1361,14 @@ pub(crate) const KNOWN_SECTION_KEYS: &[(&str, &[&str])] = &[
         "command-fence",
         &["enabled", "preauthorized_dirs", "preauthorizedDirs"],
     ),
+    // Keyed by the struct field name: the doctor re-spells hyphenated section
+    // headers onto their fields before scanning (`normalize_hyphenated_sections`,
+    // the same rewrite the loader applies), so `[progressive-disclosure]` in the
+    // file arrives here as `progressive_disclosure`.
+    (
+        "progressive_disclosure",
+        &["enabled", "resident_servers", "residentServers"],
+    ),
     (
         "retention",
         &[
@@ -1357,6 +1389,13 @@ pub(crate) const KNOWN_SECTION_KEYS: &[(&str, &[&str])] = &[
 /// typed entries do not model are preserved verbatim so a save/load cycle
 /// never drops klient passthrough fields. Entries absent from the serialized
 /// map were deleted, so nothing is merged back for them.
+///
+/// An alias-spelled raw key whose canonical (snake_case) spelling is already
+/// present in the serialized entry is NOT preserved: the two name the same
+/// struct field, and a TOML table carrying both fails every subsequent load
+/// with serde's duplicate-field rejection (the import path once wrote
+/// `thinkingOff` — accepted on read via the serde alias, then re-emitted
+/// next to the struct's `thinking_off`).
 pub(crate) fn merge_map_entry_passthrough(
     serialized: &mut toml::value::Table,
     raw: &toml::value::Table,
@@ -1384,7 +1423,17 @@ pub(crate) fn merge_map_entry_passthrough(
             continue;
         };
         for (field, value) in raw_fields {
-            if !known_entry_keys.contains(&field.as_str()) && !out_fields.contains_key(field) {
+            if known_entry_keys.contains(&field.as_str()) {
+                continue;
+            }
+            // A camelCase alias of a known field names the same struct slot:
+            // preserved verbatim it would sit next to the canonical
+            // snake_case spelling the struct just serialized.
+            let canonical = camel_to_snake(field);
+            if canonical != *field && out_fields.contains_key(&canonical) {
+                continue;
+            }
+            if !out_fields.contains_key(field) {
                 out_fields.insert(field.clone(), value.clone());
             }
         }

@@ -59,7 +59,8 @@ export type StatsGroupKey =
   | 'cacheRead'
   | 'input'
   | 'cacheWrite'
-  | 'output';
+  | 'output'
+  | 'toolContext';
 
 export interface SizedSegment {
   key: StatsGroupKey;
@@ -89,6 +90,7 @@ const GROUP_KEYS: readonly StatsGroupKey[] = [
   'input',
   'cacheWrite',
   'output',
+  'toolContext',
 ];
 
 function isStatsGroupKey(value: string): value is StatsGroupKey {
@@ -117,6 +119,7 @@ export function measureGroupWidths(
 const DROP_ORDER: readonly StatsGroupKey[] = [
   'turnCount',
   'afterColdStart',
+  'toolContext',
   'output',
   'cacheRead',
   'cacheWrite',

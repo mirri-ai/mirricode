@@ -32,6 +32,7 @@ fn chat_params() -> LlmChatParams {
         cancel: CancelToken::new(),
         request_log_fields: None,
         cache_root_id: None,
+        tool_choice: None,
     }
 }
 
@@ -121,6 +122,7 @@ async fn should_stop_streaming_early_when_cancel_token_fires() {
         cancel: cancel.clone(),
         request_log_fields: None,
         cache_root_id: None,
+        tool_choice: None,
     };
     let stream = mock.chat(params).expect("chat succeeds");
     let drain = tokio::spawn(drain_stream(stream));

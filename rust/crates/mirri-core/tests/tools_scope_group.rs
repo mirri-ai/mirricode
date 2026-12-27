@@ -2,6 +2,39 @@
 // Domain group binary for the tools_scope domain — consolidated from per-file
 // test binaries per 16-test-execution-strategy.md §4.4 (pure file moves).
 
+/// A minimal MCP-shaped tool whose name follows the `mcp__<server>__<tool>`
+/// wire convention. It lives at the crate root so every group that drives a
+/// **real** MCP registration (the select_tools disclosure group, the
+/// announcement / catalog group) uses the same stand-in.
+struct ProbeMcpTool;
+
+impl mirri_core::tool::Tool for ProbeMcpTool {
+    fn name(&self) -> &str {
+        "mcp__srv__probe"
+    }
+
+    fn description(&self) -> &str {
+        "A probe tool registered as an MCP tool"
+    }
+
+    fn parameters(&self) -> &serde_json::Value {
+        use std::sync::OnceLock;
+        static SCHEMA: OnceLock<serde_json::Value> = OnceLock::new();
+        SCHEMA.get_or_init(|| serde_json::json!({ "type": "object", "properties": {} }))
+    }
+
+    fn resolve_execution(
+        &self,
+        _input: serde_json::Value,
+    ) -> mirri_core::error::EngineResult<mirri_core::tool::ToolExecution> {
+        Ok(mirri_core::tool::ToolExecution::Error(
+            mirri_core::tool::ToolErrorResult {
+                message: "probe tool never executes in these tests".to_string(),
+            },
+        ))
+    }
+}
+
 mod builtin_tools_ {
 //! End-to-end tests for the built-in tools.
 //!
@@ -22,12 +55,22 @@ use mirri_core::tool_registry::{
 };
 use mirri_core::tools::{BuiltinToolServices, WorkspacePaths, register_builtin_tools};
 use mirri_core::{
-    CronManager, DisclosureState, GoalManager, PlanManager, SessionWireLog, SkillCatalog, TaskKind,
-    TaskManager, TodoList, TodoStatus, ToolSelectService,
+    CronManager, GoalManager, PlanManager, SessionWireLog, SkillCatalog, TaskKind, TaskManager,
+    TodoList, TodoStatus, ToolSelectService,
 };
 
-/// Build the standard built-in tool services (fresh session-scoped state).
-fn fresh_services() -> BuiltinToolServices {
+use crate::ProbeMcpTool;
+
+/// Build the standard built-in tool services over `tool_manager` (fresh
+/// session-scoped state).
+///
+/// The manager is the caller's for the same reason production hands it over:
+/// the manager is created before the tools and written to afterwards (the host
+/// registers MCP tools into it as servers connect). `select_tools` reads its
+/// disclosure state from it.
+fn fresh_services_bound_to(
+    tool_manager: &Arc<parking_lot::RwLock<ToolManager>>,
+) -> BuiltinToolServices {
     BuiltinToolServices {
         todo_list: Arc::new(TodoList::new()),
         tasks: Arc::new(TaskManager::new()),
@@ -37,6 +80,7 @@ fn fresh_services() -> BuiltinToolServices {
         collaboration: Arc::new(CollaborationManager::new()),
         skill_catalog: Arc::new(SkillCatalog::new()),
         tool_select: Arc::new(std::sync::Mutex::new(ToolSelectService::new())),
+        tool_manager: Arc::downgrade(tool_manager),
         reverse_rpc_slot: None,
         interaction_kernel: None,
         subagent_host: None,
@@ -67,8 +111,8 @@ fn fresh_services() -> BuiltinToolServices {
 /// mutate.
 fn fresh_tool_manager_with_services() -> (Arc<parking_lot::RwLock<ToolManager>>, BuiltinToolServices)
 {
-    let services = fresh_services();
     let tools = Arc::new(parking_lot::RwLock::new(ToolManager::new()));
+    let services = fresh_services_bound_to(&tools);
     register_builtin_tools(&mut tools.write(), &services);
     (tools, services)
 }
@@ -123,6 +167,7 @@ async fn call_tool(
                 cancel: CancelToken::default(),
                 progress: Default::default(),
                 turn_origin: Default::default(),
+                turn_scope: None,
             };
             (prepared.execute)(ctx).await
         }
@@ -151,6 +196,21 @@ fn output_text(result: &ToolResult) -> String {
     }
 }
 
+const READ_META_START: &str = "<<<read_meta>>>";
+
+/// Line-number file body only (strips `--- path ---` header and `read_meta` footer).
+fn read_file_body_text(result: &ToolResult) -> String {
+    let raw = output_text(result);
+    let raw = raw.split(READ_META_START).next().unwrap_or(raw.as_str());
+    if let Some(rest) = raw.strip_prefix("--- ") {
+        if let Some((_path, body)) = rest.split_once("---\n") {
+            return body.to_string();
+        }
+        return String::new();
+    }
+    raw.to_string()
+}
+
 // ===========================================================================
 // Registration
 // ===========================================================================
@@ -169,6 +229,7 @@ fn should_have_all_builtin_tools_present_when_checking_registry() {
         names,
         [
             "Bash",
+            "CallDynamicTool",
             "CollaborationEscalate",
             "CollaborationGetMessages",
             "CollaborationGetState",
@@ -180,6 +241,7 @@ fn should_have_all_builtin_tools_present_when_checking_registry() {
             "Edit",
             "EnterPlanMode",
             "ExitPlanMode",
+            "GetDynamicTools",
             "GetGoal",
             "Glob",
             "Grep",
@@ -197,7 +259,7 @@ fn should_have_all_builtin_tools_present_when_checking_registry() {
             "select_tools"
         ]
     );
-    assert_eq!(guard.builtin_count(), 27);
+    assert_eq!(guard.builtin_count(), 29);
     // And nothing is visible to the LLM loop until enabled by the host.
     assert!(guard.loop_tools().is_empty());
 }
@@ -225,11 +287,12 @@ impl mirri_core::tools::create_scheduled_task::ScheduledTaskCreator
 /// retired tool names resolve.
 #[test]
 fn should_register_create_scheduled_task_when_workspace_and_sink_are_bound() {
-    // Given: services carrying the host-bound workspace + sink pair.
-    let mut services = fresh_services();
+    // Given: a manager and services carrying the host-bound workspace + sink
+    // pair.
+    let tools = Arc::new(parking_lot::RwLock::new(ToolManager::new()));
+    let mut services = fresh_services_bound_to(&tools);
     services.workspace_id = Some("ws-1".to_string());
     services.scheduled_task_creator = Some(Arc::new(RecordingCreationSink));
-    let tools = Arc::new(parking_lot::RwLock::new(ToolManager::new()));
     register_builtin_tools(&mut tools.write(), &services);
 
     // When: resolving the tool by name.
@@ -257,10 +320,10 @@ fn should_expose_create_scheduled_task_to_the_llm_under_the_agent_profile_whitel
     // Given: services carrying the host-bound workspace + sink pair and
     // the builtin `agent` profile's explicit whitelist applied (the main
     // session's activation path).
-    let mut services = fresh_services();
+    let tools = Arc::new(parking_lot::RwLock::new(ToolManager::new()));
+    let mut services = fresh_services_bound_to(&tools);
     services.workspace_id = Some("ws-1".to_string());
     services.scheduled_task_creator = Some(Arc::new(RecordingCreationSink));
-    let tools = Arc::new(parking_lot::RwLock::new(ToolManager::new()));
     register_builtin_tools(&mut tools.write(), &services);
     let profile_manager = mirri_core::profile::ProfileManager::new();
     let agent_tools = profile_manager
@@ -302,13 +365,13 @@ async fn should_pass_the_approved_application_through_without_widening_any_root(
     let ws = tempfile::tempdir().unwrap();
     let outside = tempfile::tempdir().unwrap();
     let workspace = Arc::new(WorkspacePaths::new(ws.path().to_path_buf()));
-    let mut services = fresh_services();
+    let tools = Arc::new(parking_lot::RwLock::new(ToolManager::new()));
+    let mut services = fresh_services_bound_to(&tools);
     services.permission_manager = Some(Arc::new(PermissionManager::new(
         PermissionMode::Yolo,
         vec![],
     )));
     services.workspace_paths = Some(Arc::clone(&workspace));
-    let tools = Arc::new(parking_lot::RwLock::new(ToolManager::new()));
     register_builtin_tools(&mut tools.write(), &services);
     let mut validators = ValidatorCache::new();
 
@@ -347,13 +410,13 @@ async fn should_reject_a_blank_justification_without_showing_an_approval_card() 
 
     let ws = tempfile::tempdir().unwrap();
     let outside = tempfile::tempdir().unwrap();
-    let mut services = fresh_services();
+    let tools = Arc::new(parking_lot::RwLock::new(ToolManager::new()));
+    let mut services = fresh_services_bound_to(&tools);
     services.permission_manager = Some(Arc::new(PermissionManager::new(
         PermissionMode::Manual,
         vec![],
     )));
     services.workspace_paths = Some(Arc::new(WorkspacePaths::new(ws.path().to_path_buf())));
-    let tools = Arc::new(parking_lot::RwLock::new(ToolManager::new()));
     register_builtin_tools(&mut tools.write(), &services);
     let mut validators = ValidatorCache::new();
 
@@ -392,9 +455,9 @@ fn should_register_request_directory_grant_only_when_the_fence_inputs_exist() {
 
     // When: only one of the two inputs is present.
     let ws = tempfile::tempdir().unwrap();
-    let mut half = fresh_services();
-    half.workspace_paths = Some(Arc::new(WorkspacePaths::new(ws.path().to_path_buf())));
     let half_tools = Arc::new(parking_lot::RwLock::new(ToolManager::new()));
+    let mut half = fresh_services_bound_to(&half_tools);
+    half.workspace_paths = Some(Arc::new(WorkspacePaths::new(ws.path().to_path_buf())));
     register_builtin_tools(&mut half_tools.write(), &half);
     assert!(
         half_tools.read().find_tool("RequestDirectoryGrant").is_none(),
@@ -402,13 +465,13 @@ fn should_register_request_directory_grant_only_when_the_fence_inputs_exist() {
     );
 
     // When: both fence inputs are present.
-    let mut services = fresh_services();
+    let tools = Arc::new(parking_lot::RwLock::new(ToolManager::new()));
+    let mut services = fresh_services_bound_to(&tools);
     services.permission_manager = Some(Arc::new(PermissionManager::new(
         PermissionMode::Manual,
         vec![],
     )));
     services.workspace_paths = Some(Arc::new(WorkspacePaths::new(ws.path().to_path_buf())));
-    let tools = Arc::new(parking_lot::RwLock::new(ToolManager::new()));
     register_builtin_tools(&mut tools.write(), &services);
 
     // Then: it is registered, and the unrestricted activation path (the
@@ -460,9 +523,9 @@ async fn should_return_stdout_and_exit_code_when_calling_bash_with_echo_command(
 async fn should_run_bash_in_the_workspace_root_when_services_define_a_session_workdir() {
     // Given: a session workdir distinct from the engine process's cwd.
     let tmp = tempfile::tempdir().unwrap();
-    let mut services = fresh_services();
-    services.workspace_paths = Some(Arc::new(WorkspacePaths::new(tmp.path().to_path_buf())));
     let tools = Arc::new(parking_lot::RwLock::new(ToolManager::new()));
+    let mut services = fresh_services_bound_to(&tools);
+    services.workspace_paths = Some(Arc::new(WorkspacePaths::new(tmp.path().to_path_buf())));
     register_builtin_tools(&mut tools.write(), &services);
     let mut validators = ValidatorCache::new();
 
@@ -506,9 +569,9 @@ async fn should_glob_an_outside_directory_when_services_define_a_session_workdir
     std::fs::create_dir_all(&root).unwrap();
     std::fs::create_dir_all(&outside).unwrap();
     std::fs::write(outside.join("secret.txt"), "secret\n").unwrap();
-    let mut services = fresh_services();
-    services.workspace_paths = Some(Arc::new(WorkspacePaths::new(root)));
     let tools = Arc::new(parking_lot::RwLock::new(ToolManager::new()));
+    let mut services = fresh_services_bound_to(&tools);
+    services.workspace_paths = Some(Arc::new(WorkspacePaths::new(root)));
     register_builtin_tools(&mut tools.write(), &services);
     let mut validators = ValidatorCache::new();
 
@@ -546,9 +609,9 @@ async fn should_search_an_outside_directory_when_services_define_a_session_workd
     std::fs::create_dir_all(&root).unwrap();
     std::fs::create_dir_all(&outside).unwrap();
     std::fs::write(outside.join("secret.txt"), "needle\n").unwrap();
-    let mut services = fresh_services();
-    services.workspace_paths = Some(Arc::new(WorkspacePaths::new(root)));
     let tools = Arc::new(parking_lot::RwLock::new(ToolManager::new()));
+    let mut services = fresh_services_bound_to(&tools);
+    services.workspace_paths = Some(Arc::new(WorkspacePaths::new(root)));
     register_builtin_tools(&mut tools.write(), &services);
     let mut validators = ValidatorCache::new();
 
@@ -603,14 +666,19 @@ async fn should_roundtrip_content_with_line_numbers_when_writing_then_reading_ne
     let read_result = call_tool(
         &tools,
         "Read",
-        serde_json::json!({ "path": path_str }),
+        serde_json::json!({
+            "reads": [{ "path": path_str }]
+        }),
         &mut validators,
     )
     .await;
 
     // Then: the file content is returned with 1-based line numbers.
     assert!(!read_result.is_error);
-    assert_eq!(output_text(&read_result), "1\tline one\n2\tline two\n");
+    assert_eq!(
+        read_file_body_text(&read_result),
+        "1\tline one\n2\tline two\n"
+    );
 }
 
 #[tokio::test]
@@ -639,6 +707,159 @@ async fn should_persist_change_when_editing_written_file() {
     // Then: the single occurrence was replaced and persisted.
     assert!(!result.is_error, "edit failed: {}", output_text(&result));
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "goodbye world\n");
+}
+
+/// Given a file written by Write and read back in the canonical `reads[]`
+/// shape, When Edit is called in the canonical `changes[]` shape with the
+/// `revision` copied from the read's `<<<read_meta>>>` footer, Then the edit
+/// applies, the result carries the `<<<edit_meta>>>` footer with the NEW
+/// revision, and a follow-up Read sees the edited content — the full
+/// read-revision-edit-verify round trip a real model performs, driven
+/// through the real pipeline (schema validation included, no legacy
+/// hoisting involved).
+#[tokio::test]
+async fn should_roundtrip_revision_cas_when_editing_with_the_changes_shape_after_a_batch_read()
+{
+    let tools = fresh_tool_manager();
+    let mut validators = ValidatorCache::new();
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("cas_roundtrip.txt");
+    let path_str = path.to_string_lossy().into_owned();
+
+    // Write the fixture.
+    let write_result = call_tool(
+        &tools,
+        "Write",
+        serde_json::json!({ "path": path_str, "content": "alpha\nbeta\ngamma\n" }),
+        &mut validators,
+    )
+    .await;
+    assert!(!write_result.is_error, "write failed");
+
+    // Read it back in the canonical batch shape and lift the revision from
+    // the machine-readable footer.
+    let read_result = call_tool(
+        &tools,
+        "Read",
+        serde_json::json!({ "reads": [{ "path": path_str }] }),
+        &mut validators,
+    )
+    .await;
+    assert!(!read_result.is_error);
+    let read_text = output_text(&read_result);
+    let revision = read_meta_revision(&read_text).expect("read_meta revision");
+
+    // Edit in the canonical changes[] shape with the copied revision (CAS).
+    let edit_result = call_tool(
+        &tools,
+        "Edit",
+        serde_json::json!({
+            "path": path_str,
+            "revision": revision,
+            "changes": [
+                { "old": "alpha", "new": "ALPHA" },
+                { "old": "gamma", "new": "GAMMA" }
+            ]
+        }),
+        &mut validators,
+    )
+    .await;
+    assert!(!edit_result.is_error, "edit failed: {}", output_text(&edit_result));
+    let edit_text = output_text(&edit_result);
+    assert!(edit_text.contains("<<<edit_meta>>>") && edit_text.contains("hunks_applied"));
+    let new_revision = edit_meta_revision(&edit_text).expect("edit_meta revision");
+    assert_ne!(
+        new_revision, revision,
+        "a successful write must report the new content's revision"
+    );
+
+    // The follow-up read sees the edited content and the same new revision.
+    let verify_result = call_tool(
+        &tools,
+        "Read",
+        serde_json::json!({ "reads": [{ "path": path_str }] }),
+        &mut validators,
+    )
+    .await;
+    assert!(!verify_result.is_error);
+    assert_eq!(
+        read_file_body_text(&verify_result),
+        "1\tALPHA\n2\tbeta\n3\tGAMMA\n"
+    );
+    assert_eq!(
+        read_meta_revision(&output_text(&verify_result)).expect("verify revision"),
+        new_revision,
+        "the read after the edit must report the edited file's revision"
+    );
+}
+
+/// Given a file read in the canonical `reads[]` shape, When Edit is called
+/// with a stale `revision` (the file changed after the read), Then the edit
+/// is refused with the `revision_mismatch` prefix and the file is untouched
+/// — the CAS contract a real model hits when its context is out of date.
+#[tokio::test]
+async fn should_refuse_the_edit_when_the_revision_is_stale_in_the_changes_shape() {
+    let tools = fresh_tool_manager();
+    let mut validators = ValidatorCache::new();
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("stale.txt");
+    let path_str = path.to_string_lossy().into_owned();
+
+    std::fs::write(&path, "first\n").unwrap();
+    let read_result = call_tool(
+        &tools,
+        "Read",
+        serde_json::json!({ "reads": [{ "path": path_str }] }),
+        &mut validators,
+    )
+    .await;
+    assert!(!read_result.is_error);
+    let stale_revision =
+        read_meta_revision(&output_text(&read_result)).expect("read_meta revision");
+
+    // An external writer changes the file after the read.
+    std::fs::write(&path, "first\nsecond\n").unwrap();
+
+    let edit_result = call_tool(
+        &tools,
+        "Edit",
+        serde_json::json!({
+            "path": path_str,
+            "revision": stale_revision,
+            "changes": [{ "old": "first", "new": "1st" }]
+        }),
+        &mut validators,
+    )
+    .await;
+    assert!(edit_result.is_error, "a stale revision must be refused");
+    assert!(
+        output_text(&edit_result).contains("revision_mismatch"),
+        "the refusal must carry the revision_mismatch prefix"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "first\nsecond\n",
+        "a refused edit must leave the file untouched"
+    );
+}
+
+/// Extract the revision string from a `<<<read_meta>>>` footer.
+fn read_meta_revision(full_text: &str) -> Option<String> {
+    let start = full_text.find(READ_META_START)? + READ_META_START.len();
+    let rest = full_text[start..].trim_start_matches('\n');
+    let json = rest.split("<<<end>>>").next()?;
+    let value: serde_json::Value = serde_json::from_str(json.trim()).ok()?;
+    value["items"][0]["revision"].as_str().map(str::to_string)
+}
+
+/// Extract the revision string from an `<<<edit_meta>>>` footer.
+fn edit_meta_revision(full_text: &str) -> Option<String> {
+    const EDIT_META_START: &str = "<<<edit_meta>>>";
+    let start = full_text.find(EDIT_META_START)? + EDIT_META_START.len();
+    let rest = full_text[start..].trim_start_matches('\n');
+    let json = rest.split("<<<end>>>").next()?;
+    let value: serde_json::Value = serde_json::from_str(json.trim()).ok()?;
+    value["revision"].as_str().map(str::to_string)
 }
 
 #[tokio::test]
@@ -692,9 +913,9 @@ fn tool_manager_in_workspace(
     Arc<parking_lot::RwLock<ToolManager>>,
     mirri_core::tool_result_truncation::ToolResultTruncator,
 ) {
-    let mut services = fresh_services();
-    services.workspace_paths = Some(Arc::new(WorkspacePaths::new(root.to_path_buf())));
     let tools = Arc::new(parking_lot::RwLock::new(ToolManager::new()));
+    let mut services = fresh_services_bound_to(&tools);
+    services.workspace_paths = Some(Arc::new(WorkspacePaths::new(root.to_path_buf())));
     register_builtin_tools(&mut tools.write(), &services);
     (
         tools,
@@ -742,12 +963,14 @@ async fn should_deliver_real_content_within_budget_when_a_wide_file_is_read_end_
     let read_result = call_tool(
         &tools,
         "Read",
-        serde_json::json!({ "path": path.to_string_lossy(), "line_offset": 1, "n_lines": 1000 }),
+        serde_json::json!({
+            "reads": [{ "path": path.to_string_lossy(), "from_line": 1, "max_lines": 1000 }]
+        }),
         &mut validators,
     )
     .await;
     assert!(!read_result.is_error, "read failed: {}", output_text(&read_result));
-    let read_text = output_text(&read_result);
+    let read_text = read_file_body_text(&read_result);
     let (read_first, read_last) = {
         let numbers = delivered_line_numbers(&read_text);
         (
@@ -757,7 +980,7 @@ async fn should_deliver_real_content_within_budget_when_a_wide_file_is_read_end_
     };
 
     let final_result = truncator.truncate_for_model("Read", "call-1", read_result);
-    let final_text = output_text(&final_result);
+    let final_text = read_file_body_text(&final_result);
 
     // Then: the output stayed in budget at the source, so the downstream
     // preview replacement never fired. (`truncated` is Read's own "the visible
@@ -804,7 +1027,7 @@ async fn should_deliver_real_content_within_budget_when_a_wide_file_is_read_end_
         "the note must name the delivered window {read_first}-{read_last}, got: {note}"
     );
     assert!(
-        note.contains("re-read from 'line_offset': 1 to page through the file"),
+        note.contains("re-read with 'from_line': 1 in reads[] to page through the file"),
         "the note must point at paging from line 1, got: {note}"
     );
 }
@@ -826,16 +1049,18 @@ async fn should_keep_the_eof_anchor_when_a_wide_file_is_tail_read_end_to_end() {
 
     // When: a negative line_offset read runs and the result goes through the
     // real truncator
-    let tail_args = serde_json::json!({ "path": path.to_string_lossy(), "line_offset": -1000 });
+    let tail_args = serde_json::json!({
+        "reads": [{ "path": path.to_string_lossy(), "from_line": -1000 }]
+    });
     let read_result = call_tool(&tools, "Read", tail_args, &mut validators).await;
     assert!(
         !read_result.is_error,
         "tail read failed: {}",
         output_text(&read_result)
     );
-    let read_text = output_text(&read_result);
+    let read_text = read_file_body_text(&read_result);
     let final_result = truncator.truncate_for_model("Read", "call-tail", read_result);
-    let final_text = output_text(&final_result);
+    let final_text = read_file_body_text(&final_result);
 
     // Then: no preview replacement — the source budget trimmed the head
     // (`truncated` is Read's "window incomplete" flag, true in both cases;
@@ -872,7 +1097,7 @@ async fn should_keep_the_eof_anchor_when_a_wide_file_is_tail_read_end_to_end() {
         "the note must name the delivered suffix {first}-{last}, got: {note}"
     );
     assert!(
-        note.contains("re-read from 'line_offset': 1 to page through the file"),
+        note.contains("re-read with 'from_line': 1 in reads[] to page through the file"),
         "the note must point at paging from line 1, got: {note}"
     );
 }
@@ -1066,7 +1291,8 @@ async fn should_update_session_list_when_calling_todolist_from_agent() {
 async fn should_list_stop_and_output_work_when_using_task_tools_on_registered_task() {
     // Given: built-in tools and a task registered directly on the session
     // task manager (the host's background-execution path).
-    let services = fresh_services();
+    let tools = Arc::new(parking_lot::RwLock::new(ToolManager::new()));
+    let services = fresh_services_bound_to(&tools);
     let task_id = services.tasks.register(
         TaskKind::Process {
             command: None,
@@ -1078,7 +1304,6 @@ async fn should_list_stop_and_output_work_when_using_task_tools_on_registered_ta
     services
         .tasks
         .append_output(&task_id, "compiling...\ndone\n");
-    let tools = Arc::new(parking_lot::RwLock::new(ToolManager::new()));
     register_builtin_tools(&mut tools.write(), &services);
     let mut validators = ValidatorCache::new();
 
@@ -2009,26 +2234,62 @@ async fn should_return_error_when_skill_tool_called_with_unknown_skill() {
 }
 
 #[tokio::test]
-async fn should_return_available_tools_when_using_select_tools_tool() {
-    // Given: built-in tools registered over a tool-select service with
-    // progressive disclosure enabled in deferred mode.
-    let (tools, services) = fresh_tool_manager_with_services();
+async fn should_report_the_real_mcp_tool_as_loaded_and_put_it_in_the_table_when_select_tools_loads_it() {
+    // Given: progressive disclosure is on, and a server has connected — its
+    // tool was registered through the ordinary MCP registration path (no
+    // `register_deferred` hand-seeding anywhere).
+    let (tools, _services) = fresh_tool_manager_with_services();
     {
-        let mut tool_select = services
-            .tool_select
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        tool_select.set_disclosure(DisclosureState::Deferred);
-        tool_select.register_deferred("expensive_search".to_string());
-        tool_select.register_deferred("heavy_analyzer".to_string());
+        let mut manager = tools.write();
+        manager.enable_all_registered();
+        manager.set_disclosure(true);
+        manager.register_mcp_tool("srv".to_string(), Arc::new(ProbeMcpTool));
     }
     let mut validators = ValidatorCache::new();
 
-    // When: select_tools loads a deferred tool by name, then loads it again.
+    // When: select_tools asks for that tool by its qualified name
     let result = call_tool(
         &tools,
         "select_tools",
-        serde_json::json!({ "names": ["expensive_search"] }),
+        serde_json::json!({ "names": ["mcp__srv__probe"] }),
+        &mut validators,
+    )
+    .await;
+
+    // Then: it is reported as loaded — a real MCP name is not "unknown"
+    assert!(!result.is_error, "select_tools failed: {}", output_text(&result));
+    let text = output_text(&result);
+    assert!(text.contains("Loaded: mcp__srv__probe"), "{text}");
+    assert!(!text.contains("Unknown tool"), "{text}");
+
+    // And: the manager is the one true source of truth — the tool now ships
+    // its full definition in the table, whole (no provider drops it)
+    let manager = tools.read();
+    let def = manager
+        .loop_tools()
+        .into_iter()
+        .find(|def| def.name == "mcp__srv__probe")
+        .expect("the loaded MCP tool is a table member");
+    assert!(!def.deferred);
+}
+
+#[tokio::test]
+async fn should_return_available_tools_when_using_select_tools_tool() {
+    // Given: progressive disclosure is on over a manager holding one MCP tool
+    let (tools, _services) = fresh_tool_manager_with_services();
+    {
+        let mut manager = tools.write();
+        manager.enable_all_registered();
+        manager.set_disclosure(true);
+        manager.register_mcp_tool("srv".to_string(), Arc::new(ProbeMcpTool));
+    }
+    let mut validators = ValidatorCache::new();
+
+    // When: select_tools loads the tool by name, then loads it again.
+    let result = call_tool(
+        &tools,
+        "select_tools",
+        serde_json::json!({ "names": ["mcp__srv__probe"] }),
         &mut validators,
     )
     .await;
@@ -2039,28 +2300,353 @@ async fn should_return_available_tools_when_using_select_tools_tool() {
         "select_tools failed: {}",
         output_text(&result)
     );
-    assert!(output_text(&result).contains("Loaded: expensive_search"));
-    {
-        let tool_select = services
-            .tool_select
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        assert!(tool_select.is_loaded("expensive_search"));
-        assert!(!tool_select.is_deferred("expensive_search"));
-    }
+    assert!(output_text(&result).contains("Loaded: mcp__srv__probe"));
 
     // When: select_tools is called again with the same tool name.
     let second_result = call_tool(
         &tools,
         "select_tools",
-        serde_json::json!({ "names": ["expensive_search"] }),
+        serde_json::json!({ "names": ["mcp__srv__probe"] }),
         &mut validators,
     )
     .await;
 
     // Then: the tool is reported as already available.
     assert!(!second_result.is_error);
-    assert!(output_text(&second_result).contains("Already available: expensive_search"));
+    assert!(output_text(&second_result).contains("Already available: mcp__srv__probe"));
+}
+
+#[tokio::test]
+async fn should_report_every_name_unknown_and_fail_when_none_of_them_exists() {
+    // Given: disclosure is on and the only registered MCP tool is `probe`
+    let (tools, _services) = fresh_tool_manager_with_services();
+    {
+        let mut manager = tools.write();
+        manager.enable_all_registered();
+        manager.set_disclosure(true);
+        manager.register_mcp_tool("srv".to_string(), Arc::new(ProbeMcpTool));
+    }
+    let mut validators = ValidatorCache::new();
+
+    // When: select_tools names tools no registry holds
+    let result = call_tool(
+        &tools,
+        "select_tools",
+        serde_json::json!({ "names": ["no_such_tool", "mcp__nope__other"] }),
+        &mut validators,
+    )
+    .await;
+
+    // Then: every name is reported unknown and the call fails
+    assert!(result.is_error);
+    let text = output_text(&result);
+    assert!(text.contains("Unknown tool: no_such_tool"), "{text}");
+    assert!(text.contains("Unknown tool: mcp__nope__other"), "{text}");
+    assert!(!text.contains("Loaded:"), "{text}");
+}
+
+#[tokio::test]
+async fn should_report_a_builtin_tool_as_already_available_and_leave_the_table_unchanged() {
+    // Given: disclosure is on and the builtin `TodoList` is in the table
+    // already — its definition ships in every request, so there is nothing
+    // to load.
+    let (tools, _services) = fresh_tool_manager_with_services();
+    {
+        let mut manager = tools.write();
+        manager.enable_all_registered();
+        manager.set_disclosure(true);
+    }
+    let mut validators = ValidatorCache::new();
+    let table_before: Vec<String> = tools.read().loop_tools().into_iter().map(|d| d.name).collect();
+
+    // When: select_tools names the builtin
+    let result = call_tool(
+        &tools,
+        "select_tools",
+        serde_json::json!({ "names": ["TodoList"] }),
+        &mut validators,
+    )
+    .await;
+
+    // Then: it is "already available", not unknown, and the call succeeds
+    assert!(!result.is_error, "select_tools failed: {}", output_text(&result));
+    let text = output_text(&result);
+    assert!(text.contains("Already available: TodoList"), "{text}");
+    assert!(!text.contains("Unknown tool"), "{text}");
+    // And: the table did not move — a load is an MCP operation only
+    let table_after: Vec<String> = tools.read().loop_tools().into_iter().map(|d| d.name).collect();
+    assert_eq!(table_after, table_before);
+}
+
+#[tokio::test]
+async fn should_refuse_to_load_when_disclosure_is_off_and_the_manager_says_so() {
+    // Given: the manager has disclosure off (the default) — every tool is
+    // already visible, so `select_tools` is not reconfigured for this agent.
+    let (tools, _services) = fresh_tool_manager_with_services();
+    tools.write().enable_all_registered();
+    let mut validators = ValidatorCache::new();
+
+    // When: the model calls select_tools anyway
+    let result = call_tool(
+        &tools,
+        "select_tools",
+        serde_json::json!({ "names": ["mcp__srv__probe"] }),
+        &mut validators,
+    )
+    .await;
+
+    // Then: it explains there is nothing to load rather than reporting a
+    // bogus "unknown tool"
+    assert!(result.is_error);
+    let text = output_text(&result);
+    assert!(text.contains("not configured"), "{text}");
+}
+
+// ===========================================================================
+// Off-table call intercept (US6.3 branch 1/2)
+// ===========================================================================
+
+/// Drive one model tool call to its settled [`ToolResult`] the way the turn
+/// step does: preflight, then — only when the model named the disclosure
+/// entry point — let `select_tools` load through the real tool before
+/// preparing the call.
+///
+async fn call_as_the_turn_does(
+    tools: &Arc<parking_lot::RwLock<ToolManager>>,
+    name: &str,
+    args: serde_json::Value,
+    validators: &mut ValidatorCache,
+) -> ToolResult {
+    // The table the model was handed for this turn, taken before the call
+    // runs — the same snapshot the step loop hands to resolution.
+    let (table, preflight) = {
+        let guard = tools.read();
+        (
+            guard.loop_tools(),
+            preflight_tool_call(name, &args.to_string(), "call-1", &guard, validators),
+        )
+    };
+    let valid = match preflight {
+        PreflightResult::Valid(valid) => valid,
+        PreflightResult::Rejected(rejected) => return ToolResult::error(rejected.error),
+    };
+    let snapshot = tools.read().clone().with_frozen_table(table);
+    let prepared = prepare_tool_call(
+        valid,
+        "turn-1",
+        0,
+        &CancelToken::default(),
+        &NoopHooks,
+        &snapshot,
+    )
+    .await
+    .expect("prepare should not fail");
+    match prepared {
+        mirri_core::PrepareResult::Ready(prepared) => {
+            let ctx = ExecutableToolContext {
+                approval_metadata: None,
+                wait_registry: None,
+                turn_id: "turn-1".to_string(),
+                tool_call_id: "call-1".to_string(),
+                cancel: CancelToken::default(),
+                progress: Default::default(),
+                turn_origin: Default::default(),
+                turn_scope: None,
+            };
+            (prepared.execute)(ctx).await
+        }
+        mirri_core::PrepareResult::Blocked(blocked) => {
+            ToolResult::error(format!("blocked: {}", blocked.reason))
+        }
+        mirri_core::PrepareResult::Synthetic(synthetic) => synthetic.result,
+    }
+}
+
+#[tokio::test]
+async fn should_point_at_select_tools_when_the_model_calls_an_unloaded_mcp_tool() {
+    // Given: disclosure is on, a server registered `probe`, and the model was
+    // handed this turn's table without it (registration landed mid-turn — the
+    // call cannot be satisfied from the turn's frozen table)
+    let (tools, _services) = fresh_tool_manager_with_services();
+    {
+        let mut manager = tools.write();
+        manager.enable_all_registered();
+        manager.set_disclosure(true);
+        manager.register_mcp_tool("srv".to_string(), Arc::new(ProbeMcpTool));
+    }
+    let mut validators = ValidatorCache::new();
+
+    // When: the model calls the off-table tool directly
+    let result = call_as_the_turn_does(
+        &tools,
+        "mcp__srv__probe",
+        serde_json::json!({}),
+        &mut validators,
+    )
+    .await;
+
+    // Then: the call fails with the load-first instruction, not a bare
+    // not-found, and the probe never ran
+    let text = output_text(&result);
+    assert!(result.is_error, "{text}");
+    assert!(text.contains("is available but not loaded"), "{text}");
+    assert!(text.contains("select_tools"), "{text}");
+    assert!(!text.contains("probe tool never executes"), "{text}");
+}
+
+#[tokio::test]
+async fn should_ask_the_user_when_the_off_table_tool_is_held_back_by_policy() {
+    // Given: disclosure is on, `probe` is registered but denied by an explicit
+    // active set (the E7 policy face), so `select_tools` cannot admit it and
+    // its absence from the table is a policy fact, not a load the model forgot
+    let (tools, _services) = fresh_tool_manager_with_services();
+    {
+        let mut manager = tools.write();
+        manager.set_active_tools(Vec::new());
+        manager.set_disclosure(true);
+        manager.register_mcp_tool("srv".to_string(), Arc::new(ProbeMcpTool));
+    }
+    let mut validators = ValidatorCache::new();
+
+    // When: the model calls the denied tool
+    let result = call_as_the_turn_does(
+        &tools,
+        "mcp__srv__probe",
+        serde_json::json!({}),
+        &mut validators,
+    )
+    .await;
+
+    // Then: it is told to ask the user to enable it — pointing at
+    // select_tools would send it after a load that can never succeed
+    let text = output_text(&result);
+    assert!(result.is_error, "{text}");
+    // The wording must state the TRUE history: this name was never
+    // admitted by the active set, so claiming it "is loaded" would be a
+    // fact the model can verify is false.
+    assert!(
+        text.contains("held back by the current tool policy"),
+        "{text}"
+    );
+    assert!(!text.contains("is loaded"), "{text}");
+    assert!(
+        text.to_lowercase().contains("ask the user to enable it"),
+        "{text}"
+    );
+    assert!(!text.contains("select_tools"), "{text}");
+}
+
+#[tokio::test]
+async fn should_say_a_loaded_tool_went_inactive_when_a_policy_now_blocks_it() {
+    // Given: `probe` was LOADED through select_tools, and then the active
+    // set narrowed to exclude it — the policy changed after the load
+    let (tools, _services) = fresh_tool_manager_with_services();
+    {
+        let mut manager = tools.write();
+        manager.set_disclosure(true);
+        manager.register_mcp_tool("srv".to_string(), Arc::new(ProbeMcpTool));
+        manager.load_mcp_tool("mcp__srv__probe");
+        assert!(
+            manager.mcp_tool_is_loaded("mcp__srv__probe"),
+            "the fixture must actually load the tool"
+        );
+        manager.set_active_tools(Vec::new());
+    }
+    let mut validators = ValidatorCache::new();
+
+    // When: the model calls the tool the policy has since blocked
+    let result = call_as_the_turn_does(
+        &tools,
+        "mcp__srv__probe",
+        serde_json::json!({}),
+        &mut validators,
+    )
+    .await;
+
+    // Then: the wording matches this history — it WAS loaded and is no
+    // longer active — and still points at the user, not at select_tools
+    let text = output_text(&result);
+    assert!(result.is_error, "{text}");
+    assert!(text.contains("is loaded but no longer active"), "{text}");
+    assert!(
+        text.to_lowercase().contains("ask the user to enable it"),
+        "{text}"
+    );
+    assert!(!text.contains("select_tools"), "{text}");
+}
+
+#[tokio::test]
+async fn should_keep_the_not_found_wording_when_the_tool_is_unknown_to_every_face() {
+    // Given: disclosure is on and nothing named `mcp__nope__ghost` is registered
+    let (tools, _services) = fresh_tool_manager_with_services();
+    {
+        let mut manager = tools.write();
+        manager.enable_all_registered();
+        manager.set_disclosure(true);
+        manager.register_mcp_tool("srv".to_string(), Arc::new(ProbeMcpTool));
+    }
+    let mut validators = ValidatorCache::new();
+
+    // When: the model calls a name no registry holds
+    let result = call_as_the_turn_does(
+        &tools,
+        "mcp__nope__ghost",
+        serde_json::json!({}),
+        &mut validators,
+    )
+    .await;
+
+    // Then: the not-found wording stands, with neither advisory branch
+    assert!(result.is_error, "{}", output_text(&result));
+    let text = output_text(&result);
+    assert!(text.contains("Tool \"mcp__nope__ghost\" not found"), "{text}");
+    assert!(!text.contains("select_tools"), "{text}");
+    assert!(!text.contains("ask the user"), "{text}");
+}
+
+#[tokio::test]
+async fn should_serve_the_off_table_tool_once_select_tools_loads_it() {
+    // Given: disclosure is on, `probe` is registered, and this turn's table
+    // (taken before any load) does not hold it — the mid-turn window the
+    // intercept must not mistake for a load the model forgot
+    let (tools, _services) = fresh_tool_manager_with_services();
+    {
+        let mut manager = tools.write();
+        manager.enable_all_registered();
+        manager.set_disclosure(true);
+        manager.register_mcp_tool("srv".to_string(), Arc::new(ProbeMcpTool));
+    }
+    let mut validators = ValidatorCache::new();
+
+    // When: select_tools loads it in this same turn
+    let loaded = call_as_the_turn_does(
+        &tools,
+        "select_tools",
+        serde_json::json!({ "names": ["mcp__srv__probe"] }),
+        &mut validators,
+    )
+    .await;
+    assert!(
+        output_text(&loaded).contains("Loaded: mcp__srv__probe"),
+        "{}",
+        output_text(&loaded)
+    );
+
+    // Then: the follow-up call is served — the registry is the truth, the
+    // turn's table is only what the model was shown
+    let result = call_as_the_turn_does(
+        &tools,
+        "mcp__srv__probe",
+        serde_json::json!({}),
+        &mut validators,
+    )
+    .await;
+    assert!(result.is_error, "the probe reports its own error");
+    assert!(
+        output_text(&result).contains("probe tool never executes"),
+        "{}",
+        output_text(&result)
+    );
 }
 
 }
@@ -2083,9 +2669,36 @@ use mirri_core::tool_registry::{
     preflight_tool_call, run_tool_batch, schedule_and_execute,
 };
 
+use super::ProbeMcpTool;
+
 // ---------------------------------------------------------------------------
 // Mock tools for testing
 // ---------------------------------------------------------------------------
+
+/// A stand-in for the real `select_tools` builtin: the disclosure entry point
+/// is pinned into the stable core by NAME, so a registered tool carrying that
+/// name is all the table needs to show the pin.
+struct SelectToolsProbe;
+
+impl Tool for SelectToolsProbe {
+    fn name(&self) -> &str {
+        "select_tools"
+    }
+
+    fn description(&self) -> &str {
+        mirri_core::tools::SelectToolsTool::description_text()
+    }
+
+    fn parameters(&self) -> &serde_json::Value {
+        use std::sync::OnceLock;
+        static SCHEMA: OnceLock<serde_json::Value> = OnceLock::new();
+        SCHEMA.get_or_init(|| serde_json::json!({ "type": "object", "properties": {} }))
+    }
+
+    fn resolve_execution(&self, _input: serde_json::Value) -> EngineResult<ToolExecution> {
+        unreachable!("the table tests never execute select_tools")
+    }
+}
 
 /// A simple echo tool that returns its input text.
 struct EchoTool;
@@ -2690,6 +3303,29 @@ fn should_include_mcp_tools_when_disclosure_off() {
     assert!(!read_def.deferred);
 }
 
+/// Given progressive disclosure is off with an unrestricted active set,
+/// When the table is built from a builtin tool whose name sorts *after* the
+/// registered MCP tool's name,
+/// Then the MCP tool still follows the builtin — the two segments are
+/// sorted independently and concatenated, never merged into one global
+/// sort.
+///
+/// The direction is the whole point: a global sort of the same names yields
+/// `["Read", "Write"]`, so this case distinguishes the two strategies.
+/// (`Echo` + `Read` from the test above reads identically under both, which
+/// is why disclosure-off ordering had no discriminating coverage before.)
+#[test]
+fn should_order_the_mcp_segment_after_the_stable_core_when_disclosure_is_off() {
+    let mut tm = ToolManager::new();
+    tm.register_builtin(Arc::new(WriteTool));
+    tm.register_mcp_tool("server-1".to_string(), Arc::new(ReadTool));
+    tm.enable_all_registered();
+
+    let defs = tm.loop_tools();
+    let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
+    assert_eq!(names, vec!["Write", "Read"]);
+}
+
 /// Given an agent whose enabled_tools is an explicit whitelist (the
 /// `AgentScopeConfig.enabled_tools = Some(_)` arm — the btw fork's veto
 /// shape), When an MCP server registers its tools after the agent was
@@ -2779,9 +3415,11 @@ fn should_include_only_loaded_mcp_tools_when_disclosure_on() {
     assert!(names.contains(&"Read"));
     assert!(!names.contains(&"Write")); // not loaded
 
-    // Loaded MCP tool should be deferred
+    // The loaded MCP tool ships whole: every provider adapter drops
+    // deferred tools from the request, so a loaded-but-deferred definition
+    // would be announced yet uncallable.
     let read_def = defs.iter().find(|d| d.name == "Read").unwrap();
-    assert!(read_def.deferred);
+    assert!(!read_def.deferred);
 
     // Builtin tool should NOT be deferred
     let echo_def = defs.iter().find(|d| d.name == "Echo").unwrap();
@@ -2800,6 +3438,125 @@ fn should_return_empty_when_disclosure_on_and_no_mcp_loaded() {
     // registered as a tool, so it won't appear in the output
     // The only name in the list would be "select_tools", but find_tool returns None
     assert!(defs.is_empty() || defs.iter().all(|d| d.name != "Read"));
+}
+
+/// Given disclosure on and an enforced empty whitelist (a btw fork's
+/// `enabled_tools = Some(vec![])`) with nothing to load — no MCP tool
+/// registered at all, When the table is computed, Then it is empty: the
+/// `select_tools` entry point exists to open a directory, and with no deferred
+/// tool behind it the tool is a dead end (it would be the one callable row of
+/// an otherwise silent side channel).
+#[test]
+fn should_keep_the_table_empty_when_disclosure_is_on_and_nothing_is_loadable() {
+    let mut manager = ToolManager::new();
+    manager.register_builtin(Arc::new(EchoTool));
+    manager.register_builtin(Arc::new(SelectToolsProbe));
+    manager.set_active_tools(Vec::new());
+    manager.set_disclosure(true);
+
+    assert!(
+        manager.loop_tools().is_empty(),
+        "with no loadable MCP tool, select_tools must not be pinned: {:?}",
+        manager
+            .loop_tools()
+            .iter()
+            .map(|def| def.name.as_str())
+            .collect::<Vec<_>>()
+    );
+}
+
+/// Given disclosure on with no MCP server connected yet, When a server
+/// registers its tools, Then `select_tools` appears — the pin is recomputed on
+/// registration, so a session that starts with nothing to load gains the entry
+/// point the moment something becomes loadable (the `apply_disclosure_tier`
+/// ordering: the tier is applied before any registration).
+#[test]
+fn should_pin_select_tools_after_registration_when_disclosure_is_on() {
+    let mut manager = ToolManager::new();
+    manager.register_builtin(Arc::new(EchoTool));
+    manager.register_builtin(Arc::new(SelectToolsProbe));
+    manager.enable_all_registered();
+    manager.set_disclosure(true);
+    assert_eq!(
+        manager
+            .loop_tools()
+            .into_iter()
+            .map(|def| def.name)
+            .collect::<Vec<_>>(),
+        vec!["Echo".to_string()],
+        "nothing is loadable yet"
+    );
+
+    manager.register_mcp_tool("jira".to_string(), Arc::new(ReadTool));
+
+    assert_eq!(
+        manager
+            .loop_tools()
+            .into_iter()
+            .map(|def| def.name)
+            .collect::<Vec<_>>(),
+        vec!["Echo".to_string(), "select_tools".to_string()],
+        "registration recomputes the table and pins the entry point"
+    );
+}
+
+/// Given disclosure on and a single deferred MCP tool, When that last
+/// loadable tool is loaded, Then `select_tools` leaves the table — this is the
+/// sanctioned exception to "the table only grows": the entry point is the
+/// protocol's opener, not content, and with the directory emptied it opens
+/// nothing (the ruling recorded in `recompute_table`).
+#[test]
+fn should_drop_select_tools_when_the_last_loadable_tool_is_loaded() {
+    let mut manager = ToolManager::new();
+    manager.register_builtin(Arc::new(EchoTool));
+    manager.register_builtin(Arc::new(SelectToolsProbe));
+    manager.register_mcp_tool("jira".to_string(), Arc::new(ReadTool));
+    manager.enable_all_registered();
+    manager.set_disclosure(true);
+    assert_eq!(
+        manager
+            .loop_tools()
+            .into_iter()
+            .map(|def| def.name)
+            .collect::<Vec<_>>(),
+        vec!["Echo".to_string(), "select_tools".to_string()]
+    );
+
+    manager.load_mcp_tool("Read");
+
+    assert_eq!(
+        manager
+            .loop_tools()
+            .into_iter()
+            .map(|def| def.name)
+            .collect::<Vec<_>>(),
+        vec!["Echo".to_string(), "Read".to_string()],
+        "nothing is left to load, so the entry point leaves"
+    );
+}
+
+/// Given disclosure on and a deferred MCP tool on offer, When the table is
+/// computed, Then `select_tools` is pinned at the stable core's tail — the
+/// directory the announcement publishes can be opened.
+#[test]
+fn should_pin_select_tools_when_disclosure_is_on_and_a_tool_is_loadable() {
+    let mut manager = ToolManager::new();
+    manager.register_builtin(Arc::new(EchoTool));
+    manager.register_builtin(Arc::new(SelectToolsProbe));
+    manager.register_mcp_tool("jira".to_string(), Arc::new(ReadTool));
+    manager.enable_all_registered();
+    manager.set_disclosure(true);
+
+    let names: Vec<String> = manager
+        .loop_tools()
+        .into_iter()
+        .map(|def| def.name)
+        .collect();
+    assert_eq!(
+        names,
+        vec!["Echo".to_string(), "select_tools".to_string()],
+        "Echo is the stable core; select_tools is pinned after it; Read stays deferred"
+    );
 }
 
 #[test]
@@ -2906,14 +3663,16 @@ fn should_parse_to_empty_object_when_json_is_malformed() {
 #[test]
 fn should_convert_arg_aliases_and_coerce_numeric_strings_when_preflight_run() {
     let mut tm = ToolManager::new();
-    tm.register_builtin(Arc::new(ReadTool));
+    tm.register_builtin(Arc::new(mirri_core::tools::ReadTool::new(
+        None,
+        Arc::new(mirri_os::LocalFs::new()),
+    )));
     let mut validators = ValidatorCache::new();
 
-    // Pass "offset" instead of "line_offset" and "limit" instead of "n_lines"
-    // Also pass numeric strings for number fields
+    // Legacy top-level path + line_offset/n_lines hoists to reads[] before validation.
     let result = preflight_tool_call(
         "Read",
-        r#"{"path": "/test.txt", "offset": "10", "limit": "100"}"#,
+        r#"{"path": "/test.txt", "line_offset": 10, "n_lines": 100}"#,
         "call-1",
         &tm,
         &mut validators,
@@ -2921,14 +3680,12 @@ fn should_convert_arg_aliases_and_coerce_numeric_strings_when_preflight_run() {
 
     match result {
         PreflightResult::Valid(v) => {
-            // Alias remapped
-            assert!(v.args.get("line_offset").is_some());
-            assert!(v.args.get("n_lines").is_some());
-            assert!(v.args.get("offset").is_none());
-            assert!(v.args.get("limit").is_none());
-            // Numeric string coerced
-            assert_eq!(v.args["line_offset"], 10.0);
-            assert_eq!(v.args["n_lines"], 100.0);
+            let reads = v.args["reads"].as_array().expect("reads array");
+            assert_eq!(reads.len(), 1);
+            assert_eq!(reads[0]["path"], "/test.txt");
+            assert_eq!(reads[0]["from_line"], 10);
+            assert_eq!(reads[0]["max_lines"], 100);
+            assert!(v.args.get("path").is_none());
         }
         PreflightResult::Rejected(r) => panic!("expected valid, got rejected: {}", r.error),
     }
@@ -2976,6 +3733,7 @@ fn make_simple_task(
         cancel: CancelToken::new(),
         progress: Default::default(),
         turn_origin: Default::default(),
+        turn_scope: None,
     };
     PendingToolTask {
         tool_call_id: tool_call_id.to_string(),
@@ -3087,6 +3845,7 @@ async fn should_execute_and_return_output_when_single_tool_call_processed() {
         hooks: &hooks,
         dispatch: None,
         wait_registry: None,
+        turn_registry: None,
     })
     .await;
 
@@ -3132,6 +3891,7 @@ async fn should_execute_all_and_return_outputs_when_multiple_tool_calls_processe
         hooks: &hooks,
         dispatch: None,
         wait_registry: None,
+        turn_registry: None,
     })
     .await;
 
@@ -3183,6 +3943,7 @@ async fn should_return_error_when_tool_not_found_in_pipeline() {
         hooks: &hooks,
         dispatch: None,
         wait_registry: None,
+        turn_registry: None,
     })
     .await;
 
@@ -3215,6 +3976,7 @@ async fn should_return_error_when_args_are_invalid_in_pipeline() {
         hooks: &hooks,
         dispatch: None,
         wait_registry: None,
+        turn_registry: None,
     })
     .await;
 
@@ -3247,6 +4009,7 @@ async fn should_return_synthetic_error_when_tool_resolution_errors() {
         hooks: &hooks,
         dispatch: None,
         wait_registry: None,
+        turn_registry: None,
     })
     .await;
 
@@ -3284,6 +4047,7 @@ async fn should_convert_arg_aliases_and_succeed_when_pipeline_processes_converte
         hooks: &hooks,
         dispatch: None,
         wait_registry: None,
+        turn_registry: None,
     })
     .await;
 
@@ -3323,6 +4087,7 @@ async fn should_return_cancelled_error_when_cancelled_before_execution() {
         hooks: &hooks,
         dispatch: None,
         wait_registry: None,
+        turn_registry: None,
     })
     .await;
 
@@ -3379,6 +4144,7 @@ async fn should_return_mixed_results_when_batch_contains_valid_and_invalid_calls
         hooks: &hooks,
         dispatch: None,
         wait_registry: None,
+        turn_registry: None,
     })
     .await;
 
@@ -3398,34 +4164,14 @@ async fn should_return_mixed_results_when_batch_contains_valid_and_invalid_calls
 }
 
 // -----------------------------------------------------------------------
-// loadable_dynamic_tool_names (tools_added announcement scope, ADR-3-R2)
+// loadable_dynamic_tool_names (the announcement's name snapshot, ADR-3-R2)
+//
+// This list carries both announcement roles: it is the candidate pool the
+// `<tools_added>` / `<tools_removed>` diff is filtered out of, and it is the
+// first argument of the injector's constructor (the bucketed catalog is the
+// second). It keeps loaded tools — a load is not a removal — while the
+// catalog next door lists only still-deferred ones.
 // -----------------------------------------------------------------------
-
-/// A minimal MCP-shaped tool whose name follows the `mcp__<server>__<tool>`
-/// wire convention.
-struct ProbeMcpTool;
-
-impl Tool for ProbeMcpTool {
-    fn name(&self) -> &str {
-        "mcp__srv__probe"
-    }
-
-    fn description(&self) -> &str {
-        "A probe tool registered as an MCP tool"
-    }
-
-    fn parameters(&self) -> &serde_json::Value {
-        use std::sync::OnceLock;
-        static SCHEMA: OnceLock<serde_json::Value> = OnceLock::new();
-        SCHEMA.get_or_init(|| serde_json::json!({ "type": "object", "properties": {} }))
-    }
-
-    fn resolve_execution(&self, _input: serde_json::Value) -> EngineResult<ToolExecution> {
-        Ok(ToolExecution::Error(ToolErrorResult {
-            message: "probe tool never executes in these tests".to_string(),
-        }))
-    }
-}
 
 /// Another minimal MCP tool on a second server, for whitelist filtering.
 struct OtherServerTool;
@@ -3925,6 +4671,7 @@ async fn should_record_loop_events_when_appending_tool_results() {
         hooks: &NoopHooks,
         dispatch: None,
         wait_registry: None,
+        turn_registry: None,
     })
     .await;
 
@@ -4344,6 +5091,7 @@ async fn should_block_denied_and_execute_allowed_when_mixed_tool_batch_with_perm
         hooks: &hooks,
         dispatch: None,
         wait_registry: None,
+        turn_registry: None,
     })
     .await;
 
@@ -4421,6 +5169,8 @@ async fn should_update_history_correctly_when_executing_loop_step() {
         live_callback: None,
         record_step_usage: None,
         wire_recorder: None,
+        turn_registry: None,
+        usage_sink: None,
     })
     .await
     .expect("turn should succeed");
@@ -4878,11 +5628,11 @@ async fn should_share_arc_pointers_when_accessing_agent_components_from_full_sco
         let guard = cm1.lock().unwrap();
         assert!(guard.history().is_empty(), "ContextMemory should be empty");
     }
-    // 28 always-registered builtins + the fence-gated
+    // 30 always-registered builtins + the fence-gated
     // `RequestDirectoryGrant` (every agent scope wires the fence inputs).
     assert_eq!(
         tm1.read().all_tool_names().len(),
-        29,
+        31,
         "ToolManager should have all built-in tools registered"
     );
     assert_eq!(
@@ -6045,9 +6795,190 @@ mod scope_ {
 use std::sync::Arc;
 
 use mirri_core::{
-    AgentId, AgentScopeConfig, AppScope, AppScopeConfig, LifecycleScope, ProviderType, ScopeTree,
-    SessionId, SessionMetadata, TokenUsage, WorkspaceId, WorkspaceScopeConfig, WorkspaceTrustLevel,
+    AgentId, AgentScopeConfig, AppScope, AppScopeConfig, LifecycleScope, ProviderType,
+    SessionScopeConfig, ScopeTree, SessionId, SessionMetadata, TokenUsage, WorkspaceId,
+    WorkspaceScopeConfig, WorkspaceTrustLevel,
 };
+
+use super::ProbeMcpTool;
+
+/// Build the minimal scope chain a session test needs (app → workspace →
+/// session) with the caller's session configuration.
+async fn session_with_config(
+    ids: (&str, &str, &str),
+    config: SessionScopeConfig,
+) -> Arc<mirri_core::SessionScope> {
+    let app = AppScope::new(AppScopeConfig::default());
+    let ws = app
+        .create_workspace(WorkspaceId::new(ids.0), std::path::PathBuf::from("/tmp"))
+        .await
+        .unwrap();
+    ws.create_session_with_config(
+        SessionId::new(ids.1),
+        SessionMetadata::default(),
+        config,
+        None,
+    )
+    .await
+    .unwrap()
+}
+
+/// Given a config file with no `[progressive-disclosure]` section, when a
+/// session assembles its scope config from it, then disclosure is ON — the
+/// product default — so a fresh agent's tool manager is created disclosed.
+#[tokio::test]
+async fn should_enable_disclosure_on_a_fresh_agent_when_the_config_section_is_absent() {
+    let server = mirri_core::ServerConfig::from_toml("").expect("empty config loads");
+    let session = session_with_config(
+        ("ws-disclosure-default", "sess-disclosure-default", "agent-disclosure-default"),
+        mirri_core::session_scope_config_from(&server),
+    )
+    .await;
+
+    let agent = session
+        .create_agent(
+            AgentId::new("agent-disclosure-default"),
+            AgentScopeConfig::default(),
+        )
+        .await
+        .unwrap();
+
+    assert!(
+        agent.tool_manager().read().disclosure_enabled(),
+        "an unconfigured session runs with progressive disclosure on"
+    );
+}
+
+/// Given a config file disabling disclosure, when a fresh agent is created,
+/// then its tool manager runs undisclosed — the kill switch is real, not only
+/// a parsed field.
+#[tokio::test]
+async fn should_disable_disclosure_on_a_fresh_agent_when_the_config_turns_it_off() {
+    let server = mirri_core::ServerConfig::from_toml(
+        "[progressive-disclosure]\nenabled = false\n",
+    )
+    .expect("the section loads");
+    let session = session_with_config(
+        ("ws-disclosure-off", "sess-disclosure-off", "agent-disclosure-off"),
+        mirri_core::session_scope_config_from(&server),
+    )
+    .await;
+
+    let agent = session
+        .create_agent(AgentId::new("agent-disclosure-off"), AgentScopeConfig::default())
+        .await
+        .unwrap();
+
+    assert!(!agent.tool_manager().read().disclosure_enabled());
+}
+
+/// Given a resident-server tier, when a fresh agent is created, then the
+/// agent's tool manager carries it — a resident server's tools register
+/// straight into the table on the very next registration.
+#[tokio::test]
+async fn should_carry_the_resident_server_tier_onto_a_fresh_agent() {
+    let server = mirri_core::ServerConfig::from_toml(
+        "[progressive-disclosure]\nresident_servers = [\"jira\"]\n",
+    )
+    .expect("the section loads");
+    let session = session_with_config(
+        ("ws-disclosure-resident", "sess-disclosure-resident", "agent-disclosure-resident"),
+        mirri_core::session_scope_config_from(&server),
+    )
+    .await;
+
+    let agent = session
+        .create_agent(
+            AgentId::new("agent-disclosure-resident"),
+            AgentScopeConfig::default(),
+        )
+        .await
+        .unwrap();
+
+    let tools = agent.tool_manager();
+    assert!(tools.read().disclosure_enabled());
+    tools
+        .write()
+        .register_mcp_tool("jira".to_string(), Arc::new(ProbeMcpTool));
+    let guard = tools.read();
+    let names: Vec<String> = guard
+        .loop_tools()
+        .into_iter()
+        .map(|def| def.name)
+        .collect();
+    // Unified façade (default): qualified MCP rows stay off the table; façade
+    // entry tools pin once any MCP is registered (ADR-10-R5).
+    assert!(
+        guard.mcp_unified_facade_active(),
+        "disclosure default includes unified façade"
+    );
+    assert!(
+        names.contains(&"GetDynamicTools".to_string())
+            && names.contains(&"CallDynamicTool".to_string()),
+        "façade entry tools must pin when MCP is present: {names:?}"
+    );
+    assert!(
+        !names.iter().any(|n| n.starts_with("mcp__")),
+        "qualified MCP rows must stay off the model table under façade: {names:?}"
+    );
+    assert!(
+        guard.resident_tool_names().contains(&"mcp__srv__probe".to_string()),
+        "resident tier still tracks the tool for announcement seeding"
+    );
+}
+
+/// Given a config that turns disclosure off, When an agent's table is computed
+/// over an MCP tool, Then the MCP tool is visible and not deferred and no
+/// announcement material exists: the catalog is empty, the loadable snapshot is
+/// empty, and `select_tools` leaves the table (US6.4 第 2 条: every US6.1–6.3
+/// mechanic is inert).
+#[tokio::test]
+async fn should_show_every_mcp_tool_and_announce_nothing_when_the_config_turns_disclosure_off() {
+    let server =
+        mirri_core::ServerConfig::from_toml("[progressive-disclosure]\nenabled = false\n")
+            .expect("the section loads");
+    let session = session_with_config(
+        ("ws-disclosure-inert", "sess-disclosure-inert", "agent-disclosure-inert"),
+        mirri_core::session_scope_config_from(&server),
+    )
+    .await;
+    let agent = session
+        .create_agent(
+            AgentId::new("agent-disclosure-inert"),
+            AgentScopeConfig::default(),
+        )
+        .await
+        .unwrap();
+    let tools = agent.tool_manager();
+    tools
+        .write()
+        .register_mcp_tool("jira".to_string(), Arc::new(ProbeMcpTool));
+
+    let manager = tools.read();
+    let defs = manager.loop_tools();
+    let probe = defs
+        .iter()
+        .find(|def| def.name == "mcp__srv__probe")
+        .expect("an undisclosed MCP tool is a static-table member");
+    assert!(!probe.deferred);
+    assert!(
+        !defs.iter().any(|def| def.name == "select_tools"),
+        "select_tools is a disclosure-mode resident, not a static-table member: {:?}",
+        defs.iter().map(|def| def.name.as_str()).collect::<Vec<_>>()
+    );
+    assert_eq!(manager.deferred_catalog_by_server(), Vec::<(String, Vec<String>)>::new());
+    assert_eq!(
+        manager.loadable_dynamic_tool_names(),
+        vec!["mcp__srv__probe".to_string()],
+        "the loadable snapshot is the full available set, not an announcement pool: with \
+         nothing deferred, nothing is announced (the injector is not even registered)"
+    );
+    assert!(!defs.iter().any(|def| def.name == "mcp__srv__probe" && def.deferred));
+    assert!(
+        !defs.iter().any(|def| def.name == "select_tools"),
+        "disclosure off: the entry point leaves the table"
+    );
+}
 
 // ===========================================================================
 // LifecycleScope tests
@@ -6496,9 +7427,9 @@ async fn should_have_all_engine_components_initialized_when_agent_scope_is_newly
     let tm = agent.tool_manager();
     {
         let guard = tm.read();
-        // 28 always-registered builtins + the fence-gated
+        // 30 always-registered builtins + the fence-gated
         // `RequestDirectoryGrant`.
-        assert_eq!(guard.all_tool_names().len(), 29);
+        assert_eq!(guard.all_tool_names().len(), 31);
         assert!(
             !guard.enabled_tools().is_empty(),
             "default config should enable all registered tools"
@@ -11367,6 +12298,7 @@ fn should_join_text_parts_when_text_content_called() {
     });
     msg.content.push(mirri_core::ContentPart::Think {
         text: "ignored".into(),
+        credentials: None,
     });
     assert_eq!(msg.text_content(), "first\nsecond");
 }

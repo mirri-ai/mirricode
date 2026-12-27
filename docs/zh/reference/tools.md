@@ -17,9 +17,9 @@
 | `Glob` | 自动放行 | 按 glob 模式查找文件 |
 | `ReadMediaFile` | 自动放行 | 读取图片或视频文件 |
 
-**`Read`** 接受文件路径（`path`）以及可选的 `line_offset`（起始行号，支持负数从末尾倒数）和 `n_lines`（读取行数上限）。单次最多返回 1000 行或 100 KB，且渲染后输出保持在 50,000 字节预算内；超出限制时附带截断提示，说明实际交付的行区间并建议用 `line_offset` 从头翻页。如果文件是图片或视频，工具会提示改用 `ReadMediaFile`。
+**`Read`** 通过 `reads` 读取一个或多个文件（数组元素为 `{ "path"，可选 "from_line"，可选 "max_lines" }`；单文件即长度为 1 的数组）。行号为 1 起始（`from_line` 默认为 1；勿使用 0）。每个条目最多返回 1000 行；未显式限定范围时的整文件读上限为 100 KB。整批输出（正文 + `<<<read_meta>>>` 尾块）保持在 50,000 字节预算内；截断说明与 meta 尾块描述如何续读（`next_from_line`、`pending_from_index`）。图片与视频会被拒绝，请改用 `ReadMediaFile`。
 
-**`Write`** 接受 `path`、`content` 和可选的 `mode`（`overwrite` 或 `append`，默认覆盖）。缺失的父目录会自动创建；`append` 模式将内容追加到文件末尾，不自动添加换行。
+**`Write`** 接受 `path`、`content` 和可选的 `mode`（`overwrite` 或 `append`，默认覆盖）。缺失的父目录会自动创建；`append` 模式将内容追加到文件末尾，不自动添加换行。可选的 `revision`（取自先前 `<<<read_meta>>>`）在覆盖既有文件前做并发校验；成功写入返回携带新 revision 的 `<<<write_meta>>>` 尾注。
 
 **`Edit`** 接受 `path`、`old_string`（要替换的精确文本）和 `new_string`（替换后的文本）。默认只替换唯一一处匹配，若文件中存在多处相同内容会报错并提示使用 `replace_all: true`。`old_string` 与 `new_string` 不能相同。
 

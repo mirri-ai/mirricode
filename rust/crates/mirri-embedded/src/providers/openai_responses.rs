@@ -14,9 +14,12 @@ use std::sync::Arc;
 
 use mirri_core::error::EngineResult;
 use mirri_core::llm::{Llm, LlmChatParams, LlmEventStream, ModelCapability, ProviderErrorInfo};
-use mirri_core::message::{ContentPart, Message, Role, ToolCall};
+use mirri_core::message::{
+    ContentPart, Message, Role, ThinkCredentialKind, ThinkCredentials, ToolCall,
+};
 use mirri_core::profile::ThinkingEffort;
 use mirri_core::tool::ToolDefinition;
+use mirri_core::tools::select_tools::LOAD_RESULT_PREFIX;
 use mirri_kosong::OpenAIResponsesProvider;
 use serde_json::{Map, Value, json};
 
@@ -30,7 +33,9 @@ use super::tool_result_media::{TOOL_RESULT_MEDIA_PROMPT, tool_result_text_conten
 /// - System prompt → top-level `instructions` field (not an input item).
 /// - Tool calls → `{ type: "function_call", call_id, name, arguments }`.
 /// - Tool results → `{ type: "function_call_output", call_id, output }`.
-/// - Think parts → `{ type: "reasoning", summary: [{ type: "summary_text", text }] }`.
+/// - Think parts → `{ type: "reasoning", encrypted_content }` when the block
+///   carries the serving model's credential, otherwise
+///   `{ type: "reasoning", summary: [{ type: "summary_text", text }] }`.
 /// - Tools → `{ type: "function", name, description, parameters, strict: false }`.
 pub struct OpenAIResponsesLlm {
     /// The underlying HTTP transport, shared with the streaming task.
@@ -43,6 +48,9 @@ pub struct OpenAIResponsesLlm {
     thinking_effort: Option<ThinkingEffort>,
     /// Model capability flags.
     capability: ModelCapability,
+    /// API base URL (no trailing slash) — Kimi/Moonshot Responses endpoints
+    /// use a different tools/input dialect than OpenAI (ADR-10 §7).
+    base_url: String,
     /// The originating config provider id (O-5, ADR-009) — the attribution
     /// a surfaced auth failure carries so credential-status reporting can
     /// name the provider. `None` marks an unattributed adapter (direct
@@ -80,11 +88,13 @@ impl OpenAIResponsesLlm {
         thinking_effort: Option<ThinkingEffort>,
         headers: Vec<(String, String)>,
     ) -> Self {
+        let base_url = base_url.into();
         Self {
             provider: Arc::new(
-                OpenAIResponsesProvider::new(api_key.into(), base_url.into())
+                OpenAIResponsesProvider::new(api_key.into(), base_url.clone())
                     .with_extra_headers(headers),
             ),
+            base_url,
             model: model.into(),
             system_prompt: system_prompt.into(),
             thinking_effort,
@@ -109,10 +119,15 @@ impl OpenAIResponsesLlm {
     /// (multimodal spec US3.1: catalog resolution merges into the intrinsic
     /// set (OR); unresolved capabilities default to unsupported, ADR-003
     /// revision).
+    ///
+    /// The same OR carries `dynamically_loaded_tools`: the Responses API is a
+    /// native disclosure line (ADR-10 §7), so the catalog-declared tier rides
+    /// the merge and the engine's native tool projection keys off it.
     pub fn with_media_capability(mut self, resolved: ModelCapability) -> Self {
         self.capability.image_in |= resolved.image_in;
         self.capability.video_in |= resolved.video_in;
         self.capability.audio_in |= resolved.audio_in;
+        self.capability.dynamically_loaded_tools |= resolved.dynamically_loaded_tools;
         self
     }
 
@@ -126,12 +141,19 @@ impl OpenAIResponsesLlm {
         let mut request = Map::new();
         request.insert("model".to_string(), Value::String(self.model.clone()));
 
-        request.insert(
-            "input".to_string(),
-            Value::Array(self.convert_input(params)),
-        );
-
-        let tools = convert_tools_to_responses(&params.tools);
+        let mut input = self.convert_input(params);
+        // Tool dialect fork (ADR-10 §7): OpenAI-hosted Responses keeps every
+        // deferred row on the `tools` array with `defer_loading: true` (Chat
+        // Completions omits those rows instead — see `convert_tools_to_openai`).
+        // Kimi/Moonshot Responses nests deferred rows under `namespace` and
+        // uses `additional_tools` input items after loads.
+        let tools = if moonshot_responses_endpoint(&self.base_url) {
+            inject_kimi_additional_tools(&mut input, &params.tools);
+            convert_tools_to_kimi_responses(&params.tools)
+        } else {
+            convert_tools_to_responses(&params.tools)
+        };
+        request.insert("input".to_string(), Value::Array(input));
         if !tools.is_empty() {
             request.insert("tools".to_string(), Value::Array(tools));
         }
@@ -182,7 +204,9 @@ impl OpenAIResponsesLlm {
     /// - `Assistant` messages become `message` items with `output_text` blocks
     ///   for text content, plus separate `function_call` items for tool calls.
     /// - `Tool` messages become `function_call_output` items.
-    /// - `Think` parts become `reasoning` items with `summary_text` entries.
+    /// - Think parts become `reasoning` items — carrying the replayed
+    ///   `encrypted_content` when the block's credential was minted by this
+    ///   adapter's model, otherwise a `summary_text` entry.
     /// - `partial` messages are dropped — their truncated content would
     ///   corrupt the conversation history.
     fn convert_input(&self, params: &LlmChatParams) -> Vec<Value> {
@@ -227,13 +251,27 @@ impl OpenAIResponsesLlm {
                     let mut pending_text = String::new();
                     for part in &message.content {
                         match part {
-                            ContentPart::Think { text: think_text } => {
+                            ContentPart::Think {
+                                text: think_text,
+                                credentials,
+                            } => {
                                 if !pending_text.is_empty() {
                                     items.push(responses_assistant_message(&pending_text));
                                     pending_text.clear();
                                 }
-                                if !think_text.is_empty() {
-                                    items.push(responses_reasoning_item(think_text));
+                                // An encrypted payload is replayed on its own
+                                // (it supersedes the summary text, which may
+                                // legitimately be empty).
+                                let carries_encrypted =
+                                    credentials.as_ref().is_some_and(|credential| {
+                                        credential.source_model == self.model
+                                    });
+                                if !think_text.is_empty() || carries_encrypted {
+                                    items.push(responses_reasoning_item(
+                                        think_text,
+                                        credentials.as_ref(),
+                                        &self.model,
+                                    ));
                                 }
                             }
                             ContentPart::Text { text } => {
@@ -297,6 +335,7 @@ impl Llm for OpenAIResponsesLlm {
         Ok(spawn_provider_chat(
             Arc::clone(&self.provider),
             request,
+            self.model.clone(),
             params.cancel,
         ))
     }
@@ -426,43 +465,170 @@ fn flush_tool_result_media(items: &mut Vec<Value>, pending: &mut Vec<Value>) {
     items.push(json!({ "type": "message", "role": "user", "content": content }));
 }
 
-/// `{ type: "reasoning", summary: [{ type: "summary_text", text }] }` — a
-/// reasoning/thinking block. `encrypted_content` is omitted because the Rust
-/// `ContentPart::Think` variant does not carry an encrypted payload.
-fn responses_reasoning_item(text: &str) -> Value {
+/// `{ type: "reasoning", encrypted_content }` when the thinking block carries
+/// an encrypted payload minted by this adapter's model, otherwise
+/// `{ type: "reasoning", summary: [{ type: "summary_text", text }] }`.
+///
+/// The encrypted payload is a verbatim replay credential (thinking-replay
+/// B.3) — it supersedes the summary text, which the API treats as advisory.
+/// `model` is the serving model: a payload minted by another model cannot be
+/// decrypted by it, so the item degrades to the summary shape.
+fn responses_reasoning_item(
+    text: &str,
+    credentials: Option<&ThinkCredentials>,
+    model: &str,
+) -> Value {
+    let usable = credentials.filter(|credential| credential.source_model == model);
+    if credentials.is_some() && usable.is_none() {
+        tracing::debug!(
+            target: "mirri::llm",
+            source_model = credentials
+                .map(|credential| credential.source_model.as_str())
+                .unwrap_or_default(),
+            serving_model = model,
+            "dropping reasoning credential minted by another model",
+        );
+    }
+    match usable.map(|credential| &credential.kind) {
+        Some(ThinkCredentialKind::EncryptedContent(encrypted)) => json!({
+            "type": "reasoning",
+            "encrypted_content": encrypted,
+        }),
+        _ => json!({
+            "type": "reasoning",
+            "summary": [{ "type": "summary_text", "text": text }],
+        }),
+    }
+}
+
+fn moonshot_responses_endpoint(base_url: &str) -> bool {
+    let host = base_url
+        .trim_end_matches('/')
+        .split('/')
+        .nth(2)
+        .unwrap_or(base_url);
+    host.contains("moonshot")
+        || host.ends_with("kimi.com")
+        || host.ends_with("kimi.ai")
+        || host.ends_with("mirricode.com")
+}
+
+fn responses_flat_function_tool(tool: &ToolDefinition) -> Value {
     json!({
-        "type": "reasoning",
-        "summary": [{ "type": "summary_text", "text": text }],
+        "type": "function",
+        "name": &tool.name,
+        "description": &tool.description,
+        "parameters": &tool.parameters,
+        "strict": false,
     })
 }
 
-/// Translate [`ToolDefinition`]s into Responses API function-tool entries,
-/// skipping deferred (progressive-disclosure) tools.
+/// Kimi/Moonshot Responses: deferred MCP tools ride a `namespace` entry;
+/// active tools stay flat `function` rows. No `tool_search` (context §8.3).
+fn convert_tools_to_kimi_responses(tools: &[ToolDefinition]) -> Vec<Value> {
+    let (active, deferred): (Vec<&ToolDefinition>, Vec<&ToolDefinition>) =
+        tools.iter().partition(|tool| !tool.deferred);
+    let mut converted: Vec<Value> = active.iter().map(|tool| responses_flat_function_tool(tool)).collect();
+    if !deferred.is_empty() {
+        let inner: Vec<Value> = deferred
+            .iter()
+            .map(|tool| responses_flat_function_tool(tool))
+            .collect();
+        converted.push(json!({
+            "type": "namespace",
+            "name": "mirri_mcp_deferred",
+            "description": "Deferred MCP tools discoverable after select_tools loads them",
+            "tools": inner,
+        }));
+    }
+    converted
+}
+
+/// Append `additional_tools` input items after each `function_call_output`
+/// that loaded tools (`Loaded: …`), mirroring Kimi chat's declaration anchor.
+fn inject_kimi_additional_tools(input: &mut Vec<Value>, tools: &[ToolDefinition]) {
+    let defined: Vec<Value> = tools.iter().map(responses_flat_function_tool).collect();
+    let mut declared: Vec<String> = Vec::new();
+    let mut out: Vec<Value> = Vec::with_capacity(input.len());
+    for item in input.drain(..) {
+        out.push(item.clone());
+        let Some(output) = item.get("output").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(loaded) = loaded_tool_names(output) else {
+            continue;
+        };
+        let mut carried: Vec<Value> = Vec::new();
+        for name in loaded {
+            if declared.iter().any(|seen| seen == name) {
+                continue;
+            }
+            let Some(definition) = defined
+                .iter()
+                .find(|entry| entry["name"].as_str() == Some(name))
+            else {
+                continue;
+            };
+            declared.push(name.to_string());
+            carried.push(definition.clone());
+        }
+        if !carried.is_empty() {
+            out.push(json!({
+                "type": "additional_tools",
+                "role": "developer",
+                "tools": carried,
+            }));
+        }
+    }
+    *input = out;
+}
+
+fn loaded_tool_names(output: &str) -> Option<Vec<&str>> {
+    let rest = output.trim().strip_prefix(LOAD_RESULT_PREFIX)?;
+    let names: Vec<&str> = rest
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .collect();
+    if names.is_empty() { None } else { Some(names) }
+}
+
+/// Translate [`ToolDefinition`]s into OpenAI-hosted Responses `tools` entries.
 ///
-/// Unlike the Chat Completions format, the Responses API uses a flat shape:
+/// Unloaded MCP rows stay in the array with `defer_loading: true` (not filtered
+/// out). When any deferred row is present, appends hosted `{ "type": "tool_search" }`.
+///
+/// Unlike the Chat Completions format, function tools use a flat shape:
 /// `{ type: "function", name, description, parameters, strict: false }` — no
 /// nested `function.` wrapper.
 fn convert_tools_to_responses(tools: &[ToolDefinition]) -> Vec<Value> {
-    tools
+    let has_deferred = tools.iter().any(|tool| tool.deferred);
+    let mut converted: Vec<Value> = tools
         .iter()
-        .filter(|tool| !tool.deferred)
         .map(|tool| {
-            json!({
-                "type": "function",
-                "name": &tool.name,
-                "description": &tool.description,
-                "parameters": &tool.parameters,
-                "strict": false,
-            })
+            let mut entry = responses_flat_function_tool(tool);
+            if tool.deferred {
+                entry
+                    .as_object_mut()
+                    .expect("function tool entry is an object")
+                    .insert("defer_loading".to_string(), json!(true));
+            }
+            entry
         })
-        .collect()
+        .collect();
+    if has_deferred {
+        converted.push(json!({ "type": "tool_search" }));
+    }
+    converted
 }
 
 #[cfg(test)]
 mod tests {
     use futures::StreamExt;
     use mirri_core::llm::ProviderErrorInfo;
-    use mirri_core::message::{ImageUrlData, ToolCallFunction};
+    use mirri_core::message::{
+        ImageUrlData, ThinkCredentialKind, ThinkCredentials, ToolCallFunction,
+    };
     use mirri_core::{CancelToken, LlmEvent};
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::*};
 
@@ -475,6 +641,7 @@ mod tests {
             cancel: CancelToken::new(),
             request_log_fields: None,
             cache_root_id: None,
+            tool_choice: None,
         }
     }
 
@@ -525,6 +692,7 @@ mod tests {
                     content: vec![
                         ContentPart::Think {
                             text: "Let me think.".to_string(),
+                            credentials: None,
                         },
                         ContentPart::Text {
                             text: "Let me read it.".to_string(),
@@ -646,13 +814,308 @@ mod tests {
             })
         );
 
-        // And only the non-deferred tool is advertised with strict=false
+        // And deferred tools are retained with defer_loading, plus tool_search
         let tools = request["tools"].as_array().expect("tools array");
-        assert_eq!(tools.len(), 1);
+        assert_eq!(tools.len(), 3);
         assert_eq!(tools[0]["type"], "function");
         assert_eq!(tools[0]["name"], "Read");
         assert_eq!(tools[0]["parameters"], json!({"type": "object"}));
         assert_eq!(tools[0]["strict"], false);
+        assert_eq!(tools[1]["type"], "function");
+        assert_eq!(tools[1]["name"], "Secret");
+        assert_eq!(tools[1]["defer_loading"], json!(true));
+        assert_eq!(tools[2], json!({ "type": "tool_search" }));
+    }
+
+    fn moonshot_test_llm() -> OpenAIResponsesLlm {
+        OpenAIResponsesLlm::new(
+            "test-api-key",
+            "https://api.moonshot.ai/v1",
+            "kimi-k3.1-pro",
+            "You are Kimi.",
+            None,
+        )
+    }
+
+    #[test]
+    fn should_use_kimi_responses_tool_dialect_for_mirricode_coding_proxy_base_url() {
+        let llm = OpenAIResponsesLlm::new(
+            "test-api-key",
+            "https://api.mirricode.com/coding/v1",
+            "kimi-for-coding",
+            "sys",
+            None,
+        );
+        let params = chat_params_with(
+            vec![Message::user("hi")],
+            vec![ToolDefinition {
+                name: "Deferred".to_string(),
+                description: "deferred".to_string(),
+                parameters: json!({}),
+                deferred: true,
+            }],
+        );
+        let request = llm.build_request(&params).expect("request builds");
+        let tools = request["tools"].as_array().expect("tools array");
+        assert_eq!(tools[0]["type"], "namespace");
+        assert!(
+            !tools.iter().any(|tool| tool["type"] == "tool_search"),
+            "Mirri Code proxy on Responses uses Kimi dialect, not OpenAI tool_search"
+        );
+    }
+
+    #[test]
+    fn should_use_namespace_tools_without_tool_search_on_moonshot_responses() {
+        let llm = moonshot_test_llm();
+        let params = chat_params_with(
+            vec![Message::user("hi")],
+            vec![
+                ToolDefinition {
+                    name: "Echo".to_string(),
+                    description: "echo".to_string(),
+                    parameters: json!({}),
+                    deferred: false,
+                },
+                ToolDefinition {
+                    name: "Deferred".to_string(),
+                    description: "deferred".to_string(),
+                    parameters: json!({}),
+                    deferred: true,
+                },
+            ],
+        );
+        let request = llm.build_request(&params).expect("request builds");
+        let tools = request["tools"].as_array().expect("tools array");
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0]["type"], "function");
+        assert_eq!(tools[0]["name"], "Echo");
+        assert_eq!(tools[1]["type"], "namespace");
+        assert_eq!(tools[1]["name"], "mirri_mcp_deferred");
+        assert!(
+            tools[1]["tools"].as_array().unwrap().len() == 1,
+            "deferred tool nests under namespace"
+        );
+        assert!(
+            !tools.iter().any(|tool| tool["type"] == "tool_search"),
+            "Kimi Responses does not use tool_search"
+        );
+    }
+
+    #[test]
+    fn should_inject_additional_tools_after_loaded_tool_results_on_moonshot() {
+        let llm = moonshot_test_llm();
+        let params = chat_params_with(
+            vec![
+                Message::user("load"),
+                Message::tool_result("call_1", "Loaded: mcp__jira__lookup"),
+            ],
+            vec![ToolDefinition {
+                name: "mcp__jira__lookup".to_string(),
+                description: "lookup".to_string(),
+                parameters: json!({"type": "object"}),
+                deferred: true,
+            }],
+        );
+        let request = llm.build_request(&params).expect("request builds");
+        let input = request["input"].as_array().expect("input array");
+        assert_eq!(input.len(), 3);
+        assert_eq!(input[2]["type"], "additional_tools");
+        assert_eq!(input[2]["role"], "developer");
+        assert_eq!(input[2]["tools"][0]["name"], "mcp__jira__lookup");
+    }
+
+    #[test]
+    fn should_omit_tool_search_when_no_deferred_tools_are_present() {
+        let llm = test_llm();
+        let params = chat_params_with(
+            vec![Message::user("hi")],
+            vec![ToolDefinition {
+                name: "Read".to_string(),
+                description: "Read".to_string(),
+                parameters: json!({}),
+                deferred: false,
+            }],
+        );
+        let request = llm.build_request(&params).expect("request builds");
+        let tools = request["tools"].as_array().expect("tools array");
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["name"], "Read");
+    }
+
+    // --- thinking-replay: encrypted_content backfill (B.3) ----
+
+    /// A thinking part whose credential came from `source_model`.
+    fn think_with_credential(
+        text: &str,
+        source_model: &str,
+        kind: ThinkCredentialKind,
+    ) -> ContentPart {
+        ContentPart::Think {
+            text: text.to_string(),
+            credentials: Some(ThinkCredentials {
+                source_model: source_model.to_string(),
+                kind,
+            }),
+        }
+    }
+
+    fn text_part(text: &str) -> ContentPart {
+        ContentPart::Text {
+            text: text.to_string(),
+        }
+    }
+
+    /// The non-message input items (reasoning / function_call / …) of a built
+    /// request, in order.
+    fn typed_items(request: &Value) -> Vec<Value> {
+        request["input"]
+            .as_array()
+            .expect("input array")
+            .iter()
+            .filter(|item| item["type"] != "message")
+            .cloned()
+            .collect()
+    }
+
+    #[test]
+    fn should_prefer_encrypted_content_over_summary_when_history_think_block_has_credentials() {
+        // Given an assistant turn whose reasoning was produced by the very
+        // model this adapter serves, with its encrypted payload attached
+        let llm = test_llm();
+        let params = chat_params_with(
+            vec![
+                Message::user("why?"),
+                Message {
+                    role: Role::Assistant,
+                    name: None,
+                    content: vec![
+                        think_with_credential(
+                            "t",
+                            llm.model_name(),
+                            ThinkCredentialKind::EncryptedContent("enc-1".into()),
+                        ),
+                        text_part("answer"),
+                    ],
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                    partial: false,
+                },
+            ],
+            vec![],
+        );
+
+        // When the request is built
+        let request = llm.build_request(&params).expect("request builds");
+
+        // Then the reasoning item carries the encrypted payload alone — the
+        // summary text shape is not emitted alongside it
+        assert_eq!(
+            typed_items(&request),
+            vec![json!({ "type": "reasoning", "encrypted_content": "enc-1" })]
+        );
+        assert!(typed_items(&request)[0].get("summary").is_none());
+    }
+
+    #[test]
+    fn should_keep_the_summary_shape_when_credentials_come_from_another_model() {
+        // Given a reasoning block whose encrypted payload was minted by a
+        // different model — the serving model cannot decrypt it
+        let llm = test_llm();
+        let params = chat_params_with(
+            vec![
+                Message::user("why?"),
+                Message {
+                    role: Role::Assistant,
+                    name: None,
+                    content: vec![
+                        think_with_credential(
+                            "thinking text",
+                            "other-model",
+                            ThinkCredentialKind::EncryptedContent("enc-foreign".into()),
+                        ),
+                        text_part("answer"),
+                    ],
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                    partial: false,
+                },
+            ],
+            vec![],
+        );
+
+        // When the request is built
+        let request = llm.build_request(&params).expect("request builds");
+
+        // Then the reasoning item degrades to the summary shape, with no
+        // foreign encrypted payload leaking onto the wire
+        assert_eq!(
+            typed_items(&request),
+            vec![json!({
+                "type": "reasoning",
+                "summary": [{ "type": "summary_text", "text": "thinking text" }]
+            })]
+        );
+    }
+
+    #[test]
+    fn should_replay_reasoning_then_function_call_when_history_assistant_turn_has_tool_calls() {
+        // Given a completed tool loop: the assistant reasoned (encrypted),
+        // answered, and called a tool; the next turn carries the result
+        let llm = test_llm();
+        let params = chat_params_with(
+            vec![
+                Message::user("read /tmp"),
+                Message {
+                    role: Role::Assistant,
+                    name: None,
+                    content: vec![
+                        think_with_credential(
+                            "I should read it",
+                            llm.model_name(),
+                            ThinkCredentialKind::EncryptedContent("enc-2".into()),
+                        ),
+                        text_part("Reading."),
+                    ],
+                    tool_calls: vec![mirri_core::message::ToolCall {
+                        id: "call_2".to_string(),
+                        call_type: "function".to_string(),
+                        function: ToolCallFunction {
+                            name: "Read".to_string(),
+                            arguments: r#"{"path":"/tmp"}"#.to_string(),
+                        },
+                    }],
+                    tool_call_id: None,
+                    partial: false,
+                },
+                Message::tool_result("call_2", "file contents"),
+            ],
+            vec![],
+        );
+
+        // When the request is built
+        let request = llm.build_request(&params).expect("request builds");
+
+        // Then the reasoning item (encrypted) sits immediately before the
+        // function_call item, and the tool result follows — the tool loop
+        // replays in its original order
+        let items = typed_items(&request);
+        assert_eq!(
+            items,
+            vec![
+                json!({ "type": "reasoning", "encrypted_content": "enc-2" }),
+                json!({
+                    "type": "function_call",
+                    "call_id": "call_2",
+                    "name": "Read",
+                    "arguments": r#"{"path":"/tmp"}"#
+                }),
+                json!({
+                    "type": "function_call_output",
+                    "call_id": "call_2",
+                    "output": "file contents"
+                }),
+            ]
+        );
     }
 
     #[test]
@@ -1004,6 +1467,10 @@ mod tests {
             } => format!("tool_call:{tool}:{args}:{call_id}"),
             LlmEvent::TextPart { text } => format!("text_part:{text}"),
             LlmEvent::ThinkPart { text } => format!("think_part:{text}"),
+            LlmEvent::ThinkCredential { credentials } => format!(
+                "think_credential:{}:{:?}",
+                credentials.source_model, credentials.kind
+            ),
             LlmEvent::Usage {
                 input_tokens,
                 output_tokens,
@@ -1041,5 +1508,30 @@ mod tests {
         assert!(llm.is_retryable_error(&ProviderErrorInfo::from_message(
             "429 Too Many Requests: slow down"
         )));
+    }
+
+    #[test]
+    fn should_report_dynamically_loaded_tools_when_catalog_declares_it() {
+        // Given a Responses adapter on its constructed-default capability
+        // and a catalog-resolved capability declaring the native deferred
+        // tool tier
+        let llm = OpenAIResponsesLlm::new("k", "https://example.test", "gpt-x", "sys", None);
+        assert!(
+            !llm.capability().dynamically_loaded_tools,
+            "intrinsic capability stays false without catalog input"
+        );
+
+        // When the resolved capability is merged in
+        let llm = llm.with_media_capability(ModelCapability {
+            dynamically_loaded_tools: true,
+            ..Default::default()
+        });
+
+        // Then the merge carries the native disclosure tier through, while
+        // the modality flags stay untouched by this flag alone
+        assert!(llm.capability().dynamically_loaded_tools);
+        assert!(!llm.capability().image_in);
+        assert!(!llm.capability().video_in);
+        assert!(!llm.capability().audio_in);
     }
 }

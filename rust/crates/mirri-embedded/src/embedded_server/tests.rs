@@ -1344,9 +1344,31 @@ const TEST_DEFAULT_MODEL: &str = "test-default-model";
 fn test_server_config() -> Arc<RwLock<ServerConfig>> {
     let config = ServerConfig {
         default_model: Some(TEST_DEFAULT_MODEL.to_string()),
+        // Embedded integration tests assume qualified `mcp__…` calls and
+        // `select_tools` loading after disclosure; disable the unified façade
+        // unless a test overrides config via [`test_server_with_config_toml`].
+        progressive_disclosure: Some(mirri_core::config::ProgressiveDisclosureConfig {
+            mcp_unified_facade: false,
+            ..mirri_core::config::ProgressiveDisclosureConfig::default()
+        }),
         ..ServerConfig::default()
     };
     Arc::new(RwLock::new(config))
+}
+
+/// Compare session `usage` JSON ignoring the volatile tool-table byte snapshot.
+fn assert_session_usage_matches(actual: &Value, expected: Value, context: &str) {
+    let mut actual = actual.clone();
+    if let Some(obj) = actual.as_object_mut() {
+        assert!(
+            obj.get("toolContextBytes")
+                .and_then(Value::as_u64)
+                .is_some_and(|n| n > 0),
+            "{context}: usage should expose toolContextBytes: {actual}"
+        );
+        obj.remove("toolContextBytes");
+    }
+    assert_eq!(actual, expected, "{context}");
 }
 
 /// A `SessionManager` whose metadata store is a REAL SQLite port rooted at
@@ -5498,6 +5520,9 @@ async fn should_record_turn_lifecycle_to_wire_log_when_wait_message_sent_with_mo
                 .unwrap_or("loop_event"),
             WireOp::UsageRecord { .. } => "usage.record",
             WireOp::TurnEnded { .. } => "turn.ended",
+            // US6.6: the request's tool table is published right after
+            // `step.begin`, before the provider call it belongs to.
+            WireOp::LlmToolsSnapshot { .. } => "llm.tools_snapshot",
             other => panic!("unexpected op in wire log: {other:?}"),
         })
         .collect();
@@ -5509,6 +5534,7 @@ async fn should_record_turn_lifecycle_to_wire_log_when_wait_message_sent_with_mo
             "turn.prompt",
             "context.append_message",
             "step.begin",
+            "llm.tools_snapshot",
             "usage.record",
             "content.part",
             "step.end",
@@ -5700,6 +5726,7 @@ async fn run_main_agent_tool(
         cancel: mirri_core::CancelToken::default(),
         progress: mirri_core::ToolProgressHandle::default(),
         turn_origin: Default::default(),
+        turn_scope: None,
     })
     .await
 }
@@ -7465,6 +7492,7 @@ async fn should_carry_the_selected_label_when_the_plan_review_is_decided_through
         cancel: mirri_core::CancelToken::default(),
         progress: mirri_core::ToolProgressHandle::default(),
         turn_origin: Default::default(),
+        turn_scope: None,
     })
     .await;
 
@@ -8613,8 +8641,10 @@ async fn should_persist_active_tools_to_wire_log_when_set_active_tools_is_called
         .into_iter()
         .map(|definition| definition.name)
         .collect();
-    let mut expected = vec!["Grep".to_string(), "Read".to_string()];
-    expected.sort();
+    // Under disclosure (on by default) the entry point is pinned only when a
+    // deferred tool is loadable; this session has no MCP server, so the
+    // restored table is exactly the restricted set — no dead `select_tools`.
+    let expected = vec!["Grep".to_string(), "Read".to_string()];
     assert_eq!(visible, expected);
     assert_ne!(
         visible, before,
@@ -13340,14 +13370,22 @@ async fn should_restrict_tools_when_set_active_tools_called() {
         .unwrap();
     assert_eq!(result["ok"], true);
 
-    // Then getTools reflects the restriction
+    // Then getTools reflects the restriction — plus the pinned disclosure
+    // entry point, which is unconditional while disclosure is on (the default)
     let tools = server
         .call_method("getTools", json!({ "sessionId": session_id }))
         .await
         .unwrap();
-    let tools = tools.as_array().unwrap();
-    assert_eq!(tools.len(), 1);
-    assert_eq!(tools[0]["name"], "Read");
+    let names: Vec<&str> = tools
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap_or_default())
+        .collect();
+    // Disclosure is on by default, but the entry point is pinned only when a
+    // deferred tool is loadable; this session has no MCP server, so the table
+    // is exactly the restricted set.
+    assert_eq!(names, vec!["Read"]);
 }
 
 #[tokio::test]
@@ -15944,8 +15982,8 @@ async fn should_report_runtime_fields_in_session_view_after_a_turn() {
         .find(|item| item["id"] == json!(session_id))
         .expect("the created session is listed");
     assert_eq!(view["busy"], false, "params: {view}");
-    assert_eq!(
-        view["usage"],
+    assert_session_usage_matches(
+        &view["usage"],
         json!({
             "inputTokens": 100,
             "outputTokens": 50,
@@ -15960,7 +15998,7 @@ async fn should_report_runtime_fields_in_session_view_after_a_turn() {
                 "cacheCreationTokens": 5,
             },
         }),
-        "the turn's usage accumulates into the view: {view}"
+        &format!("the turn's usage accumulates into the view: {view}"),
     );
     assert!(
         view["messageCount"].as_u64().unwrap_or(0) >= 2,
@@ -16040,8 +16078,8 @@ async fn should_sum_subagent_usage_into_session_view_when_a_child_agent_runs() {
         .iter()
         .find(|item| item["id"] == json!(session_id))
         .expect("the created session is listed");
-    assert_eq!(
-        view["usage"],
+    assert_session_usage_matches(
+        &view["usage"],
         json!({
             "inputTokens": 300,
             "outputTokens": 150,
@@ -16056,7 +16094,7 @@ async fn should_sum_subagent_usage_into_session_view_when_a_child_agent_runs() {
                 "cacheCreationTokens": 5,
             },
         }),
-        "main + subagent usage aggregates into the view: {view}"
+        &format!("main + subagent usage aggregates into the view: {view}"),
     );
 }
 
@@ -17779,6 +17817,195 @@ async fn should_not_fire_post_compact_hook_when_manual_compaction_cancelled() {
     assert!(
         !log.iter().any(|(prefix, _)| prefix == "POSTCOMPACT"),
         "PostCompact must not fire for a cancelled compaction, log: {log:?}"
+    );
+}
+
+/// should serve the tool select_tools loaded when the turn runs through the host dispatch
+///
+/// The production shape, end to end: a real `message.send` drives
+/// `run_engine_turn`, and the loads `select_tools` performs inside that turn
+/// must land in the registry the very same turn resolves calls against. This
+/// test wires NO turn registry itself — the host path is the only thing that
+/// can connect the two, so a host that hands down a dead handle fails here.
+#[tokio::test]
+async fn should_serve_the_tool_select_tools_loaded_when_the_turn_runs_through_the_host() {
+    // Given: disclosure on, an MCP server offering `serving-probe`, and a
+    // model that loads it in one step and calls it in the next
+    let mock = Arc::new(ScriptedLlm::new());
+    mock.push_tool_use(vec![mirri_core::LlmToolCall {
+        id: "call-load".to_string(),
+        name: "select_tools".to_string(),
+        args: json!({ "names": ["mcp__host-srv__serving-probe"] }),
+    }]);
+    mock.push_tool_use(vec![mirri_core::LlmToolCall {
+        id: "call-serve".to_string(),
+        name: "mcp__host-srv__serving-probe".to_string(),
+        args: json!({}),
+    }]);
+    mock.push_text("done");
+    let (server, _tmp) = test_server(Some(Arc::new(ScriptedLlmFactory::new(Arc::clone(&mock)))));
+    let created = server
+        .call_method("session.create", json!({ "title": "host turn registry" }))
+        .await
+        .unwrap();
+    let session_id = created["id"].as_str().unwrap().to_string();
+    // Approval-free: the fixture must observe real execution, not a call
+    // parked on the default manual approval gate.
+    server
+        .call_method(
+            "setPermission",
+            json!({ "sessionId": &session_id, "mode": "yolo" }),
+        )
+        .await
+        .unwrap();
+    let agent = server
+        .resolve_agent(&AgentRefParams {
+            session_id: session_id.clone(),
+            agent_id: None,
+        })
+        .await
+        .unwrap();
+    let manager = agent.tool_manager();
+    {
+        let mut tools = manager.write();
+        tools.set_disclosure(true);
+        tools.register_mcp_tool(
+            "host-srv".to_string(),
+            Arc::new(crate::embedded_server::tests::hc_hang_settlement_tests::FastTool::new(
+                "mcp__host-srv__serving-probe",
+                "serving probe ran",
+            )),
+        );
+    }
+    drop(agent);
+
+    // When: the turn runs through the host dispatch
+    server
+        .call_method(
+            "message.send",
+            json!({ "sessionId": &session_id, "text": "load the probe and use it" }),
+        )
+        .await
+        .unwrap();
+
+    // Then: the second call was served — the load landed in the registry the
+    // turn resolves against, so the model was not told to load it again
+    let tool_texts: Vec<String> = {
+        let session = server
+            .session_manager()
+            .get_session(&SessionId::new(&session_id))
+            .await
+            .unwrap();
+        let main_agent = session
+            .get_agent(&AgentId::new("main"))
+            .await
+            .expect("main agent live");
+        let memory = main_agent.context_memory();
+        let memory = memory.lock().unwrap_or_else(|e| e.into_inner());
+        memory
+            .history()
+            .iter()
+            .filter(|row| row.message.role == mirri_core::message::Role::Tool)
+            .flat_map(|row| {
+                row.message.content.iter().filter_map(|part| match part {
+                    ContentPart::Text { text } => Some(text.clone()),
+                    _ => None,
+                })
+            })
+            .collect()
+    };
+    assert!(
+        tool_texts.iter().any(|t| t.contains("serving probe ran")),
+        "the host turn must serve the tool it loaded; tool results were {tool_texts:?}"
+    );
+    assert!(
+        !tool_texts
+            .iter()
+            .any(|t| t.contains("is available but not loaded")),
+        "no step may be told to load a tool this turn already loaded: {tool_texts:?}"
+    );
+}
+
+/// should reset the disclosure load state after a manual compaction completes
+#[tokio::test]
+async fn should_reset_the_disclosure_loads_when_a_manual_compaction_lands() {
+    // Given: a session whose agent has disclosure on and one tool loaded into
+    // its table, plus enough conversation for the summarize to shrink it
+    let mock = Arc::new(ScriptedLlm::new());
+    mock.push_text(&format!(
+        "Hello from the scripted LLM: {}",
+        "here is the story you asked for, told at some length. ".repeat(24)
+    ));
+    mock.push_text("Another hello from the scripted LLM");
+    mock.push_text("This is a compaction summary.");
+    let (server, _tmp) = test_server(Some(Arc::new(ScriptedLlmFactory::new(Arc::clone(&mock)))));
+    let created = server
+        .call_method("session.create", json!({ "title": "manual reset" }))
+        .await
+        .unwrap();
+    let session_id = created["id"].as_str().unwrap().to_string();
+    server
+        .call_method(
+            "message.send",
+            json!({ "sessionId": &session_id, "text": "Tell me a story" }),
+        )
+        .await
+        .unwrap();
+    server
+        .call_method(
+            "message.send",
+            json!({ "sessionId": &session_id, "text": "Tell me another story" }),
+        )
+        .await
+        .unwrap();
+
+    let agent = server
+        .resolve_agent(&AgentRefParams {
+            session_id: session_id.clone(),
+            agent_id: None,
+        })
+        .await
+        .unwrap();
+    let loaded_name = "mcp__reset-srv__probe";
+    {
+        let manager = agent.tool_manager();
+        let mut tools = manager.write();
+        tools.set_disclosure(true);
+        tools.register_mcp_tool(
+            "reset-srv".to_string(),
+            Arc::new(crate::embedded_server::tests::hc_hang_settlement_tests::FastTool::new(
+                loaded_name,
+                "probe ran",
+            )),
+        );
+        tools.load_mcp_tool(loaded_name);
+        assert!(
+            tools.mcp_tool_is_loaded(loaded_name),
+            "the fixture must load the tool before the compaction"
+        );
+    }
+
+    // When: a manual compaction runs to completion
+    let applies_before = server.manual_compaction_apply_count();
+    let result = server
+        .call_method("beginCompaction", json!({ "sessionId": &session_id }))
+        .await
+        .unwrap();
+    assert_eq!(result, json!(true));
+    wait_for_manual_compaction_apply(&server, applies_before + 1).await;
+
+    // Then: the load is gone — the same rule the turn loop's auto paths
+    // apply, because the summary replaced the conversation that justified it
+    let manager = agent.tool_manager();
+    let tools = manager.read();
+    assert!(
+        !tools.mcp_tool_is_loaded(loaded_name),
+        "an applied manual compaction must reset the disclosure load state"
+    );
+    assert_eq!(
+        tools.loadable_state(loaded_name),
+        mirri_core::LoadableState::Unloaded,
+        "the model may load it again against the post-compaction context"
     );
 }
 
@@ -29874,6 +30101,27 @@ async fn should_expose_layered_sections_when_config_get_all_and_inspect_called()
 }
 
 #[tokio::test]
+async fn should_expose_the_progressive_disclosure_tier_when_config_get_all_called() {
+    // Given a seeded config carrying the [progressive-disclosure] section
+    let (server, _tmp, _config_path) = test_server_with_config_toml(
+        "[progressive-disclosure]\nenabled = false\nresident_servers = [\"jira\"]\n",
+    );
+
+    // When the section record is read
+    let all = server
+        .call_method("config.getAll", json!({}))
+        .await
+        .unwrap();
+
+    // Then the tier is on the wire under its ADR-002 section name with the
+    // camelCase inner keys the TS schema reads (US6.4 第 4 条 / US6.5 第 2 条)
+    assert_eq!(
+        all["progressive-disclosure"],
+        json!({ "enabled": false, "residentServers": ["jira"] })
+    );
+}
+
+#[tokio::test]
 async fn should_make_sections_visible_when_config_replace_sections_then_get_all_called() {
     // Given a seeded config
     let (server, _tmp, _config_path) = test_server_with_config_toml(CONFIG_WRITE_SEED_TOML);
@@ -31400,6 +31648,7 @@ async fn should_admit_archived_media_originals_into_session_sandbox_when_media_i
         cancel: Default::default(),
         progress: mirri_core::tool::ToolProgressHandle::default(),
         turn_origin: Default::default(),
+        turn_scope: None,
     })
     .await;
     assert!(
@@ -35411,6 +35660,12 @@ fn models_dev_import_catalog_json() -> serde_json::Value {
                     "modalities": { "input": ["text", "image"] },
                     "dynamically_loaded_tools": true
                 },
+                "imp-none": {
+                    "name": "Imp None",
+                    "limit": { "context": 100000 },
+                    "reasoning": true,
+                    "reasoning_options": [ { "type": "effort", "values": ["none", "low", "high"] } ]
+                },
                 "imp-small": { "name": "Imp Small", "limit": { "context": 32000 } },
                 "imp-raw": { "name": "Imp Raw" }
             }
@@ -35513,7 +35768,7 @@ api_key = "sk-kimi"
     // USABLE models (imp-raw is filtered, the TS
     // modelsDevProviderModels set) — and never echoes credentials (N4)
     assert_eq!(result["provider"], "P");
-    assert_eq!(result["models_imported"], 2);
+    assert_eq!(result["models_imported"], 3);
     assert!(result.get("api_key").is_none(), "no api_key on the wire");
     assert!(result.get("apiKey").is_none(), "no apiKey on the wire");
 
@@ -35582,6 +35837,22 @@ api_key = "sk-kimi"
     assert_eq!(record["maxContextSize"], 32000);
     assert_eq!(record["capabilities"], json!(["tool_use"]));
 
+    // And a model offering a literal "none" effort tier derives the
+    // thinking_off dialect (D-M11.2 — the effort ladder minus the none
+    // tier, the off spelling is reasoning_effort)
+    let record = server
+        .call_method("model.get", json!({ "id": "P/imp-none" }))
+        .await
+        .unwrap();
+    assert_eq!(record["maxContextSize"], 100000);
+    assert_eq!(record["thinkingOff"], "reasoning_effort");
+    assert_eq!(record["supportEfforts"], json!(["low", "high"]));
+    assert_eq!(
+        record["capabilities"],
+        json!(["thinking", "tool_use"]),
+        "the none tier means the model does NOT always think: {record}"
+    );
+
     // And the unusable model never landed (no zero-context alias)
     let record = server
         .call_method("model.get", json!({ "id": "P/imp-raw" }))
@@ -35589,11 +35860,74 @@ api_key = "sk-kimi"
         .unwrap();
     assert!(record.is_null(), "imp-raw must be filtered out: {record}");
 
-    // And model.list grew by exactly the two imported aliases (D-M9)
+    // And model.list grew by exactly the imported aliases (D-M9)
     let after = server.call_method("model.list", json!({})).await.unwrap();
     assert_eq!(
         after.as_array().expect("the bare catalog array").len(),
-        before_count + 2
+        before_count + 3
+    );
+}
+
+#[tokio::test]
+async fn should_persist_imported_thinking_off_in_snake_case_when_import_catalog_derives_it() {
+    // Given a directory entry whose model derives a thinking_off dialect
+    // (an effort option offering a literal "none" tier, no toggle) — the
+    // github-copilot/gpt-6-luna shape that produced the duplicate-field
+    // config.toml bug
+    let (server, tmp, _upstream) = import_catalog_server(
+        r#"
+[providers.kimi]
+type = "kimi"
+api_key = "sk-kimi"
+"#,
+        true,
+    )
+    .await;
+
+    // When the entry is imported
+    server
+        .call_method(
+            "providerDiscovery.importCatalog",
+            json!({ "catalog_id": "import-ai", "id": "P", "api_key": "sk-test" }),
+        )
+        .await
+        .expect("the import must succeed");
+
+    // Then the appended alias lands on disk in the canonical snake_case
+    // spelling ONLY — the historical camelCase `thinkingOff` next to a
+    // later struct-path `thinking_off` wrote a config.toml that fails
+    // every subsequent load with serde's duplicate-field rejection
+    let config_text = std::fs::read_to_string(tmp.path().join("config.toml")).unwrap();
+    assert!(
+        !config_text.contains("thinkingOff"),
+        "the import must write the snake_case spelling only: {config_text}"
+    );
+    assert!(
+        config_text.contains("thinking_off = \"reasoning_effort\""),
+        "the derived dialect must land in config.toml: {config_text}"
+    );
+
+    // And a subsequent struct-path save over the import's output (the
+    // config.set / settings-page write path) keeps the file loadable —
+    // no alias spelling resurrected next to the canonical one
+    let reloaded = ServerConfig::load_without_env(
+        &tmp.path().join("config.toml"),
+        &mirri_os::LocalSyncFs,
+    )
+    .expect("the imported config must reload");
+    let round_tripped = reloaded.to_toml_string().expect("round trip serializes");
+    assert!(
+        !round_tripped.contains("thinkingOff"),
+        "a struct-path save must not re-emit the alias spelling: {round_tripped}"
+    );
+    let reloaded = ServerConfig::from_toml(&round_tripped).expect("round trip reloads");
+    assert_eq!(
+        reloaded
+            .models
+            .as_ref()
+            .and_then(|models| models.get("P/imp-none"))
+            .and_then(|alias| alias.thinking_off.as_deref()),
+        Some("reasoning_effort")
     );
 }
 
@@ -35628,9 +35962,9 @@ capabilities = ["tool_use"]
         .await
         .expect("re-importing an existing id must merge, not reject");
 
-    // Then only the new usable, non-tombstoned model was appended
+    // Then only the new usable, non-tombstoned models were appended
     // (imp-small is tombstoned, imp-raw is unusable)
-    assert_eq!(result["models_imported"], 1);
+    assert_eq!(result["models_imported"], 2);
 
     // And the existing alias is byte-for-byte untouched (merge, never
     // rewrite)
@@ -36112,35 +36446,38 @@ async fn should_reject_unknown_catalog_ids_and_import_snapshot_providers_when_no
 async fn should_exclude_unchecked_models_and_tombstone_them_when_import_carries_exclude_model_ids()
 {
     // Given a fresh server whose in-memory directory carries import-ai with
-    // two usable models (imp-large / imp-small) and one unusable (imp-raw —
-    // no limit.context, filtered by the shared usability predicate)
+    // two usable models plus imp-none (the none-tier model) and one
+    // unusable (imp-raw — no limit.context, filtered by the shared
+    // usability predicate)
     let (server, tmp, _upstream) = import_catalog_server("", true).await;
     let config_path = tmp.path().join("config.toml");
 
-    // When the import excludes imp-small (the unchecked box on the import
-    // dialog's model checklist)
+    // When the import excludes imp-small and imp-none (the unchecked boxes
+    // on the import dialog's model checklist)
     let result = server
         .call_method(
             "providerDiscovery.importCatalog",
             json!({
                 "catalogId": "import-ai",
-                "excludeModelIds": ["imp-small"],
+                "excludeModelIds": ["imp-small", "imp-none"],
             }),
         )
         .await
         .expect("import with exclusions should succeed");
 
     // Then only imp-large lands (imp-raw was never usable) and the excluded
-    // model is tombstoned so a later re-import never resurrects it (ADR-005)
+    // models are tombstoned so a later re-import never resurrects them (ADR-005)
     assert_eq!(result["models_imported"], json!(1));
     let config_text = std::fs::read_to_string(&config_path).expect("config should exist");
     assert!(config_text.contains("import-ai/imp-large"));
     assert!(!config_text.contains("import-ai/imp-small"));
+    assert!(!config_text.contains("import-ai/imp-none"));
     assert!(config_text.contains("removed_model_ids"));
     assert!(config_text.contains("imp-small"));
 
-    // And a re-import without exclusions keeps imp-small excluded — the
-    // tombstone holds, and imp-large is already configured (merge, 0 new)
+    // And a re-import without exclusions keeps imp-small and imp-none
+    // excluded — the tombstones hold, and imp-large is already configured
+    // (merge, 0 new)
     let result = server
         .call_method(
             "providerDiscovery.importCatalog",
@@ -36151,6 +36488,7 @@ async fn should_exclude_unchecked_models_and_tombstone_them_when_import_carries_
     assert_eq!(result["models_imported"], json!(0));
     let config_text = std::fs::read_to_string(&config_path).expect("config should exist");
     assert!(!config_text.contains("import-ai/imp-small"));
+    assert!(!config_text.contains("import-ai/imp-none"));
 }
 
 // --- P7a event-family emission tests ---------------------------------------
@@ -39782,6 +40120,22 @@ async fn should_keep_the_btw_tool_table_empty_when_an_mcp_server_registers_late(
         .await
         .expect("the btw agent is registered in the session");
 
+    // The fork is built before any MCP tool exists, so at birth its table is
+    // empty — `select_tools` is pinned only when something is loadable, and
+    // at agent construction (`apply_disclosure_tier`, before registration)
+    // nothing is.
+    let at_birth: Vec<String> = btw_agent
+        .tool_manager()
+        .read()
+        .loop_tools()
+        .into_iter()
+        .map(|d| d.name)
+        .collect();
+    assert!(
+        at_birth.is_empty(),
+        "a whitelisted fork with no MCP tool on offer has no disclosure entry point: {at_birth:?}"
+    );
+
     // The Connected transition's registration: server tools land in every
     // live agent's tool manager — the main agent and the btw fork both.
     for agent_id in session.list_agents().await {
@@ -39798,6 +40152,11 @@ async fn should_keep_the_btw_tool_table_empty_when_an_mcp_server_registers_late(
         let tools_guard = tools.read();
         tools_guard.loop_tools()
     };
+    // The empty whitelist admits none of the registered builtins and none of
+    // the late MCP tool. `select_tools` is NOT pinned either: the registry now
+    // holds a deferred tool, but the whitelist never admitted it, so the entry
+    // point would open nothing — it is the one dead callable row of an
+    // otherwise silent side channel.
     assert!(
         tool_table.is_empty(),
         "the btw fork's tool table must stay empty after the late MCP registration, got: {:?}",
@@ -39807,18 +40166,31 @@ async fn should_keep_the_btw_tool_table_empty_when_an_mcp_server_registers_late(
             .collect::<Vec<_>>()
     );
 
-    // And the main agent (no explicit whitelist) does see the tool — the
-    // fix must not starve unrestricted agents of MCP tools.
+    // And the main agent (no explicit whitelist) still receives the tool — the
+    // fix must not starve unrestricted agents of MCP tools. Disclosure is on
+    // by default, so "receives" now means the tool is in the deferred
+    // directory the model is told about (not yet in the request table, which
+    // is the whole point of the disclosure mode).
     let main_agent = session
         .get_agent(&AgentId::new(DEFAULT_MAIN_AGENT_ID))
         .await
         .expect("the main agent exists");
     let main_tools = main_agent.tool_manager();
     let main_guard = main_tools.read();
-    let main_table = main_guard.loop_tools();
     assert!(
-        main_table.iter().any(|d| d.name == "late-server__Probe"),
-        "the main agent must still receive the late MCP tool"
+        main_guard
+            .deferred_catalog_by_server()
+            .iter()
+            .any(|(server, names)| {
+                server == "late-server" && names.iter().any(|name| name == "late-server__Probe")
+            }),
+        "the main agent must still be told about the late MCP tool: {:?}",
+        main_guard.deferred_catalog_by_server()
+    );
+    assert_eq!(
+        main_guard.loadable_state("late-server__Probe"),
+        mirri_core::tool_registry::LoadableState::Unloaded,
+        "and the tool is loadable through select_tools"
     );
 }
 
@@ -40437,9 +40809,11 @@ async fn should_block_a_read_outside_the_workspace_when_permission_mode_is_manua
 
     // Tool layer: an outside absolute path is no longer a tool error — it
     // yields a runnable execution (authorization is the chain's job now).
+    // Direct execution bypasses the pipeline's preflight hoisting, so the
+    // canonical `reads[]` shape is mandatory (SDR-001).
     let read_tool = agent_tool(&main_agent, "Read");
     let execution = read_tool
-        .resolve_execution(json!({ "path": outside_file.to_string_lossy() }))
+        .resolve_execution(json!({ "reads": [{ "path": outside_file.to_string_lossy() }] }))
         .expect("resolve");
     let ToolExecution::Runnable { .. } = execution else {
         panic!("an outside absolute path must yield a runnable execution, not a tool-layer error");
@@ -40546,7 +40920,7 @@ async fn should_let_the_read_tool_read_from_an_additional_dir_when_add_additiona
         .expect("the main agent exists");
     let read_tool = agent_tool(&main_agent, "Read");
     let execution = read_tool
-        .resolve_execution(json!({ "path": extra_dir.join("note.txt").to_string_lossy() }))
+        .resolve_execution(json!({ "reads": [{ "path": extra_dir.join("note.txt").to_string_lossy() }] }))
         .expect("resolve");
     let ToolExecution::Runnable { execute, .. } = execution else {
         panic!("expected a runnable execution for a file inside the additional dir");
@@ -40559,6 +40933,7 @@ async fn should_let_the_read_tool_read_from_an_additional_dir_when_add_additiona
         cancel: Default::default(),
         progress: mirri_core::tool::ToolProgressHandle::default(),
         turn_origin: Default::default(),
+        turn_scope: None,
     })
     .await;
     assert!(
@@ -40626,6 +41001,7 @@ async fn should_let_the_write_tool_write_into_an_additional_dir_when_add_additio
         cancel: Default::default(),
         progress: mirri_core::tool::ToolProgressHandle::default(),
         turn_origin: Default::default(),
+        turn_scope: None,
     })
     .await;
     assert!(
@@ -41125,8 +41501,7 @@ async fn should_let_the_edit_tool_edit_in_an_additional_dir_when_add_additional_
     let execution = edit_tool
         .resolve_execution(json!({
             "path": extra_dir.join("edit.txt").to_string_lossy(),
-            "old_string": "alpha",
-            "new_string": "beta"
+            "changes": [{ "old": "alpha", "new": "beta" }]
         }))
         .expect("resolve");
     let ToolExecution::Runnable { execute, .. } = execution else {
@@ -41140,6 +41515,7 @@ async fn should_let_the_edit_tool_edit_in_an_additional_dir_when_add_additional_
         cancel: Default::default(),
         progress: mirri_core::tool::ToolProgressHandle::default(),
         turn_origin: Default::default(),
+        turn_scope: None,
     })
     .await;
     assert!(
@@ -41201,7 +41577,7 @@ async fn should_keep_the_additional_dirs_effective_for_file_tools_when_the_sessi
         .expect("the resumed main agent exists");
     let read_tool = agent_tool(&main_agent, "Read");
     let execution = read_tool
-        .resolve_execution(json!({ "path": extra_dir.join("note.txt").to_string_lossy() }))
+        .resolve_execution(json!({ "reads": [{ "path": extra_dir.join("note.txt").to_string_lossy() }] }))
         .expect("resolve");
     let ToolExecution::Runnable { execute, .. } = execution else {
         panic!("expected a runnable execution for a file inside the persisted additional dir");
@@ -41214,6 +41590,7 @@ async fn should_keep_the_additional_dirs_effective_for_file_tools_when_the_sessi
         cancel: Default::default(),
         progress: mirri_core::tool::ToolProgressHandle::default(),
         turn_origin: Default::default(),
+        turn_scope: None,
     })
     .await;
     assert!(
@@ -41262,7 +41639,7 @@ async fn should_admit_persisted_additional_dirs_for_file_tools_when_a_session_is
         .expect("the main agent exists");
     let read_tool = agent_tool(&main_agent, "Read");
     let execution = read_tool
-        .resolve_execution(json!({ "path": extra_dir.join("note.txt").to_string_lossy() }))
+        .resolve_execution(json!({ "reads": [{ "path": extra_dir.join("note.txt").to_string_lossy() }] }))
         .expect("resolve");
     let ToolExecution::Runnable { execute, .. } = execution else {
         panic!("expected a runnable execution for a file inside the persisted additional dir");
@@ -41275,6 +41652,7 @@ async fn should_admit_persisted_additional_dirs_for_file_tools_when_a_session_is
         cancel: Default::default(),
         progress: mirri_core::tool::ToolProgressHandle::default(),
         turn_origin: Default::default(),
+        turn_scope: None,
     })
     .await;
     assert!(

@@ -52,6 +52,8 @@ export interface WireSessionUsage {
   turn_count: number;
   /** Optional: only engines that persist the first call report it. */
   first_call?: WireFirstCallUsage;
+  tool_context_bytes?: number;
+  toolContextBytes?: number;
 }
 
 export interface WireSessionUsageDelta {
@@ -663,6 +665,8 @@ export interface WireModelAlias {
   support_efforts?: string[];
   default_effort?: string;
   beta_api?: boolean;
+  native_tool_search_user?: boolean;
+  nativeToolSearchUser?: boolean;
 }
 
 export interface WireConfig {

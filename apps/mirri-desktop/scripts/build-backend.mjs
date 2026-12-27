@@ -104,6 +104,11 @@ function run(command, args, label, shell = false) {
     stdio: 'inherit',
     cwd: repoDir,
     shell,
+    env: {
+      ...process.env,
+      // Packaging must read/write rust/target/dist regardless of shell overrides.
+      CARGO_TARGET_DIR: resolve(repoDir, 'rust', 'target'),
+    },
   });
   if (result.error !== undefined) {
     fail(`${label}: failed to run \`${command}\` (${result.error.message})`);

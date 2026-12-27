@@ -376,6 +376,7 @@ pub(crate) async fn run_compaction_llm(
             cancel: cancel.clone(),
             request_log_fields: None,
             cache_root_id: None,
+            tool_choice: None,
         };
 
         match call_llm_once(llm, params).await {

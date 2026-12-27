@@ -154,6 +154,12 @@ pub struct SessionScopeConfig {
     /// Seeded into every agent the session creates; `None` (the default)
     /// means the section was absent — the resolver reads the default config.
     pub command_fence_config: Option<Arc<crate::config::CommandFenceConfig>>,
+    /// The resolved `[progressive-disclosure]` tier (SDR-011): whether MCP
+    /// tools are withheld until loaded, and which servers stay resident.
+    /// Always present — the default (on, no resident servers) applies when
+    /// the section is absent — and seeded into every agent the session
+    /// creates, so a subagent discloses exactly as its session does.
+    pub progressive_disclosure_config: Arc<crate::config::ProgressiveDisclosureConfig>,
     /// The interactive-channel knobs (ADR-008): the question-delivery wait
     /// ceiling the session's `AskUserQuestion` tools run with. Seeded at
     /// construction by [`session_scope_config_from`](crate::session::manager::session_scope_config_from)
@@ -302,6 +308,9 @@ impl Default for SessionScopeConfig {
             task_lifecycle: TaskLifecycleSettings::default(),
             bash_env_allowlist: Vec::new(),
             command_fence_config: None,
+            progressive_disclosure_config: Arc::new(
+                crate::config::ProgressiveDisclosureConfig::default(),
+            ),
             interaction: InteractionSettings::default(),
             user_permission_rules: Vec::new(),
             max_nesting_depth: crate::subagent::DEFAULT_MAX_NESTING_DEPTH,
@@ -490,6 +499,14 @@ pub struct AgentScopeConfig {
     /// agent's command-fence decisions read. `None` leaves the fence on the
     /// default (dark) configuration.
     pub command_fence_config: Option<Arc<crate::config::CommandFenceConfig>>,
+    /// The `[progressive-disclosure]` tier (see
+    /// [`SessionScopeConfig::progressive_disclosure_config`]) — the policy the
+    /// agent's [`ToolManager`](crate::tool_registry::ToolManager) is created
+    /// under. Stamped by
+    /// [`SessionScope::create_agent`](super::SessionScope::create_agent) from
+    /// the session; directly-constructed agent scopes keep the default (on, no
+    /// resident servers).
+    pub progressive_disclosure_config: Arc<crate::config::ProgressiveDisclosureConfig>,
     /// Session-scoped shared approval store (SDR-003 / D-07). `None` = the
     /// agent's [`PermissionManager`](crate::permission::PermissionManager)
     /// owns a private store (directly-constructed test scopes);
@@ -548,6 +565,9 @@ impl Default for AgentScopeConfig {
             max_swarm_items: None,
             bash_env_allowlist: Vec::new(),
             command_fence_config: None,
+            progressive_disclosure_config: Arc::new(
+                crate::config::ProgressiveDisclosureConfig::default(),
+            ),
             session_approvals: None,
             permission_rules: Vec::new(),
             workspace_id: None,

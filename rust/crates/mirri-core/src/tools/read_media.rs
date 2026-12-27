@@ -567,6 +567,7 @@ mod tests {
                     cancel: Default::default(),
                     progress: crate::tool::ToolProgressHandle::default(),
                     turn_origin: Default::default(),
+                    turn_scope: None,
                 })
                 .await
             }
@@ -850,6 +851,7 @@ mod tests {
             cancel: Default::default(),
             progress: crate::tool::ToolProgressHandle::default(),
             turn_origin: Default::default(),
+            turn_scope: None,
         })
         .await;
         assert!(!result.is_error, "media read failed: {result:?}");
@@ -1093,6 +1095,7 @@ mod tests {
                     cancel: Default::default(),
                     progress: crate::tool::ToolProgressHandle::default(),
                     turn_origin: Default::default(),
+                    turn_scope: None,
                 })
                 .await
             }

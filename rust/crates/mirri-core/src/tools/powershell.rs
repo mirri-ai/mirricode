@@ -202,7 +202,7 @@ impl Tool for PowerShellTool {
          Translate these shell idioms to the dedicated tool instead — plain \
          shell file access is not the supported path:\n\
          - `Get-Content` / `Get-Content -TotalCount` / `Select-Object -Skip` \
-         on a known file -> `Read` (with 'line_offset' and 'n_lines')\n\
+         on a known file -> `Read` (with 'reads', 'from_line', and 'max_lines')\n\
          - `Select-String` to search file contents -> `Grep`\n\
          - `Get-ChildItem -Recurse` to locate files by name pattern -> `Glob`\n\
          - `Set-Content` / `Out-File` / `Add-Content` to create a file -> `Write`\n\
@@ -583,6 +583,16 @@ mod tests {
                 "description must contain {needle:?}: {description}"
             );
         }
+        assert!(
+            description.contains("'reads'")
+                && description.contains("'from_line'")
+                && description.contains("'max_lines'"),
+            "the Read replacement must teach canonical reads/from_line/max_lines: {description}"
+        );
+        assert!(
+            !description.contains("'line_offset'") && !description.contains("'n_lines'"),
+            "must not teach deprecated Read parameter names: {description}"
+        );
     }
 
     #[test]
@@ -676,6 +686,7 @@ mod tests {
                         cancel: crate::cancel::CancelToken::new(),
                         progress: crate::tool::ToolProgressHandle::default(),
                         turn_origin: Default::default(),
+                        turn_scope: None,
                     })
                     .await
                 }

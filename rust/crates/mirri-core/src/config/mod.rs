@@ -153,6 +153,11 @@ pub struct ServerConfig {
     /// pre-authorized directory list (P-006 M1).
     #[serde(default)]
     pub command_fence: Option<CommandFenceConfig>,
+    /// Typed `[progressive-disclosure]` section — the engine-level tool
+    /// disclosure policy (SDR-011 / ADR-10): whether MCP tools are withheld
+    /// until `select_tools` loads them, and which servers stay resident.
+    #[serde(default)]
+    pub progressive_disclosure: Option<ProgressiveDisclosureConfig>,
     #[serde(default)]
     pub telemetry: Option<bool>,
 
@@ -272,6 +277,11 @@ pub struct ModelAlias {
     /// Whether the model uses a beta API endpoint.
     #[serde(alias = "betaApi")]
     pub beta_api: Option<bool>,
+    /// User explicitly enabled provider-native tool search on this alias
+    /// (settings UI or hand-written config). Catalog import must not set this;
+    /// it gates the one-time chat banner when native projection is inactive.
+    #[serde(default, alias = "nativeToolSearchUser")]
+    pub native_tool_search_user: Option<bool>,
 }
 
 /// Permission configuration.
@@ -609,6 +619,58 @@ pub struct BashConfig {
     /// is stripped from spawned commands unless listed here.
     #[serde(default, alias = "envAllowlist")]
     pub env_allowlist: Vec<String>,
+}
+
+/// The `[progressive-disclosure]` section: the engine-level tool disclosure
+/// policy (SDR-011 / ADR-10).
+///
+/// This is a **static engine policy** read at session creation, one level
+/// above the per-session runtime state (`ToolManager`'s loaded set). It has
+/// nothing to do with the retired `[experimental] tool-select` flag or the
+/// session-scoped usage service behind `select_tools`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProgressiveDisclosureConfig {
+    /// Whether MCP tools are withheld from the model's tool table until
+    /// `select_tools` loads them. `true` (the product default): the model
+    /// sees a per-server directory and loads what it needs; `false`: every
+    /// MCP tool ships whole in every request, the pre-disclosure behavior
+    /// (US6.4 第 2 条).
+    #[serde(default = "default_disclosure_enabled", alias = "enabled")]
+    pub enabled: bool,
+    /// MCP servers whose tools bypass the deferred directory: they register
+    /// straight into the table, as if loaded. A resident server still obeys
+    /// `enabledTools` / `mcp.json` `disabledTools` — residency relaxes the
+    /// disclosure gate only, never the connection-layer filter (ADR-10's
+    /// stacking rule).
+    #[serde(default, alias = "residentServers")]
+    pub resident_servers: Vec<String>,
+    /// When progressive disclosure is on, expose MCP only through
+    /// `GetDynamicTools` + `CallDynamicTool` instead of qualified `mcp__…`
+    /// rows and `select_tools` (SDR-015).
+    #[serde(default = "default_mcp_unified_facade", alias = "mcpUnifiedFacade")]
+    pub mcp_unified_facade: bool,
+}
+
+impl Default for ProgressiveDisclosureConfig {
+    /// `enabled = true` and no resident servers — a missing section parses to
+    /// exactly this, the product default.
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            resident_servers: Vec::new(),
+            mcp_unified_facade: default_mcp_unified_facade(),
+        }
+    }
+}
+
+fn default_mcp_unified_facade() -> bool {
+    true
+}
+
+/// `[progressive-disclosure] enabled` when the key is absent: disclosure is
+/// the product default, so an empty section turns it on.
+fn default_disclosure_enabled() -> bool {
+    true
 }
 
 /// The `[command-fence]` section: the command fence's switch and the
@@ -967,6 +1029,17 @@ impl ServerConfig {
             .map_or_else(RetentionConfig::disabled_defaults, |retention| {
                 retention.sanitize()
             })
+    }
+
+    /// The effective `[progressive-disclosure]` tier: the section's values, or
+    /// the product default (enabled, no resident servers) when absent.
+    ///
+    /// Read once per session at creation and handed to each agent's
+    /// `ToolManager`, so a config change takes effect on the next session (the
+    /// `[command-fence]` / `[subagent]` precedent — neither is hot-reloaded
+    /// under a live turn).
+    pub fn resolve_progressive_disclosure(&self) -> ProgressiveDisclosureConfig {
+        self.progressive_disclosure.clone().unwrap_or_default()
     }
 
     /// Parse the legacy `[background]` payload into the task-lifecycle
@@ -1467,7 +1540,10 @@ pub use wire::{
 
 /// Section names whose user-facing spelling is hyphenated (ADR-002) mapped
 /// onto their struct field name.
-const HYPHENATED_SECTION_ALIASES: &[(&str, &str)] = &[("command-fence", "command_fence")];
+const HYPHENATED_SECTION_ALIASES: &[(&str, &str)] = &[
+    ("command-fence", "command_fence"),
+    ("progressive-disclosure", "progressive_disclosure"),
+];
 
 /// Re-spell hyphenated section headers onto their field names before the
 /// document is parsed into [`ServerConfig`] (see [`ServerConfig::from_toml`]).
@@ -1485,7 +1561,11 @@ fn normalize_hyphenated_sections(document: &str) -> String {
             let Some(header) = toml_table_header(line) else {
                 return line.to_string();
             };
-            for (alias, field) in HYPHENATED_SECTION_ALIASES {
+            // Longest alias first: a shorter alias that happens to be a prefix
+            // of a longer one must not claim the longer section's header.
+            let mut aliases: Vec<&(&str, &str)> = HYPHENATED_SECTION_ALIASES.iter().collect();
+            aliases.sort_by_key(|(alias, _)| std::cmp::Reverse(alias.len()));
+            for (alias, field) in aliases {
                 if let Some(rest) = header.strip_prefix(alias) {
                     let boundary_is_key = rest.is_empty()
                         || rest.starts_with('.')

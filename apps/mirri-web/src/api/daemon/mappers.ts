@@ -87,6 +87,7 @@ export function toAppSessionUsage(wire: WireSessionUsage): AppSessionUsage {
           cacheCreationTokens: wire.first_call.cache_creation_tokens,
         }
       : undefined,
+    toolContextBytes: wire.toolContextBytes ?? wire.tool_context_bytes,
   };
 }
 
@@ -211,6 +212,7 @@ export interface EngineSessionView {
       cacheReadTokens: number;
       cacheCreationTokens: number;
     };
+    toolContextBytes?: number;
   } | null;
   messageCount?: number;
   lastSeq?: number;
@@ -268,6 +270,7 @@ export function toAppSessionFromEngineView(view: EngineSessionView): AppSession 
             cacheCreationTokens: firstCall.cacheCreationTokens,
           }
         : undefined,
+      toolContextBytes: usage.toolContextBytes,
     },
     messageCount: view.messageCount ?? 0,
     lastSeq: view.lastSeq ?? 0,
@@ -1184,6 +1187,7 @@ export function toAppModelAlias(wire: WireModelAlias): AppModelAlias {
     supportEfforts: wire.support_efforts,
     defaultEffort: wire.default_effort,
     betaApi: wire.beta_api,
+    nativeToolSearchUser: wire.native_tool_search_user ?? wire.nativeToolSearchUser,
   };
 }
 

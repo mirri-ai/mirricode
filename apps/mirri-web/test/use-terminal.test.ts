@@ -71,7 +71,7 @@ beforeEach(() => {
   // `ensureConnection` bails when WebSocket is undefined (node test env), so
   // stub its mere existence — the connection objects themselves are the mocks
   // below.
-  vi.stubGlobal('WebSocket', class {});
+  vi.stubGlobal('WebSocket', function WebSocketStub() {});
   boundSinks = null;
   handlers = {};
   appConnection = {

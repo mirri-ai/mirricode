@@ -47,7 +47,7 @@ test('should pass when line numbers above the exempted call drift', () => {
 test('should fail when the marker sits farther than 3 lines from the raw call', () => {
   const { status, stderr } = runGate({
     'rust/crates/mirri-os/src/pty/unix.rs':
-      'fn open_pty() {\n    // (check-spawn-usage whitelist)\n\n\n\n' + `${RAW_CALL}\n}\n`,
+      `fn open_pty() {\n    // (check-spawn-usage whitelist)\n\n\n\n${RAW_CALL}\n}\n`,
   });
   assert.equal(status, 1);
   assert.match(stderr, /check-spawn-usage: 1 raw production spawn/);

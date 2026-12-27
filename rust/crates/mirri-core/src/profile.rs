@@ -1493,6 +1493,11 @@ impl ProfileManager {
             max_swarm_items: None,
             bash_env_allowlist: Vec::new(),
             command_fence_config: None,
+            // The profile carries no disclosure policy: the session stamps its
+            // own tier over this before the agent is built (create_agent), and
+            // a directly-built agent gets the product default.
+            progressive_disclosure_config: AgentScopeConfig::default()
+                .progressive_disclosure_config,
             session_approvals: None,
             permission_rules: Vec::new(),
         })

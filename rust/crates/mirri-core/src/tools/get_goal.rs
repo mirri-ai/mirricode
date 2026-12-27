@@ -158,6 +158,7 @@ mod tests {
             cancel: crate::cancel::CancelToken::default(),
             progress: crate::tool::ToolProgressHandle::default(),
             turn_origin: Default::default(),
+            turn_scope: None,
         };
         execute(ctx).await
     }

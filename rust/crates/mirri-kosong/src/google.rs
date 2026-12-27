@@ -4,7 +4,8 @@ use anyhow::Result;
 use serde_json::Value;
 
 use crate::provider::{
-    ChatProvider, HTTP_CONNECT_TIMEOUT, HTTP_READ_TIMEOUT, StreamEvent, http_client_with_timeouts,
+    ChatProvider, HTTP_CONNECT_TIMEOUT, HTTP_READ_TIMEOUT, StreamEvent, ThinkCredentialWireKind,
+    http_client_with_timeouts,
 };
 use crate::streaming::{SseDispatcher, SseStream};
 
@@ -95,7 +96,10 @@ impl ChatProvider for GoogleGenAIProvider {
             anyhow::bail!("Google GenAI API error {status}: {body}");
         }
 
-        Ok(SseStream::new(response, Box::new(GoogleDispatcher)))
+        Ok(SseStream::new(
+            response,
+            Box::new(GoogleDispatcher::default()),
+        ))
     }
 }
 
@@ -119,7 +123,12 @@ impl ChatProvider for GoogleGenAIProvider {
 /// - **Usage metadata** (`usageMetadata`) may appear on any chunk but
 ///   typically arrives on the final one.
 #[derive(Default)]
-pub struct GoogleDispatcher;
+pub struct GoogleDispatcher {
+    /// Model serving the request, read from the chunk's top-level
+    /// `modelVersion`. Stamped onto the replay credentials emitted for signed
+    /// thought / function-call parts.
+    model: String,
+}
 
 impl SseDispatcher for GoogleDispatcher {
     fn dispatch(&mut self, data: &str) -> Vec<StreamEvent> {
@@ -127,6 +136,10 @@ impl SseDispatcher for GoogleDispatcher {
             Ok(v) => v,
             Err(_) => return Vec::new(),
         };
+
+        if let Some(model) = json.get("modelVersion").and_then(|m| m.as_str()) {
+            self.model = model.to_string();
+        }
 
         let mut events = Vec::new();
 
@@ -204,6 +217,8 @@ impl GoogleDispatcher {
     /// `ThinkDelta` and *not* as `TextDelta`, even though the `text` field
     /// is present in both cases.
     fn process_part(&self, part: &Value, events: &mut Vec<StreamEvent>) {
+        let thought_signature = part.get("thoughtSignature").and_then(|s| s.as_str());
+
         // Thought / reasoning content — the `thought` flag distinguishes
         // reasoning from normal text output.
         if part
@@ -216,6 +231,17 @@ impl GoogleDispatcher {
                     text: text.to_string(),
                 });
             }
+            // A part is one thinking block: close it unconditionally (even
+            // unsigned) so the pump does not merge it with a following one
+            // (thinking-replay ADR-006); the signature, when present, is the
+            // block's replay credential.
+            if let Some(signature) = thought_signature {
+                events.push(StreamEvent::ThinkCredential {
+                    kind: ThinkCredentialWireKind::ThoughtSignature(signature.to_string()),
+                    source_model: self.model.clone(),
+                });
+            }
+            events.push(StreamEvent::ThinkBlockEnd);
             return;
         }
 
@@ -252,6 +278,15 @@ impl GoogleDispatcher {
                 "{name}_{}",
                 NEXT_GOOGLE_CALL_ID.fetch_add(1, Ordering::Relaxed)
             );
+            // The signature must already be in the stream before the
+            // ToolCall: the pump flushes its residual think buffer when it
+            // sees a ToolCall, so the credential cannot ride behind it.
+            if let Some(signature) = thought_signature {
+                events.push(StreamEvent::ThinkCredential {
+                    kind: ThinkCredentialWireKind::ThoughtSignature(signature.to_string()),
+                    source_model: self.model.clone(),
+                });
+            }
             events.push(StreamEvent::ToolCall {
                 tool: name,
                 args,

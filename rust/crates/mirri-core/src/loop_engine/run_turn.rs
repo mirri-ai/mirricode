@@ -11,6 +11,9 @@
 
 use std::sync::{Arc, Mutex};
 
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+
 use crate::cancel::CancelToken;
 use crate::context_memory::ContextMemory;
 use crate::error::{EngineError, EngineResult};
@@ -24,7 +27,9 @@ use crate::loop_engine::{
     TurnResult, TurnStopReason, WireOpRecorder,
 };
 use crate::system_reminder_wire::record_system_reminders;
+use crate::tool::ToolDefinition;
 use crate::tool_registry::{ToolManager, ValidatorCache};
+use serde_json::Value;
 
 /// Driver id under which the loop engine's own step execution is tracked by
 /// the step-level retry service: LLM/provider failures dominate retryable
@@ -40,12 +45,100 @@ pub(crate) fn resolve_step_llm(llm_resolver: &dyn LlmResolver) -> EngineResult<A
     })
 }
 
+// ---------------------------------------------------------------------------
+// `llm.tools_snapshot` — the tool-context usage measurement (US6.6 第 2 条)
+// ---------------------------------------------------------------------------
+
+/// One row of the `llm.tools_snapshot` payload: the tool the model was
+/// offered, and how many bytes its definition costs the request.
+#[derive(Serialize)]
+struct ToolSnapshotRow<'a> {
+    name: &'a str,
+    /// The serialized size of this tool's request-side definition (name,
+    /// description, parameter schema) — the per-tool figure a usage summary
+    /// sums to report tool-context consumption.
+    bytes: usize,
+}
+
+/// The serialized size of one tool's request-side definition, measured field
+/// by field so the definition type itself needs no serialization contract of
+/// its own. The same three fields every provider adapter encodes.
+/// Sum of [`definition_bytes`] across a tool table (US6.6 proxy).
+pub(crate) fn tool_table_context_bytes(definitions: &[ToolDefinition]) -> u64 {
+    definitions
+        .iter()
+        .map(|definition| definition_bytes(definition) as u64)
+        .sum()
+}
+
+fn definition_bytes(definition: &ToolDefinition) -> usize {
+    let schema = serde_json::to_string(&definition.parameters).unwrap_or_default();
+    definition.name.len() + definition.description.len() + schema.len()
+}
+
+/// How many hex characters of the table digest the `hash` field carries.
+const TOOLS_SNAPSHOT_HASH_LEN: usize = 16;
+
+/// The turn's tool-table snapshot bookkeeping — the per-turn cache that keeps
+/// consecutive steps from re-publishing a table that did not change.
+///
+/// Public because [`TurnStepDeps`] carries it: a caller
+/// driving `execute_loop_step` directly (rather than through `run_turn`) owns
+/// one for the duration of its turn.
+#[derive(Default)]
+pub struct ToolsSnapshotLog {
+    /// The hash of the last table a step published (or found unchanged).
+    last_hash: Option<String>,
+}
+
+impl ToolsSnapshotLog {
+    /// Record the table a step is about to send. Returns the `(hash, tools)`
+    /// payload when the table differs from the previous step's — the caller
+    /// then records `llm.tools_snapshot` — and `None` when it is unchanged.
+    ///
+    /// The hash covers the table's row sequence (each row's name and byte
+    /// count), so two steps with the same rows hash the same: a rewrite that
+    /// leaves every row as it was is not re-published, because the tool-context
+    /// usage it measures has not moved.
+    pub(crate) fn observe(&mut self, definitions: &[ToolDefinition]) -> Option<(String, Value)> {
+        let rows: Vec<ToolSnapshotRow<'_>> = definitions
+            .iter()
+            .map(|definition| ToolSnapshotRow {
+                name: definition.name.as_str(),
+                bytes: definition_bytes(definition),
+            })
+            .collect();
+        let canonical = serde_json::to_vec(&rows).expect("snapshot rows are serializable");
+        let digest = Sha256::digest(&canonical);
+        let hash = hex_encode(&digest[..TOOLS_SNAPSHOT_HASH_LEN / 2]);
+        if self.last_hash.as_deref() == Some(hash.as_str()) {
+            return None;
+        }
+        let tools = serde_json::to_value(&rows).expect("snapshot rows are serializable");
+        self.last_hash = Some(hash.clone());
+        Some((hash, tools))
+    }
+}
+
+/// Lowercase hex of a byte slice.
+fn hex_encode(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes.iter().fold(String::new(), |mut out, byte| {
+        let _ = write!(out, "{byte:02x}");
+        out
+    })
+}
+
 /// Parameter object for `run_turn` — one argument instead of 11.
 pub struct RunTurnInputs<'a> {
     pub config: RunTurnConfig,
     pub llm_resolver: &'a dyn LlmResolver,
     pub hooks: &'a dyn LoopHooks,
     pub tools: &'a ToolManager,
+    /// The registry the TURN runs on, when the host declared one (see
+    /// [`TurnFlow::set_turn_registry`](crate::turn_flow::TurnFlow::set_turn_registry)):
+    /// the steps resolve against it and the calls are bound to it.
+    pub turn_registry: Option<crate::turn_flow::TurnToolHandles>,
     pub validators: &'a mut ValidatorCache,
     pub memory: Arc<Mutex<ContextMemory>>,
     pub cancel: &'a CancelToken,
@@ -53,6 +146,9 @@ pub struct RunTurnInputs<'a> {
     pub live_callback: Option<&'a LiveEventCallback>,
     pub record_step_usage: Option<&'a RecordStepUsageFn>,
     pub wire_recorder: Option<&'a dyn WireOpRecorder>,
+    /// When set, each newly published tool-table snapshot updates
+    /// [`crate::usage::AgentUsageService::set_tool_context_bytes`].
+    pub usage_sink: Option<std::sync::Arc<std::sync::Mutex<crate::usage::AgentUsageService>>>,
 }
 
 /// Run a single agent turn.
@@ -81,7 +177,21 @@ pub struct RunTurnInputs<'a> {
 /// next turn. This is accepted behavior, not a defect — the step's LLM
 /// calls themselves always use the freshly resolved provider.
 pub async fn run_turn(inputs: RunTurnInputs<'_>) -> EngineResult<TurnResult> {
-    let RunTurnInputs { config, llm_resolver, hooks, tools, validators, memory, cancel, message_builders, live_callback, record_step_usage, wire_recorder } = inputs;
+    let RunTurnInputs {
+        config,
+        llm_resolver,
+        hooks,
+        tools,
+        turn_registry,
+        validators,
+        memory,
+        cancel,
+        message_builders,
+        live_callback,
+        record_step_usage,
+        wire_recorder,
+        usage_sink,
+    } = inputs;
     let mut total_usage = LlmUsage::default();
     let mut steps: u32 = 0;
     let mut media_degraded_active = false;
@@ -91,6 +201,9 @@ pub async fn run_turn(inputs: RunTurnInputs<'_>) -> EngineResult<TurnResult> {
     // gets a distinct engine-minted identity per call (see
     // `ToolCallIdRegistry`).
     let mut seen_tool_call_ids = ToolCallIdRegistry::default();
+    // The turn's tool-table snapshot cache: a step whose table matches the
+    // previous step's publishes nothing (see [`ToolsSnapshotLog`]).
+    let mut tools_snapshot = ToolsSnapshotLog::default();
 
     loop {
         // --- (A) Abort check ---
@@ -187,10 +300,34 @@ pub async fn run_turn(inputs: RunTurnInputs<'_>) -> EngineResult<TurnResult> {
 
         // --- (E) Execute step (with step-level retry on failure) ---
         let step_result = loop {
+            // The registry this step resolves against. When the turn declared
+            // one (`turn_registry`), it IS the turn's registry — the handle
+            // `select_tools` writes — so the step must read THAT one rather
+            // than the possibly-deep-copied snapshot its caller borrowed
+            // (`ToolManager`'s `Clone` is a deep snapshot, see its doc).
+            //
+            // The step runs on its own clone of it: `execute_loop_step` is an
+            // async fn, so a read guard taken here would live across its
+            // awaits and block the very `select_tools` write this view exists
+            // to observe (a self-deadlock). The clone is per step, and the
+            // shared handle is what a load writes into, so the next step's
+            // clone already carries the load.
+            // The read guard must be released before the step runs: a guard
+            // borrowed into `tools` would live as long as the match arm —
+            // through the provider call and the tool batch — and block the
+            // very `select_tools` write the next step depends on (a
+            // self-deadlock). Hence the block: it ends the borrow at the
+            // semicolon, leaving only an owned snapshot.
+            let stepped_tools: Option<crate::tool_registry::ToolManager> = {
+                let registry = turn_registry.as_ref();
+                registry.map(|registry| registry.read().clone())
+            };
+            let tools = stepped_tools.as_ref().unwrap_or(tools);
             match execute_loop_step(TurnStepDeps {
                 llm: llm.as_ref(),
                 hooks,
                 tools,
+                turn_registry: turn_registry.clone(),
                 validators,
                 memory: memory.clone(),
                 cancel,
@@ -208,6 +345,9 @@ pub async fn run_turn(inputs: RunTurnInputs<'_>) -> EngineResult<TurnResult> {
                 cache_root_id: config.cache_root_id.clone(),
                 wait_registry: config.wait_registry.clone(),
                 seen_tool_call_ids: &mut seen_tool_call_ids,
+                tools_snapshot: &mut tools_snapshot,
+                first_turn: config.first_turn_of_session,
+                usage_sink: usage_sink.clone(),
             })
             .await
             {

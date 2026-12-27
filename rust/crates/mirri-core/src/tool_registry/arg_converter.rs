@@ -17,9 +17,125 @@ use serde_json::Value;
 ///
 /// Applies both the parameter alias remapper and the numeric string coercer
 /// in sequence.
-pub fn convert_tool_args(_tool_name: &str, schema: &Value, args: &mut Value) {
+pub fn convert_tool_args(tool_name: &str, schema: &Value, args: &mut Value) {
+    if tool_name == "Read" {
+        hoist_read_args_to_reads(args, schema);
+    } else if tool_name == "Edit" {
+        hoist_edit_args_to_changes(args, schema);
+    } else if tool_name == "Write" {
+        hoist_write_args(args, schema);
+    }
     parameter_alias_convert(schema, args);
     numeric_string_convert(schema, args);
+}
+
+fn schema_has_property(schema: &Value, name: &str) -> bool {
+    schema
+        .get("properties")
+        .and_then(|p| p.as_object())
+        .is_some_and(|p| p.contains_key(name))
+}
+
+/// Legacy `path` / `files` → canonical `reads[]` before schema validation.
+fn hoist_read_args_to_reads(args: &mut Value, schema: &Value) {
+    if !schema_has_property(schema, "reads") {
+        return;
+    }
+    let Some(obj) = args.as_object_mut() else {
+        return;
+    };
+    if obj.contains_key("reads") {
+        return;
+    }
+    if let Some(files) = obj.remove("files") {
+        obj.insert("reads".to_string(), files);
+        return;
+    }
+    let Some(path) = obj.remove("path") else {
+        return;
+    };
+    let from_line = obj
+        .remove("from_line")
+        .or_else(|| obj.remove("line_offset"))
+        .or_else(|| obj.remove("offset"));
+    let max_lines = obj
+        .remove("max_lines")
+        .or_else(|| obj.remove("n_lines"));
+    let mut entry = serde_json::json!({ "path": path });
+    if let Some(v) = from_line {
+        entry["from_line"] = v;
+    }
+    if let Some(v) = max_lines {
+        entry["max_lines"] = v;
+    }
+    obj.insert("reads".to_string(), serde_json::json!([entry]));
+}
+
+/// Legacy single-hunk / `edits` → canonical `changes[]`; `expected_revision` → `revision`.
+fn hoist_edit_args_to_changes(args: &mut Value, schema: &Value) {
+    if !schema_has_property(schema, "changes") {
+        return;
+    }
+    let Some(obj) = args.as_object_mut() else {
+        return;
+    };
+    if let Some(rev) = obj.remove("expected_revision") {
+        obj.entry("revision".to_string()).or_insert(rev);
+    }
+    if obj.contains_key("changes") {
+        return;
+    }
+    if let Some(edits) = obj.remove("edits") {
+        obj.insert("changes".to_string(), remap_edits_to_changes(edits));
+        return;
+    }
+    let has_old = obj.contains_key("old_string");
+    let has_new = obj.contains_key("new_string");
+    if has_old ^ has_new {
+        return;
+    }
+    let (Some(old), Some(new)) = (obj.remove("old_string"), obj.remove("new_string")) else {
+        return;
+    };
+    let replace_all = obj.remove("replace_all").unwrap_or(Value::Bool(false));
+    obj.insert(
+        "changes".to_string(),
+        serde_json::json!([{
+            "old": old,
+            "new": new,
+            "all": replace_all
+        }]),
+    );
+}
+
+fn remap_edits_to_changes(edits: Value) -> Value {
+    let Some(arr) = edits.as_array() else {
+        return edits;
+    };
+    Value::Array(
+        arr.iter()
+            .map(|item| {
+                serde_json::json!({
+                    "old": item.get("old_string").or_else(|| item.get("old")),
+                    "new": item.get("new_string").or_else(|| item.get("new")),
+                    "all": item.get("replace_all").or_else(|| item.get("all")).unwrap_or(&Value::Bool(false))
+                })
+            })
+            .collect(),
+    )
+}
+
+/// Legacy `expected_revision` → canonical `revision` for Write.
+fn hoist_write_args(args: &mut Value, schema: &Value) {
+    if !schema_has_property(schema, "revision") {
+        return;
+    }
+    let Some(obj) = args.as_object_mut() else {
+        return;
+    };
+    if let Some(rev) = obj.remove("expected_revision") {
+        obj.entry("revision".to_string()).or_insert(rev);
+    }
 }
 
 /// Known parameter aliases (matching TypeScript `parameter-alias-config.ts`).
@@ -184,17 +300,100 @@ mod tests {
     }
 
     #[test]
-    fn should_apply_aliases_and_numeric_coercion_when_converting_tool_args() {
+    fn should_hoist_legacy_read_path_to_reads_when_converting_tool_args() {
         let schema = serde_json::json!({
             "type": "object",
             "properties": {
-                "line_offset": { "type": "number" }
+                "reads": { "type": "array" }
+            },
+            "required": ["reads"]
+        });
+        let mut args = serde_json::json!({ "path": "src/a.ts", "line_offset": 5 });
+        convert_tool_args("Read", &schema, &mut args);
+        assert_eq!(args["reads"][0]["path"], "src/a.ts");
+        assert_eq!(args["reads"][0]["from_line"], 5);
+        assert!(args.get("path").is_none());
+    }
+
+    #[test]
+    fn should_hoist_legacy_edit_hunk_to_changes_when_converting_tool_args() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "path": { "type": "string" },
+                "changes": { "type": "array" }
+            },
+            "required": ["path", "changes"]
+        });
+        let mut args = serde_json::json!({
+            "path": "a.ts",
+            "old_string": "x",
+            "new_string": "y",
+            "replace_all": true
+        });
+        convert_tool_args("Edit", &schema, &mut args);
+        assert_eq!(args["changes"][0]["old"], "x");
+        assert_eq!(args["changes"][0]["new"], "y");
+        assert_eq!(args["changes"][0]["all"], true);
+    }
+
+    #[test]
+    fn should_not_drop_old_string_when_new_string_is_missing_during_hoist() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "path": { "type": "string" },
+                "changes": { "type": "array" }
+            },
+            "required": ["path", "changes"]
+        });
+        let mut args = serde_json::json!({
+            "path": "a.ts",
+            "old_string": "x"
+        });
+        convert_tool_args("Edit", &schema, &mut args);
+        assert_eq!(args["old_string"], "x");
+        assert!(args.get("changes").is_none());
+    }
+
+    #[test]
+    fn should_hoist_expected_revision_to_revision_when_converting_write_args() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "path": { "type": "string" },
+                "content": { "type": "string" },
+                "revision": { "type": "string" }
             }
         });
-        let mut args = serde_json::json!({"offset": "10"});
-        convert_tool_args("Read", &schema, &mut args);
-        // Alias remapped AND numeric string coerced
-        assert_eq!(args["line_offset"], 10.0);
-        assert!(args.get("offset").is_none());
+        let mut args = serde_json::json!({
+            "path": "a.txt",
+            "content": "hello",
+            "expected_revision": "deadbeef"
+        });
+        convert_tool_args("Write", &schema, &mut args);
+        assert_eq!(args["revision"], "deadbeef");
+        assert!(args.get("expected_revision").is_none());
+    }
+
+    #[test]
+    fn should_keep_canonical_revision_when_both_forms_are_supplied_for_write() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "path": { "type": "string" },
+                "content": { "type": "string" },
+                "revision": { "type": "string" }
+            }
+        });
+        let mut args = serde_json::json!({
+            "path": "a.txt",
+            "content": "hello",
+            "revision": "canonical",
+            "expected_revision": "legacy"
+        });
+        convert_tool_args("Write", &schema, &mut args);
+        assert_eq!(args["revision"], "canonical");
+        assert!(args.get("expected_revision").is_none());
     }
 }

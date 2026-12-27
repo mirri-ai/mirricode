@@ -196,6 +196,11 @@ pub const MODEL_DEFAULTS_SENTENCE: &str = "Model defaults to the dispatcher's cu
 /// inference; when neither has an opinion every media modality resolves
 /// to `false` (undefined is NOT "unknown", media is never silently passed
 /// through).
+/// Config / models.dev import capability tag: the model supports provider-side
+/// tool search on its wire (models.dev v2 `api.*.capabilities.tools.search`).
+/// Maps to [`crate::llm::ModelCapability::dynamically_loaded_tools`] at resolve time.
+pub const PROVIDER_TOOL_SEARCH_CAPABILITY: &str = "provider_tool_search";
+
 pub fn resolve_media_capability(
     declared: &[String],
     model_name: &str,
@@ -216,7 +221,9 @@ pub fn resolve_media_capability(
                 caps.audio_in = true;
                 declares_media = true;
             }
-            "dynamically_loaded_tools" => caps.dynamically_loaded_tools = true,
+            "dynamically_loaded_tools" | PROVIDER_TOOL_SEARCH_CAPABILITY => {
+                caps.dynamically_loaded_tools = true;
+            }
             _ => {}
         }
     }
@@ -364,6 +371,11 @@ mod tests {
         // Then 媒体模态一律 false（声明为王，未列出即不支持）
         let caps = resolve_media_capability(&["dynamically_loaded_tools".into()], "some-model");
         assert!(!caps.image_in && !caps.video_in && !caps.audio_in);
+        assert!(caps.dynamically_loaded_tools);
+        let caps = resolve_media_capability(
+            &[PROVIDER_TOOL_SEARCH_CAPABILITY.to_string()],
+            "some-model",
+        );
         assert!(caps.dynamically_loaded_tools);
     }
 

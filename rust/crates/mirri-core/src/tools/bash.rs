@@ -278,7 +278,7 @@ impl Tool for BashTool {
          shell file access is not the supported path:\n\
          - `cat` / `head` / `tail` on a known file -> `Read`\n\
          - `sed -n 'A,Bp'` to view lines A..B of a known file -> `Read` with \
-         'line_offset': A, 'n_lines': B-A+1\n\
+         'reads': [{ 'path': <file>, 'from_line': A, 'max_lines': B-A+1 }]\n\
          - `grep` / `rg` to search file contents -> `Grep` (add context lines \
          with -A/-B/-C there instead of piping)\n\
          - `find` / recursive `ls` to locate files by name pattern -> `Glob`\n\
@@ -2300,6 +2300,7 @@ mod tests {
                     cancel: CancelToken::new(),
                     progress: crate::tool::ToolProgressHandle::default(),
                     turn_origin: Default::default(),
+                    turn_scope: None,
                 })
                 .await
             }
@@ -2360,8 +2361,20 @@ mod tests {
             "the line-range idiom must be named verbatim: {description}"
         );
         assert!(
-            description.contains("'line_offset': A, 'n_lines': B-A+1"),
-            "the replacement must carry the exact parameter shape: {description}"
+            description.contains("'reads':"),
+            "the replacement must teach the reads array: {description}"
+        );
+        assert!(
+            description.contains("'from_line': A"),
+            "the replacement must name from_line: {description}"
+        );
+        assert!(
+            description.contains("'max_lines': B-A+1"),
+            "the replacement must name max_lines: {description}"
+        );
+        assert!(
+            !description.contains("'line_offset': A, 'n_lines': B-A+1"),
+            "must not teach deprecated top-level names: {description}"
         );
         // The remaining read/edit/search idioms must each name their tool.
         for needle in [

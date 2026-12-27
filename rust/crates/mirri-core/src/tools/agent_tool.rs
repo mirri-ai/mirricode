@@ -1095,6 +1095,7 @@ mod tests {
                     cancel: CancelToken::new(),
                     progress: crate::tool::ToolProgressHandle::default(),
                     turn_origin: Default::default(),
+                    turn_scope: None,
                 };
                 execute(ctx).await
             }
@@ -2474,6 +2475,7 @@ mod tests {
             cancel: CancelToken::new(),
             progress,
             turn_origin: Default::default(),
+            turn_scope: None,
         };
         let result = execute(ctx).await;
         assert!(!result.is_error, "the run itself must succeed");
@@ -2537,6 +2539,7 @@ mod tests {
             cancel: CancelToken::new(),
             progress,
             turn_origin: Default::default(),
+            turn_scope: None,
         };
         let result = execute(ctx).await;
         assert!(!result.is_error, "the run itself must succeed");

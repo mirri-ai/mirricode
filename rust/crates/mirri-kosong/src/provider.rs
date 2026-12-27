@@ -161,6 +161,31 @@ pub enum StreamEvent {
         call_id: Option<String>,
         tool_name: Option<String>,
     },
+
+    /// A thinking block's replay credential, captured when the block
+    /// closes (signature / encrypted content / thought signature / redacted
+    /// data — thinking-replay architecture §3). Dispatchers emit it BEFORE
+    /// the block's ThinkBlockEnd so the pump forwards credential-then-part.
+    ThinkCredential {
+        kind: ThinkCredentialWireKind,
+        source_model: String,
+    },
+
+    /// A thinking block boundary (thinking/redacted block closed). The pump
+    /// flushes its think buffer as one ThinkPart per BlockEnd — consecutive
+    /// thinking blocks must not merge (ADR-006).
+    ThinkBlockEnd,
+}
+
+/// The kosong-side credential payload shapes (transport layer — no
+/// mirri-core dependency). The pump (mirri-embedded) converts these into
+/// core's `ThinkCredentials`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ThinkCredentialWireKind {
+    Signature(String),
+    EncryptedContent(String),
+    RedactedData(String),
+    ThoughtSignature(String),
 }
 
 /// A streaming chat provider sends a chat request and returns a concrete

@@ -6,7 +6,7 @@ use bytes::Bytes;
 use serde_json::Value;
 use tokio_stream::Stream;
 
-use crate::provider::StreamEvent;
+use crate::provider::{StreamEvent, ThinkCredentialWireKind};
 
 /// A boxed, pinned byte-stream from a `reqwest::Response`.
 ///
@@ -272,7 +272,7 @@ impl SseStream {
 /// `ToolCall` on `content_block_stop`.
 #[derive(Default)]
 struct ContentBlockState {
-    /// Either `"text"`, `"tool_use"`, or `"thinking"`.
+    /// Either `"text"`, `"tool_use"`, `"thinking"`, or `"redacted_thinking"`.
     block_type: String,
     /// Tool name, populated only for `tool_use` blocks.
     tool_name: String,
@@ -280,6 +280,10 @@ struct ContentBlockState {
     call_id: String,
     /// Concatenated `partial_json` fragments for the tool's arguments.
     accumulated_json: String,
+    /// Replay credential of a thinking block: the concatenated
+    /// `signature_delta` fragments, or a `redacted_thinking` block's opaque
+    /// `data` payload. Emitted as a `ThinkCredential` when the block closes.
+    signature: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -295,6 +299,9 @@ struct ContentBlockState {
 pub struct AnthropicDispatcher {
     /// Active content blocks, keyed by Anthropic's `index` field.
     content_blocks: HashMap<u64, ContentBlockState>,
+    /// The model serving the request, from `message_start`. Stamped onto the
+    /// replay credentials emitted when thinking blocks close.
+    model: String,
 }
 
 impl SseDispatcher for AnthropicDispatcher {
@@ -319,6 +326,7 @@ impl AnthropicDispatcher {
                     .and_then(|m| m.as_str())
                     .unwrap_or("")
                     .to_string();
+                self.model = model.clone();
                 let usage = json.get("message").and_then(|m| m.get("usage"));
                 let input_tokens = usage
                     .and_then(|u| u.get("input_tokens"))
@@ -372,9 +380,18 @@ impl AnthropicDispatcher {
                         .unwrap_or("")
                         .to_string();
                 }
-                // For "text" and "thinking" blocks, we record the state but
-                // do not need any special initialization here — deltas are
-                // emitted directly and no accumulation is required.
+                if block_type == "redacted_thinking" {
+                    // A redacted block carries no text: its opaque `data`
+                    // payload *is* the replay credential.
+                    state.signature = block
+                        .get("data")
+                        .and_then(|d| d.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                }
+                // "text" and "thinking" blocks only need their state
+                // recorded — deltas are emitted directly and no
+                // accumulation is required for them.
                 self.content_blocks.insert(index, state);
                 Vec::new()
             }
@@ -410,15 +427,27 @@ impl AnthropicDispatcher {
                         }
                         Vec::new()
                     }
+                    "signature_delta" => {
+                        // Accumulate the thinking block's replay signature;
+                        // the credential is emitted on content_block_stop so
+                        // it lands right before the block boundary.
+                        if let Some(state) = self.content_blocks.get_mut(&index)
+                            && let Some(signature) =
+                                delta.get("signature").and_then(|s| s.as_str())
+                        {
+                            state.signature.push_str(signature);
+                        }
+                        Vec::new()
+                    }
                     _ => Vec::new(),
                 }
             }
             "content_block_stop" => {
                 let index = json.get("index").and_then(|i| i.as_u64()).unwrap_or(0);
-                if let Some(state) = self.content_blocks.remove(&index)
-                    && state.block_type == "tool_use"
-                    && !state.tool_name.is_empty()
-                {
+                let Some(state) = self.content_blocks.remove(&index) else {
+                    return Vec::new();
+                };
+                if state.block_type == "tool_use" && !state.tool_name.is_empty() {
                     let args: Value = serde_json::from_str::<Value>(&state.accumulated_json)
                         .ok()
                         .filter(|v| v.is_object())
@@ -432,7 +461,32 @@ impl AnthropicDispatcher {
                         call_id: state.call_id,
                     }];
                 }
-                Vec::new()
+                // Thinking blocks close with their credential (if any)
+                // followed by the block boundary. The boundary is
+                // unconditional — even an unsigned block must end its block
+                // so the pump does not merge it with a following one
+                // (thinking-replay ADR-006). Text blocks are not thinking
+                // blocks and emit nothing here.
+                let kind = match state.block_type.as_str() {
+                    "thinking" if !state.signature.is_empty() => {
+                        Some(ThinkCredentialWireKind::Signature(state.signature))
+                    }
+                    "redacted_thinking" if !state.signature.is_empty() => {
+                        Some(ThinkCredentialWireKind::RedactedData(state.signature))
+                    }
+                    "thinking" | "redacted_thinking" => None,
+                    _ => return Vec::new(),
+                };
+                match kind {
+                    Some(kind) => vec![
+                        StreamEvent::ThinkCredential {
+                            kind,
+                            source_model: self.model.clone(),
+                        },
+                        StreamEvent::ThinkBlockEnd,
+                    ],
+                    None => vec![StreamEvent::ThinkBlockEnd],
+                }
             }
             "message_delta" => {
                 let stop_reason = json

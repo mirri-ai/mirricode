@@ -186,8 +186,8 @@ pub use llm_recorder::{LLM_RECORD_ENV, LLM_RECORD_FILE_NAME, LlmRecord, LlmRecor
 pub use loop_engine::{
     ChatResult, LiveEvent, LiveEventCallback, MessageBuilders, RecordStepUsageFn, RunTurnConfig,
     StepResult, StepRetryConfig, StepRetryDecision, StepRetryService, StepRetrySnapshot,
-    StepRetryState, StepStopReason, TurnResult, TurnStepDeps, TurnStopReason, WireOpRecorder,
-    chat_with_retry, execute_loop_step, is_retryable_error, run_turn,
+    StepRetryState, StepStopReason, ToolsSnapshotLog, TurnResult, TurnStepDeps, TurnStopReason,
+    WireOpRecorder, chat_with_retry, execute_loop_step, is_retryable_error, run_turn,
 };
 pub use media_ingest::ingest_prompt_media;
 pub use media_placeholder::{
@@ -277,7 +277,7 @@ pub use tool::*;
 pub use tool_policy::{AgentToolPolicyService, ToolActivationPolicy, ToolSource};
 pub use tool_registry::{
     BlockedToolCall, CANCELLED_BY_USER_STOP_NOTE, CancellationClass, DispatchedToolCall,
-    ExecutionOrigin, McpToolEntry, PendingToolTask, PreflightResult, PrepareResult,
+    ExecutionOrigin, LoadableState, McpToolEntry, OffTableReason, PendingToolTask, PreflightResult, PrepareResult,
     PreparedToolCall, RejectedToolCall, SyntheticToolCall, ToolManager, ValidatedToolCall,
     cancellation_class_for, execute_tool_batch, midflight_confession, not_started_confession,
     preflight_tool_call, prepare_tool_call, run_tool_batch, schedule_and_execute,
@@ -286,7 +286,7 @@ pub use tool_result_truncation::{
     MAX_BYTES as TRUNCATION_MAX_BYTES, PREVIEW_CHARS as TRUNCATION_PREVIEW_CHARS,
     ToolResultTruncator,
 };
-pub use tool_select::{DisclosureState, ToolSelectConfig, ToolSelectService};
+pub use tool_select::ToolSelectService;
 pub use tools::{
     BashTool, BuiltinToolServices, EditTool, GlobTool, GrepTool, ReadTool, TaskListTool,
     TaskOutputTool, TaskStopTool, TodoListTool, WorkspacePathError, WriteTool,

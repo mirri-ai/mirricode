@@ -420,6 +420,7 @@ mod tests {
             cancel: crate::cancel::CancelToken::default(),
             progress: crate::tool::ToolProgressHandle::default(),
             turn_origin: Default::default(),
+            turn_scope: None,
         };
         futures::executor::block_on(execute(ctx))
     }
@@ -454,6 +455,7 @@ mod tests {
             cancel: crate::cancel::CancelToken::default(),
             progress: crate::tool::ToolProgressHandle::default(),
             turn_origin: Default::default(),
+            turn_scope: None,
         };
         execute(ctx).await
     }
@@ -882,6 +884,7 @@ mod tests {
             cancel,
             progress: crate::tool::ToolProgressHandle::default(),
             turn_origin: Default::default(),
+            turn_scope: None,
         };
 
         // When the wait runs (30s timeout — the cancel at 150ms must win)

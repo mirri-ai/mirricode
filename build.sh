@@ -1,15 +1,14 @@
 #!/bin/bash
-# Mirri Code v3 Quality Gate (Rust core + web + desktop)
+# Mirri Code v3 — local full compile & test gate (no desktop packaging)
 #
 # Local counterpart to the CI workflow: it runs the same check surface as
-# `.github/workflows/ci.yml` where that surface applies locally, then builds
-# and packages the v3 stack:
+# `.github/workflows/ci.yml` where that surface applies locally. It does
+# **not** produce a desktop installer or install `mirri` into ~/.mirri-code;
+# for a clean ship build use `./package-desktop.sh` (after this passes).
 #
 #   static gates (pnpm gate, oxlint, root script tests, version check,
 #                 cargo-deny, typecheck) → rust core tests + clippy → web
-#   vitest incl. real-engine e2e → desktop vitest → rust core (mirri-cli, web
-#   SPA embedded via rust-embed) → Electron desktop (backend staging +
-#   electron-builder DMG)
+#   vitest incl. real-engine e2e → desktop vitest
 #
 # Three intentional differences from CI:
 #   - `pnpm install` runs without `--frozen-lockfile` so a local dependency
@@ -45,7 +44,7 @@ done
 
 echo "=========================================="
 echo "  Mirri Code v3 Quality Gate"
-echo "  (rust core + web + desktop)"
+echo "  (compile + test — no packaging)"
 echo "=========================================="
 echo ""
 
@@ -53,9 +52,7 @@ echo ""
 echo "=== Step 0: Clean build artifacts ==="
 rm -rf apps/mirri-web/dist
 rm -rf apps/mirri-desktop/dist
-rm -rf apps/mirri-desktop/dist-app
-rm -rf apps/mirri-desktop/out
-echo "✓ Cleaned dist directories (rust/target kept for incremental builds)"
+echo "✓ Cleaned frontend build outputs (rust/target kept for incremental dev/test)"
 echo ""
 
 # Step 1: Install dependencies
@@ -139,39 +136,9 @@ else
   echo ""
 fi
 
-# Step 9: Build the rust backend with the SPA embedded
-# (builds the web SPA → stages it into the rust-embed source dir →
-#  cargo build --profile dist --locked -p mirri-cli → stages the binary into
-#  apps/mirri-desktop/build/backend/<platform>-<arch>/)
-echo "=== Step 9: Build rust backend (SPA embedded) ==="
-pnpm -C apps/mirri-desktop run build:backend
-echo ""
-echo "Backend binary: apps/mirri-desktop/build/backend/$(node -e "process.stdout.write(process.platform + '-' + process.arch)")/mirri"
-echo ""
-
-# Step 10: Build the desktop DMG (electron-builder)
-# Produces an unsigned .dmg/.zip (and installers for the current platform) in
-# apps/mirri-desktop/dist-app/. before-pack.cjs stages the backend binary from
-# Step 9 into the app's resources.
-echo "=== Step 10: Build desktop installer ==="
-pnpm --filter @mirri-ai/mirri-desktop run dist
-echo ""
-echo "Desktop artifacts: apps/mirri-desktop/dist-app/"
-echo ""
-
-# Step 11: Install the all-in-one CLI binary (serve / web / print / acp)
-# into the user's Mirri bin directory, mirroring the packaged CLI layout.
-# --skip-build reuses the `target/dist` binary Step 9 already produced; the
-# script owns the install details this block used to duplicate — honoring
-# MIRRICODE_HOME, backing up the previous binary, ad-hoc re-signing on macOS
-# (a stale `com.apple.provenance` xattr gets the new binary killed at exec),
-# and smoke-testing `mirri --version`.
-echo "=== Step 11: Install CLI binary into <MIRRICODE_HOME|~/.mirri-code>/bin ==="
-./rust/scripts/replace-local-cli.sh --skip-build
-echo ""
-
 echo "=========================================="
 echo "  All steps passed! ✅"
+echo "  Package desktop: ./package-desktop.sh"
 if [ "$DENY_SKIPPED" -eq 1 ]; then
   echo "  NOTE: cargo-deny gate was SKIPPED (binary not installed)"
 fi

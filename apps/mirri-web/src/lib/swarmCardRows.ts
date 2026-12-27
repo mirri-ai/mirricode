@@ -228,7 +228,13 @@ export function buildMemberTimeline(
     : memoized(TIMELINE_BY_SEGMENTS, segments ?? [], elements, headTruncated);
 }
 
-export function swarmMemberActivity(member: SwarmMember, awaitingLabel = ''): string {
+export function swarmMemberActivity(
+  // Narrowed to the fields the rule reads: a caller that only has those (the
+  // dock's member rows, ADR-015 ④) passes exactly what it has instead of
+  // fabricating the rest of `SwarmMember` to satisfy the type.
+  member: Pick<SwarmMember, 'phase' | 'text' | 'outputLines' | 'summary' | 'suspendedReason'>,
+  awaitingLabel = '',
+): string {
   // 事件驱动的 awaiting（ADR-008 ①，结构化 approval/question 挂起）：等待
   // 用户决策的活动行固定为等待文案；backoff（限流退避）不是等用户，活动行
   // 回落到原因/进度。

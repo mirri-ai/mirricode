@@ -9,7 +9,9 @@
 use std::sync::Arc;
 
 use mirri_core::error::EngineResult;
-use mirri_core::llm::{Llm, LlmChatParams, LlmEventStream, ModelCapability, ProviderErrorInfo};
+use mirri_core::llm::{
+    Llm, LlmChatParams, LlmEventStream, ModelCapability, ProviderErrorInfo, ToolChoice,
+};
 use mirri_core::message::{ContentPart, Message, Role, ToolCall};
 use mirri_core::profile::ThinkingEffort;
 use mirri_core::thinking_dialect::{ThinkingDialect, ThinkingIntent};
@@ -39,6 +41,12 @@ pub struct OpenAILlm {
     /// dialects that do accept video references (Kimi's `ms://` files-API
     /// references) enable the emission.
     emit_video_url_parts: bool,
+    /// Dialect flag: replay an assistant turn's `ContentPart::Think` text as
+    /// the `reasoning_content` field of its message entry (thinking-replay
+    /// B.4). Off by default — the base OpenAI Chat Completions API has no
+    /// such input field and rejects unknown assistant fields; dialects with
+    /// preserved thinking (Kimi) enable the replay.
+    reasoning_content_on_assistant: bool,
     /// The originating config provider id (O-5, ADR-009) — the attribution
     /// a surfaced auth failure carries so credential-status reporting can
     /// name the provider. `None` marks an unattributed adapter (direct
@@ -95,6 +103,7 @@ impl OpenAILlm {
                 dynamically_loaded_tools: false,
             },
             emit_video_url_parts: false,
+            reasoning_content_on_assistant: false,
             provider_id: None,
             thinking_intent: None,
         }
@@ -117,6 +126,10 @@ impl OpenAILlm {
     /// (multimodal spec US3.1: catalog resolution merges into the intrinsic
     /// set (OR); unresolved capabilities default to unsupported, ADR-003
     /// revision).
+    ///
+    /// `dynamically_loaded_tools` is deliberately **not** merged: the Chat
+    /// Completions line has no native deferred-tool anchor, so the engine
+    /// must not project deferred tools onto it (ADR-10 §7).
     pub fn with_media_capability(mut self, resolved: ModelCapability) -> Self {
         self.capability.image_in |= resolved.image_in;
         self.capability.video_in |= resolved.video_in;
@@ -133,6 +146,14 @@ impl OpenAILlm {
     pub(crate) fn with_video_url_parts(mut self) -> Self {
         self.emit_video_url_parts = true;
         self.capability.video_in = true;
+        self
+    }
+
+    /// Enable preserved-thinking replay for dialects whose endpoint accepts
+    /// an assistant message's `reasoning_content` (Kimi): the assistant
+    /// turn's `ContentPart::Think` text is re-sent beside its answer.
+    pub(crate) fn with_reasoning_content_on_assistant(mut self) -> Self {
+        self.reasoning_content_on_assistant = true;
         self
     }
 
@@ -154,6 +175,20 @@ impl OpenAILlm {
         let tools = convert_tools_to_openai(&params.tools);
         if !tools.is_empty() {
             request.insert("tools".to_string(), Value::Array(tools));
+        }
+
+        // Tool-selection constraint (ADR-10-R3): the engine forces one call
+        // on a disclosure session's opening request, so the model retrieves
+        // the tools it cannot yet see. `None` omits the field entirely — the
+        // provider default, and the shape every other request keeps.
+        match params.tool_choice {
+            Some(ToolChoice::Auto) => {
+                request.insert("tool_choice".to_string(), json!("auto"));
+            }
+            Some(ToolChoice::Required) => {
+                request.insert("tool_choice".to_string(), json!("required"));
+            }
+            None => {}
         }
 
         request.insert("stream".to_string(), Value::Bool(true));
@@ -288,7 +323,9 @@ impl OpenAILlm {
     /// - `User` messages become a plain string when they carry a single text
     ///   part, or a content-block array otherwise.
     /// - `Assistant` messages carry `content` (joined text) and, when
-    ///   present, `tool_calls` in OpenAI shape.
+    ///   present, `tool_calls` in OpenAI shape. Dialects that replay
+    ///   preserved thinking also carry the turn's thinking text as
+    ///   `reasoning_content` ([`Self::with_reasoning_content_on_assistant`]).
     /// - `Tool` messages (and `tool_call_id`-carrying `User` messages)
     ///   become `{ role: "tool", content, tool_call_id }`.
     /// - `partial` messages (interrupted mid-stream) are dropped — their
@@ -337,6 +374,22 @@ impl OpenAILlm {
                     let mut entry = Map::new();
                     entry.insert("role".to_string(), Value::String("assistant".to_string()));
                     entry.insert("content".to_string(), Value::String(text));
+                    if self.reasoning_content_on_assistant {
+                        // The turn's thinking text rides `reasoning_content`
+                        // — its own field, never folded into `content`. No
+                        // thinking in the history means no field at all.
+                        let reasoning: String = message
+                            .content
+                            .iter()
+                            .filter_map(|part| match part {
+                                ContentPart::Think { text, .. } => Some(text.as_str()),
+                                _ => None,
+                            })
+                            .collect();
+                        if !reasoning.is_empty() {
+                            entry.insert("reasoning_content".to_string(), Value::String(reasoning));
+                        }
+                    }
                     if !message.tool_calls.is_empty() {
                         entry.insert(
                             "tool_calls".to_string(),
@@ -399,6 +452,7 @@ impl Llm for OpenAILlm {
         Ok(spawn_provider_chat(
             Arc::clone(&self.provider),
             request,
+            self.model.clone(),
             params.cancel,
         ))
     }
@@ -522,6 +576,16 @@ fn openai_user_message(message: &Message, emit_video_url_parts: bool) -> Value {
 
 /// Translate [`ToolDefinition`]s into OpenAI function-tool entries, skipping
 /// deferred (progressive-disclosure) tools.
+///
+/// The fallback (append-only) injection tier: loaded tools ride the top-level
+/// `tools` array beside the stable core, so this layer must **not** order the
+/// table itself — it emits the engine's order verbatim. That order is the
+/// registry's table contract (`ToolManager::recompute_table`, batch 1 Task 2):
+/// stable core sorted once + loaded MCP tools appended in load order, never
+/// re-sorted, so a load only extends the tail and the provider's cached prompt
+/// prefix stays valid. Announcing the directory and contract invisibility both
+/// run unchanged on the fallback tier — they are engine-layer and orthogonal to
+/// this dispatch choice (ADR-10 §7).
 fn convert_tools_to_openai(tools: &[ToolDefinition]) -> Vec<Value> {
     tools
         .iter()
@@ -547,7 +611,7 @@ mod tests {
     use futures::StreamExt;
     use mirri_core::LlmEvent;
     use mirri_core::cancel::CancelToken;
-    use mirri_core::llm::{LlmChatParams, ProviderErrorInfo};
+    use mirri_core::llm::{ChatInjectionStyle, LlmChatParams, ProviderErrorInfo, ToolChoice};
     use mirri_core::loop_engine::{LiveEvent, LiveEventCallback, chat_with_retry};
     use mirri_core::message::{ImageUrlData, ToolCallFunction};
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::*};
@@ -561,7 +625,56 @@ mod tests {
             cancel: CancelToken::new(),
             request_log_fields: None,
             cache_root_id: None,
+            tool_choice: None,
         }
+    }
+
+    // -- tool_choice (first-turn forced retrieval, ADR-10-R3) --------------
+
+    fn request_with_tool_choice(tool_choice: Option<ToolChoice>) -> serde_json::Value {
+        let llm = OpenAILlm::new(
+            "test-api-key",
+            "https://api.example.test/v1",
+            "gpt-4o-test",
+            "You are a test assistant.",
+            None,
+        );
+        let mut params = chat_params_with(vec![Message::user("hi")], Vec::new());
+        params.tool_choice = tool_choice;
+        llm.build_request(&params).expect("request builds")
+    }
+
+    #[test]
+    fn should_serialize_the_required_tool_choice_as_the_string_required() {
+        // Given params forcing a tool call
+        // When the request is built
+        let request = request_with_tool_choice(Some(ToolChoice::Required));
+
+        // Then the official Chat Completions field carries the string form
+        assert_eq!(request["tool_choice"], "required", "got: {request}");
+    }
+
+    #[test]
+    fn should_serialize_the_auto_tool_choice_as_the_string_auto() {
+        // Given params letting the model decide
+        // When the request is built
+        let request = request_with_tool_choice(Some(ToolChoice::Auto));
+
+        // Then the official Chat Completions field carries the string form
+        assert_eq!(request["tool_choice"], "auto", "got: {request}");
+    }
+
+    #[test]
+    fn should_omit_the_tool_choice_field_when_none_is_requested() {
+        // Given params with no tool-choice preference (the provider default)
+        // When the request is built
+        let request = request_with_tool_choice(None);
+
+        // Then the field is absent rather than sent as a default value
+        assert!(
+            request.get("tool_choice").is_none(),
+            "an unset tool_choice must be omitted, got: {request}"
+        );
     }
 
     fn test_llm() -> OpenAILlm {
@@ -572,6 +685,83 @@ mod tests {
             "You are a test assistant.",
             None,
         )
+    }
+
+    #[test]
+    fn should_report_append_only_injection_when_the_base_openai_adapter_is_built() {
+        // Given the shared OpenAI base adapter (it also serves DeepSeek/GLM,
+        // so it cannot claim any vendor's transport anchor)
+        let llm = test_llm();
+
+        // When the adapter self-reports how loaded tool definitions ride its
+        // chat requests
+        let style = llm.chat_injection_style();
+
+        // Then it stays on the append-only fallback — the Kimi trailing-system
+        // anchor is declared by the Kimi adapter, not inherited from this base
+        assert_eq!(style, ChatInjectionStyle::AppendOnly);
+    }
+
+    fn tool(name: &str, deferred: bool) -> ToolDefinition {
+        ToolDefinition {
+            name: name.to_string(),
+            description: format!("{name} tool"),
+            parameters: json!({"type": "object", "properties": {}}),
+            deferred,
+        }
+    }
+
+    #[test]
+    fn should_extend_only_the_tail_of_the_wire_tools_when_a_tool_is_loaded() {
+        // Given two registry tables in the load progression the engine
+        // produces: v1 = stable core (A, B) ++ one loaded tool, and v2 = the
+        // same table after one more load, which may only append
+        // (`ToolManager::recompute_table`: the core is sorted once, loaded
+        // tools follow in load order, and no load re-sorts the table).
+        // The appended names sort BEFORE the core on purpose: a
+        // serialization layer that sorted the table would move them up and
+        // break the prefix assertion below, so this fixture discriminates.
+        let v1 = vec![
+            tool("core_a", false),
+            tool("core_b", false),
+            tool("aaa_loaded", false),
+        ];
+        let v2 = vec![
+            tool("core_a", false),
+            tool("core_b", false),
+            tool("aaa_loaded", false),
+            tool("bbb_loaded", false),
+        ];
+        let llm = test_llm();
+
+        // When both tables are built into chat requests through the shared
+        // fallback path (the top-level `tools` array is that tier's whole
+        // injection)
+        let request_v1 = llm
+            .build_base_request(&chat_params_with(vec![Message::user("hi")], v1))
+            .expect("v1 request builds");
+        let request_v2 = llm
+            .build_base_request(&chat_params_with(vec![Message::user("hi")], v2))
+            .expect("v2 request builds");
+
+        // Then v1's tools array is byte-for-byte a prefix of v2's: the
+        // serialization layer introduces no ordering of its own, so the
+        // append-only table shows up as an append-only request and the
+        // provider's cached prefix survives the load. Announcing the directory
+        // and contract invisibility are engine-layer and unaffected by this
+        // tier.
+        let tools_v1 = request_v1["tools"].as_array().expect("v1 tools array");
+        let tools_v2 = request_v2["tools"].as_array().expect("v2 tools array");
+        assert_eq!(
+            tools_v2.get(..tools_v1.len()),
+            Some(tools_v1.as_slice()),
+            "a load must only extend the tools array, got v1={tools_v1:?} v2={tools_v2:?}"
+        );
+
+        // And the new tool lands last, as the fourth entry
+        assert_eq!(tools_v1.len(), 3);
+        assert_eq!(tools_v2.len(), 4);
+        assert_eq!(tools_v2[3]["function"]["name"], "bbb_loaded");
     }
 
     #[test]
@@ -706,6 +896,46 @@ mod tests {
         assert_eq!(
             tools[0]["function"]["parameters"],
             json!({"type": "object"})
+        );
+    }
+
+    #[test]
+    fn should_omit_reasoning_content_from_assistant_messages_when_the_dialect_flag_is_off() {
+        // Given the shared OpenAI adapter (no preserved-thinking dialect flag)
+        // and an assistant turn that carries thinking
+        let llm = test_llm();
+        let params = chat_params_with(
+            vec![
+                Message::user("why?"),
+                Message {
+                    role: Role::Assistant,
+                    name: None,
+                    content: vec![
+                        ContentPart::Think {
+                            text: "thought".to_string(),
+                            credentials: None,
+                        },
+                        ContentPart::Text {
+                            text: "answer".to_string(),
+                        },
+                    ],
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                    partial: false,
+                },
+            ],
+            Vec::new(),
+        );
+
+        // When the request is built
+        let request = llm.build_request(&params).expect("request builds");
+
+        // Then the assistant entry is the plain OpenAI shape — the base API
+        // has no reasoning_content input field
+        assert_eq!(
+            request["messages"][2],
+            json!({ "role": "assistant", "content": "answer" }),
+            "got: {request}"
         );
     }
 
@@ -1016,6 +1246,10 @@ mod tests {
             }
             LlmEvent::TextPart { text } => format!("text_part:{text}"),
             LlmEvent::ThinkPart { text } => format!("think_part:{text}"),
+            LlmEvent::ThinkCredential { credentials } => format!(
+                "think_credential:{}:{:?}",
+                credentials.source_model, credentials.kind
+            ),
             LlmEvent::Usage {
                 input_tokens,
                 output_tokens,
@@ -1306,6 +1540,7 @@ data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
                 cancel: CancelToken::new(),
                 request_log_fields: None,
                 cache_root_id: None,
+                tool_choice: None,
             },
             3,
             Some(&callback),
@@ -1343,6 +1578,7 @@ data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
                 cancel: CancelToken::new(),
                 request_log_fields: None,
                 cache_root_id: None,
+                tool_choice: None,
             },
             2,
             Some(&callback),
@@ -1512,5 +1748,22 @@ data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
         // Then no thinking field is emitted, the historical wire
         assert!(request.get("thinking").is_none());
         assert!(request.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn should_keep_dynamically_loaded_tools_false_when_catalog_declares_it() {
+        // Given the Chat Completions adapter and a catalog-resolved
+        // capability declaring the native deferred tool tier
+        let llm = OpenAILlm::new("k", "https://example.test/v1", "gpt", "", None);
+
+        // When the resolved capability is merged in
+        let llm = llm.with_media_capability(ModelCapability {
+            dynamically_loaded_tools: true,
+            ..Default::default()
+        });
+
+        // Then the bit stays dropped: this line has no native deferred-tool
+        // anchor, so the engine must not project deferred tools onto it
+        assert!(!llm.capability().dynamically_loaded_tools);
     }
 }

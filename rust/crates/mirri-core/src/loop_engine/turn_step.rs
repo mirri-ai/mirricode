@@ -19,9 +19,10 @@ use crate::cancel::CancelToken;
 use crate::context_memory::{ContextMemory, LoopEvent};
 use crate::error::{EngineError, EngineResult};
 use crate::hooks::{AfterStepContext, BeforeStepContext, LoopHooks};
-use crate::llm::{Llm, LlmChatParams};
+use crate::llm::{ChatInjectionStyle, Llm, LlmChatParams, ToolChoice};
 use crate::loop_engine::events::{LiveEvent, LiveEventCallback};
 use crate::loop_engine::retry::{ChatResult, chat_with_retry};
+use crate::loop_engine::run_turn::ToolsSnapshotLog;
 use crate::loop_engine::tool_call_batch::{
     ToolCallIdRegistry, derive_step_stop_reason, execute_tool_calls, record_unexecuted_tool_calls,
 };
@@ -44,6 +45,11 @@ pub struct TurnStepDeps<'a> {
     pub hooks: &'a dyn LoopHooks,
     /// The tool registry.
     pub tools: &'a ToolManager,
+    /// The registry the TURN runs on, when it is not the agent-wide one
+    /// (see `RunTurnInputs::turn_registry`): handed to the batch so a
+    /// turn-scoped tool (`select_tools`) writes the view this turn resolves
+    /// against.
+    pub turn_registry: Option<crate::turn_flow::TurnToolHandles>,
     /// Argument validators (mutated — caches validators per tool).
     pub validators: &'a mut ValidatorCache,
     /// The canonical context memory (shared via `Arc<Mutex<>>` — records events).
@@ -102,6 +108,17 @@ pub struct TurnStepDeps<'a> {
     /// reaches preflight (and everything downstream — live events, memory,
     /// the wire log — keys on the normalized id). Owned by `run_turn`.
     pub seen_tool_call_ids: &'a mut ToolCallIdRegistry,
+    /// The turn's tool-table snapshot cache (US6.6 第 2 条). After the step
+    /// assembles its request, a table that differs from the previous step's
+    /// is published as the `llm.tools_snapshot` wire op. Owned by `run_turn`
+    /// so the cache spans every step (and every step-level retry) of a turn.
+    pub tools_snapshot: &'a mut ToolsSnapshotLog,
+    /// Whether this turn is the session's first — the right-hand side of the
+    /// first-turn tool-choice gate. Owned by the turn flow, which counts the
+    /// turns it has run.
+    pub first_turn: bool,
+    /// Optional usage sink for tool-context byte proxy (US6.6).
+    pub usage_sink: Option<std::sync::Arc<std::sync::Mutex<crate::usage::AgentUsageService>>>,
 }
 
 /// The model-visible interrupted anchor appended to a partially-delivered
@@ -145,14 +162,15 @@ fn is_structure_error(msg: &str) -> bool {
             || msg.contains("alternating"))
 }
 
-/// Build `LlmChatParams` from messages, tools, cancel token, and the fork
+/// Build `LlmChatParams` from messages, tools, cancel token, the fork
 /// chain's cache root id (the provider prompt-cache routing key — `None`
-/// omits the provider's cache-routing field).
+/// omits the provider's cache-routing field), and the request's tool choice.
 fn build_chat_params(
     messages: Vec<crate::message::Message>,
     tools: &[crate::tool::ToolDefinition],
     cancel: &CancelToken,
     cache_root_id: Option<&str>,
+    tool_choice: Option<ToolChoice>,
 ) -> LlmChatParams {
     LlmChatParams {
         messages,
@@ -160,7 +178,38 @@ fn build_chat_params(
         cancel: cancel.clone(),
         request_log_fields: None,
         cache_root_id: cache_root_id.map(|s| s.to_string()),
+        tool_choice,
     }
+}
+
+/// The tool choice a step's request carries (ADR-10-R3).
+///
+/// A `TrailingSystem` transport (Kimi) can only be handed a tool that was
+/// loaded through `select_tools`, so a disclosure session whose table offers
+/// that entry point opens with one forced call: the model retrieves the tools
+/// it cannot yet see before it does anything else. Every other combination
+/// leaves the provider default — including the later steps and turns, whose
+/// unchanged requests are what the prefix cache is keyed on.
+///
+/// `has_disclosure_entry` is the table anchor, not a directory count: the
+/// entry point (`select_tools` or the unified façade's `GetDynamicTools`) is
+/// in the table exactly when something can be retrieved through it (the
+/// registry pins it only while MCP tools exist / loadable tools exist), so a
+/// session whose MCP servers are all resident may have nothing to retrieve
+/// and must not be forced to fake a call against tools it can already see.
+fn first_turn_tool_choice(
+    style: ChatInjectionStyle,
+    disclosure_enabled: bool,
+    has_disclosure_entry: bool,
+    first_turn: bool,
+    step: usize,
+) -> Option<ToolChoice> {
+    let forced = style == ChatInjectionStyle::TrailingSystem
+        && disclosure_enabled
+        && has_disclosure_entry
+        && first_turn
+        && step == 0;
+    forced.then_some(ToolChoice::Required)
 }
 
 /// Select the message builder based on sticky media flags.
@@ -227,6 +276,10 @@ pub async fn execute_loop_step(deps: TurnStepDeps<'_>) -> EngineResult<StepResul
         cache_root_id,
         wait_registry,
         seen_tool_call_ids,
+        tools_snapshot,
+        turn_registry,
+        first_turn,
+        usage_sink,
     } = deps;
 
     // The model this step's usage is attributed to: the alias (M1) the
@@ -255,7 +308,8 @@ pub async fn execute_loop_step(deps: TurnStepDeps<'_>) -> EngineResult<StepResul
     cancel.check()?;
 
     // --- 3. Resolve tools ---
-    let mut step_tools = tools.loop_tools();
+    let native_projection = llm.capability().dynamically_loaded_tools;
+    let mut step_tools = tools.projected_tools(native_projection);
     // Multimodal spec US4.3 (ADR-003 revision: undefined is unsupported):
     // a model that does not declare image or video input is not offered
     // the media-reading tool (it would only set up a doomed call), mirroring
@@ -310,7 +364,49 @@ pub async fn execute_loop_step(deps: TurnStepDeps<'_>) -> EngineResult<StepResul
     record_loop_event_wire(wire_recorder, &step_begin).await;
 
     // --- 8. Build LlmChatParams ---
-    let params = build_chat_params(messages, &step_tools, cancel, cache_root_id.as_deref());
+    // The tool choice is decided here, per step: only a TrailingSystem
+    // transport's opening request of the session's first turn forces a
+    // tool call (see [`first_turn_tool_choice`]). The anchor is the table
+    // actually sent: a forced call is only meaningful when `select_tools`
+    // rides it, which is exactly when something is still retrievable.
+    let has_disclosure_entry = step_tools.iter().any(|tool| {
+        tool.name == crate::tool_registry::SELECT_TOOLS_NAME
+            || tool.name == crate::tool_registry::GET_DYNAMIC_TOOLS_NAME
+    });
+    let tool_choice = first_turn_tool_choice(
+        llm.chat_injection_style(),
+        tools.disclosure_enabled(),
+        has_disclosure_entry,
+        first_turn,
+        step.saturating_sub(1) as usize,
+    );
+    let params = build_chat_params(
+        messages,
+        &step_tools,
+        cancel,
+        cache_root_id.as_deref(),
+        tool_choice,
+    );
+
+    // --- 8b. Publish the tool table this request carries (US6.6 第 2 条) ---
+    // `step_tools` is the exact view the model is handed — the fallback-tier
+    // projection `loop_tools()` serves, post capability filtering — so the
+    // hash and per-tool byte counts measure what is actually sent, not the
+    // registry's raw membership. A step whose table matches the previous
+    // step's publishes nothing (the turn-level cache in `ToolsSnapshotLog`).
+    if let Some((hash, tools)) = tools_snapshot.observe(&step_tools) {
+        if let Some(recorder) = wire_recorder {
+            recorder
+                .record_op(WireOp::LlmToolsSnapshot { hash, tools })
+                .await;
+        }
+        if let Some(sink) = &usage_sink {
+            let bytes = super::run_turn::tool_table_context_bytes(&step_tools);
+            sink.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .set_tool_context_bytes(bytes);
+        }
+    }
 
     // --- 9. pre_llm_request hook (fire-and-forget observer) ---
     hooks.pre_llm_request(&params);
@@ -343,6 +439,7 @@ pub async fn execute_loop_step(deps: TurnStepDeps<'_>) -> EngineResult<StepResul
         original_error: &error,
         cache_root_id: cache_root_id.as_deref(),
         wait_registry: wait_registry.as_ref(),
+        tool_choice,
     })
             .await
             {
@@ -375,6 +472,8 @@ pub async fn execute_loop_step(deps: TurnStepDeps<'_>) -> EngineResult<StepResul
         hooks,
         validators,
         tools,
+        step_tools: &step_tools,
+        turn_registry: turn_registry.clone(),
         live_callback,
         record_step_usage,
         wire_recorder,
@@ -403,6 +502,8 @@ pub async fn execute_loop_step(deps: TurnStepDeps<'_>) -> EngineResult<StepResul
         hooks,
         validators,
         tools,
+        step_tools: &step_tools,
+        turn_registry: turn_registry.clone(),
         live_callback,
         record_step_usage,
         wire_recorder,
@@ -430,6 +531,9 @@ struct MediaFallbackInputs<'a> {
     pub original_error: &'a EngineError,
     pub cache_root_id: Option<&'a str>,
     pub wait_registry: Option<&'a std::sync::Arc<crate::turn_flow::WaitRegistry>>,
+    /// The tool choice the step's request carries — the fallback retries are
+    /// the same logical request, so they keep it.
+    pub tool_choice: Option<ToolChoice>,
 }
 
 /// Try media fallback projections when `chat_with_retry` fails.
@@ -443,7 +547,7 @@ struct MediaFallbackInputs<'a> {
 /// Returns `Some((ChatResult, media_degraded_used, media_stripped_used))` if a
 /// fallback succeeded, or `None` if no fallback was applicable.
 async fn try_media_fallback(inputs: MediaFallbackInputs<'_>) -> Option<(ChatResult, bool, bool)> {
-    let MediaFallbackInputs { llm, _tools, step_tools, cancel, message_builders, max_retry_attempts, live_callback, turn_id, step, original_error, cache_root_id, wait_registry } = inputs;
+    let MediaFallbackInputs { llm, _tools, step_tools, cancel, message_builders, max_retry_attempts, live_callback, turn_id, step, original_error, cache_root_id, wait_registry, tool_choice } = inputs;
     let error_msg = original_error.to_string();
 
     // Determine the fallback sequence based on the error type.
@@ -512,8 +616,13 @@ async fn try_media_fallback(inputs: MediaFallbackInputs<'_>) -> Option<(ChatResu
                     // every request shape, including retries/fallbacks).
                     let pipeline = media_pipeline(llm);
                     let alt_messages = pipeline.run(level_label, alt_messages);
-                    let alt_params =
-                        build_chat_params(alt_messages, step_tools, cancel, cache_root_id);
+                    let alt_params = build_chat_params(
+                        alt_messages,
+                        step_tools,
+                        cancel,
+                        cache_root_id,
+                        tool_choice,
+                    );
                     match chat_with_retry(
                         llm,
                         alt_params,
@@ -581,6 +690,12 @@ struct FinalizeStepInputs<'a> {
     pub hooks: &'a dyn LoopHooks,
     pub validators: &'a mut ValidatorCache,
     pub tools: &'a ToolManager,
+    /// The exact tool list this step's request carried (post capability
+    /// filtering) — what tool resolution is answered from, so a call names
+    /// a tool the model was actually shown.
+    pub step_tools: &'a [crate::tool::ToolDefinition],
+    /// The turn's registry (see [`TurnStepDeps::turn_registry`]).
+    pub turn_registry: Option<crate::turn_flow::TurnToolHandles>,
     pub live_callback: Option<&'a LiveEventCallback>,
     pub record_step_usage: Option<&'a RecordStepUsageFn>,
     pub wire_recorder: Option<&'a dyn WireOpRecorder>,
@@ -603,10 +718,11 @@ struct FinalizeStepInputs<'a> {
 /// mutex for a short synchronous critical section, never across `.await`
 /// points.
 async fn finalize_step(inputs: FinalizeStepInputs<'_>) -> EngineResult<StepResult> {
-    let FinalizeStepInputs { chat_result, step_id, step, turn_id, memory, cancel, hooks, validators, tools, live_callback, record_step_usage, wire_recorder, model_name, media_degraded_used, media_stripped_used, turn_abort_guard, wait_registry, seen_tool_call_ids } = inputs;
+    let FinalizeStepInputs { chat_result, step_id, step, turn_id, memory, cancel, hooks, validators, tools, step_tools, turn_registry, live_callback, record_step_usage, wire_recorder, model_name, media_degraded_used, media_stripped_used, turn_abort_guard, wait_registry, seen_tool_call_ids } = inputs;
     let ChatResult {
         response,
         think_text,
+        think_blocks,
         interrupted,
     } = chat_result;
     let mut response = response;
@@ -719,10 +835,14 @@ async fn finalize_step(inputs: FinalizeStepInputs<'_>) -> EngineResult<StepResul
         // preserve that order or a re-rendered session shows the thinking
         // block after the answer (the wire replay equivalence invariant).
         let has_delivered_output = !response.text.is_empty() || !think_text.is_empty();
-        if !think_text.is_empty() {
+        // One `ThinkPart` event per thinking block, in arrival order
+        // (thinking-replay ADR-006: block granularity, so each block keeps its
+        // own credential; a credential-only block rides an empty text).
+        for block in think_blocks {
             let event = LoopEvent::ThinkPart {
                 step_id: step_id.clone(),
-                text: think_text,
+                text: block.text,
+                credentials: block.credentials,
             };
             mem.append_loop_event(event.clone());
             events.push(event);
@@ -841,9 +961,14 @@ async fn finalize_step(inputs: FinalizeStepInputs<'_>) -> EngineResult<StepResul
         let _tool_wait = wait_registry.as_ref().map(|registry| {
             registry.enter(WaitKind::WaitingTool, WaitSubject::Tool { deadline: None })
         });
+        // Resolution runs against the table this request carried, not the
+        // live registry: a tool that landed after the request went out is
+        // not something the model could have called from it, and answering
+        // such a call would credit the model with a reach it never had.
+        let resolved_tools = tools.clone().with_frozen_table(step_tools.to_vec());
         let tool_results = execute_tool_calls(ExecuteToolCallsInputs {
         tool_calls: &response.tool_calls,
-        tools,
+        tools: &resolved_tools,
         validators,
         turn_id,
         step,
@@ -852,6 +977,7 @@ async fn finalize_step(inputs: FinalizeStepInputs<'_>) -> EngineResult<StepResul
         hooks,
         dispatch: &mut dispatch_tool_call,
         wait_registry,
+        turn_registry,
     })
         .await;
 
@@ -1113,6 +1239,99 @@ mod tests {
         }
     }
 
+    /// Records tool names from each chat request — used to assert native-tier
+    /// table projection at the step boundary.
+    #[derive(Default)]
+    struct RecordingToolsLlm {
+        sent_tool_names: Mutex<Vec<Vec<String>>>,
+        native_tier: bool,
+    }
+
+    impl RecordingToolsLlm {
+        fn sent_tool_names(&self) -> Vec<Vec<String>> {
+            self.sent_tool_names.lock().unwrap().clone()
+        }
+    }
+
+    impl Llm for RecordingToolsLlm {
+        fn system_prompt(&self) -> &str {
+            ""
+        }
+        fn model_name(&self) -> &str {
+            "recording-tools"
+        }
+        fn capability(&self) -> &ModelCapability {
+            static CAP_FALSE: std::sync::OnceLock<ModelCapability> = std::sync::OnceLock::new();
+            static CAP_TRUE: std::sync::OnceLock<ModelCapability> = std::sync::OnceLock::new();
+            if self.native_tier {
+                CAP_TRUE.get_or_init(|| ModelCapability {
+                    dynamically_loaded_tools: true,
+                    ..ModelCapability::default()
+                })
+            } else {
+                CAP_FALSE.get_or_init(ModelCapability::default)
+            }
+        }
+        fn chat(&self, params: LlmChatParams) -> EngineResult<LlmEventStream> {
+            self.sent_tool_names.lock().unwrap().push(
+                params
+                    .tools
+                    .iter()
+                    .map(|tool| tool.name.clone())
+                    .collect(),
+            );
+            Ok(Box::pin(futures::stream::iter(vec![
+                LlmEvent::TextPart {
+                    text: "done".to_string(),
+                },
+                LlmEvent::Done {
+                    stop_reason: "completed".to_string(),
+                },
+            ])))
+        }
+    }
+
+    /// An LLM stub that reports the Kimi injection style — the transport
+    /// anchor the first-turn gate keys on — and records the tool choice of
+    /// every request it is handed.
+    #[derive(Default)]
+    struct TrailingSystemLlm {
+        sent_choices: Mutex<Vec<Option<crate::llm::ToolChoice>>>,
+    }
+
+    impl TrailingSystemLlm {
+        fn sent_choices(&self) -> Vec<Option<crate::llm::ToolChoice>> {
+            self.sent_choices.lock().unwrap().clone()
+        }
+    }
+
+    impl Llm for TrailingSystemLlm {
+        fn system_prompt(&self) -> &str {
+            ""
+        }
+        fn model_name(&self) -> &str {
+            "kimi-trailing"
+        }
+        fn capability(&self) -> &ModelCapability {
+            static CAP: std::sync::OnceLock<ModelCapability> = std::sync::OnceLock::new();
+            CAP.get_or_init(ModelCapability::default)
+        }
+        fn chat_injection_style(&self) -> crate::llm::ChatInjectionStyle {
+            crate::llm::ChatInjectionStyle::TrailingSystem
+        }
+        fn chat(&self, params: LlmChatParams) -> EngineResult<LlmEventStream> {
+            self.sent_choices.lock().unwrap().push(params.tool_choice);
+            Ok(Box::pin(futures::stream::iter(vec![
+                LlmEvent::TextPart {
+                    text: "done".to_string(),
+                },
+                LlmEvent::Done {
+                    stop_reason: "completed".to_string(),
+                },
+            ])))
+        }
+    }
+
     fn tool_use_stream(calls: &[(&str, &str, &str)]) -> Vec<LlmEvent> {
         let mut events = Vec::new();
         for (name, message, call_id) in calls {
@@ -1160,6 +1379,11 @@ mod tests {
         fn new() -> Self {
             let mut tools = ToolManager::new();
             tools.register_builtin(Arc::new(EchoTool));
+            // The harness stands for an agent whose registry hands its
+            // builtins to the model: without an active set the table is empty
+            // and the step's table gate (the turn's resolution view) refuses
+            // every call before the tool runs.
+            tools.enable_all_registered();
             let live_events = Arc::new(Mutex::new(Vec::new()));
             Self {
                 memory: Arc::new(Mutex::new(ContextMemory::new())),
@@ -1176,6 +1400,18 @@ mod tests {
         }
 
         async fn run_step(&self, llm: &dyn Llm, seen_ids: &mut ToolCallIdRegistry, step: u32) {
+            self.run_step_with_first_turn(llm, seen_ids, step, false).await;
+        }
+
+        /// Run one step, choosing whether it belongs to the session's first
+        /// turn — the input the first-turn tool-choice gate reads.
+        async fn run_step_with_first_turn(
+            &self,
+            llm: &dyn Llm,
+            seen_ids: &mut ToolCallIdRegistry,
+            step: u32,
+            first_turn: bool,
+        ) {
             let mut validators = ValidatorCache::new();
             let hooks = NoopHooks;
             let cancel = crate::cancel::CancelToken::new();
@@ -1202,10 +1438,254 @@ mod tests {
                 cache_root_id: None,
                 wait_registry: None,
                 seen_tool_call_ids: seen_ids,
+                tools_snapshot: &mut ToolsSnapshotLog::default(),
+                turn_registry: None,
+                first_turn,
+                usage_sink: None,
             })
             .await
             .expect("the scripted step must succeed");
         }
+    }
+
+    // -- first-turn tool choice (ADR-10-R3) --------------------------------
+
+    #[test]
+    fn should_force_a_tool_call_when_trailing_system_disclosure_meets_the_first_turn() {
+        // Given the TrailingSystem transport line, disclosure on, a table that
+        // carries the `select_tools` entry point, the session's first turn and
+        // its opening step
+        // When the gate decides the tool choice
+        let choice = first_turn_tool_choice(
+            crate::llm::ChatInjectionStyle::TrailingSystem,
+            true,
+            true,
+            true,
+            0,
+        );
+
+        // Then the model is forced to call a tool — it must retrieve the
+        // tools it cannot see before doing anything else
+        assert_eq!(choice, Some(crate::llm::ToolChoice::Required));
+    }
+
+    #[test]
+    fn should_not_force_a_tool_call_when_the_transport_is_append_only() {
+        // Given every other Chat Completions line (no declaration anchor)
+        let choice = first_turn_tool_choice(
+            crate::llm::ChatInjectionStyle::AppendOnly,
+            true,
+            true,
+            true,
+            0,
+        );
+
+        // Then nothing is forced — the fallback tier is unchanged behaviour
+        assert_eq!(choice, None);
+    }
+
+    #[test]
+    fn should_not_force_a_tool_call_when_disclosure_is_off() {
+        // Given the disclosure switch off: every MCP tool is already visible
+        // and the entry point is not in the table
+        let choice = first_turn_tool_choice(
+            crate::llm::ChatInjectionStyle::TrailingSystem,
+            false,
+            true,
+            true,
+            0,
+        );
+
+        // Then nothing is forced — there is no directory to retrieve
+        assert_eq!(choice, None);
+    }
+
+    #[test]
+    fn should_not_force_a_tool_call_when_the_table_has_no_select_tools_entry_point() {
+        // Given disclosure on with only RESIDENT MCP servers: every MCP tool
+        // is already in the table, so the registry pins no entry point
+        let choice = first_turn_tool_choice(
+            crate::llm::ChatInjectionStyle::TrailingSystem,
+            true,
+            false,
+            true,
+            0,
+        );
+
+        // Then nothing is forced — there is nothing to retrieve, and a
+        // required call would make the model fake one against tools it can
+        // already see
+        assert_eq!(choice, None);
+    }
+
+    #[test]
+    fn should_not_force_a_tool_call_when_the_turn_is_not_the_first() {
+        // Given a later turn of the same session
+        let choice = first_turn_tool_choice(
+            crate::llm::ChatInjectionStyle::TrailingSystem,
+            true,
+            true,
+            false,
+            0,
+        );
+
+        // Then nothing is forced — the first turn already retrieved
+        assert_eq!(choice, None);
+    }
+
+    #[test]
+    fn should_not_force_a_tool_call_when_the_step_is_not_the_opening_one() {
+        // Given the first turn's second step (index 1)
+        let choice = first_turn_tool_choice(
+            crate::llm::ChatInjectionStyle::TrailingSystem,
+            true,
+            true,
+            true,
+            1,
+        );
+
+        // Then nothing is forced — forcing every step of the turn would
+        // break the model's ability to answer without a tool
+        assert_eq!(choice, None);
+    }
+
+    #[tokio::test]
+    async fn should_offer_deferred_mcp_tools_only_when_the_model_declares_a_native_disclosure_tier()
+     {
+        let mut harness = StepHarness::new();
+        harness.tools.register_mcp_tool(
+            "s".to_string(),
+            Arc::new(crate::tool::RpcTool::new(
+                "Read",
+                "Deferred MCP tool",
+                json!({ "type": "object", "properties": {} }),
+                crate::reverse_rpc::ReverseRpcSlot::new(std::sync::RwLock::new(None)),
+            )),
+        );
+        harness.tools.set_disclosure(true);
+        harness.tools.enable_all_registered();
+
+        let fallback = RecordingToolsLlm::default();
+        harness
+            .run_step(&fallback, &mut ToolCallIdRegistry::default(), 1)
+            .await;
+        assert_eq!(
+            fallback.sent_tool_names(),
+            vec![vec!["Echo".to_string()]],
+            "fallback tier omits unloaded MCP tools"
+        );
+
+        let native = RecordingToolsLlm {
+            native_tier: true,
+            ..RecordingToolsLlm::default()
+        };
+        harness
+            .run_step(&native, &mut ToolCallIdRegistry::default(), 1)
+            .await;
+        assert_eq!(
+            native.sent_tool_names(),
+            vec![vec!["Echo".to_string(), "Read".to_string()]],
+            "native tier includes every eligible MCP row"
+        );
+    }
+
+    #[tokio::test]
+    async fn should_force_a_tool_call_on_the_first_step_when_the_session_opens_with_a_trailing_line() {
+        // Given a step harness whose registry runs in disclosure mode with a
+        // loadable MCP tool and the real `select_tools` entry point (the
+        // production shape — the registry pins the entry point only for a
+        // tool it can actually load), and a TrailingSystem adapter
+        let mut harness = StepHarness::new();
+        harness.tools.register_mcp_tool(
+            "mcp-x".to_string(),
+            Arc::new(crate::tool::RpcTool::new(
+                "mcp__x__y",
+                "A loadable MCP tool",
+                json!({ "type": "object", "properties": {} }),
+                crate::reverse_rpc::ReverseRpcSlot::new(std::sync::RwLock::new(None)),
+            )),
+        );
+        harness.tools.register_builtin(Arc::new(crate::tools::SelectToolsTool::new(
+            std::sync::Weak::new(),
+            Arc::new(std::sync::Mutex::new(crate::tool_select::ToolSelectService::new())),
+        )));
+        harness.tools.set_disclosure(true);
+        harness.tools.enable_all_registered();
+        let llm = TrailingSystemLlm::default();
+        let mut seen_ids = ToolCallIdRegistry::default();
+
+        // When the first turn's opening step runs
+        harness
+            .run_step_with_first_turn(&llm, &mut seen_ids, 1, true)
+            .await;
+
+        // Then the request it sent forced a tool call
+        let sent = llm.sent_choices();
+        assert_eq!(sent, vec![Some(crate::llm::ToolChoice::Required)]);
+    }
+
+    #[tokio::test]
+    async fn should_leave_the_tool_choice_unset_when_only_resident_servers_are_configured() {
+        // Given a step harness in disclosure mode whose only MCP server is
+        // resident — its tool is a table member, nothing is loadable, and so
+        // the registry pins no `select_tools` entry point
+        let mut harness = StepHarness::new();
+        harness
+            .tools
+            .register_mcp_tool("mcp-resident".to_string(), Arc::new(EchoTool));
+        harness.tools.set_disclosure(true);
+        harness
+            .tools
+            .set_resident_servers(vec!["mcp-resident".to_string()]);
+        let llm = TrailingSystemLlm::default();
+        let mut seen_ids = ToolCallIdRegistry::default();
+
+        // When the first turn's opening step runs
+        harness
+            .run_step_with_first_turn(&llm, &mut seen_ids, 1, true)
+            .await;
+
+        // Then the request carries no tool-choice field: with nothing to
+        // retrieve, forcing a call would only make the model fake one
+        assert_eq!(llm.sent_choices(), vec![None]);
+    }
+
+    #[tokio::test]
+    async fn should_leave_the_tool_choice_unset_on_the_second_step_of_the_first_turn() {
+        // Given the same first turn, now on its second step
+        let mut harness = StepHarness::new();
+        harness
+            .tools
+            .register_mcp_tool("mcp-x".to_string(), Arc::new(EchoTool));
+        harness.tools.set_disclosure(true);
+        let llm = TrailingSystemLlm::default();
+        let mut seen_ids = ToolCallIdRegistry::default();
+
+        harness
+            .run_step_with_first_turn(&llm, &mut seen_ids, 2, true)
+            .await;
+
+        // Then the request carries no tool-choice field at all
+        assert_eq!(llm.sent_choices(), vec![None]);
+    }
+
+    #[tokio::test]
+    async fn should_leave_the_tool_choice_unset_on_a_later_turn_when_the_transport_is_trailing() {
+        // Given a second turn of the session (the first already retrieved)
+        let mut harness = StepHarness::new();
+        harness
+            .tools
+            .register_mcp_tool("mcp-x".to_string(), Arc::new(EchoTool));
+        harness.tools.set_disclosure(true);
+        let llm = TrailingSystemLlm::default();
+        let mut seen_ids = ToolCallIdRegistry::default();
+
+        harness
+            .run_step_with_first_turn(&llm, &mut seen_ids, 1, false)
+            .await;
+
+        // Then nothing is forced — the cached prefix stays untouched
+        assert_eq!(llm.sent_choices(), vec![None]);
     }
 
     #[tokio::test]

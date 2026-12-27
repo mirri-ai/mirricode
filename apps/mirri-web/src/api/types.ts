@@ -69,6 +69,8 @@ export interface AppSessionUsage {
    *  Undefined when the engine does not report it (before any call, or
    *  history predating the field). */
   firstCall?: UsageBuckets;
+  /** Serialized byte size of the latest tool table (US6.6 proxy). */
+  toolContextBytes?: number;
 }
 
 /** Token usage attributed to a single conversation turn (SDR-002 per-turn
@@ -1488,6 +1490,8 @@ export interface AppModelAlias {
   /** How this endpoint spells "stop thinking". Empty/absent = infer it. */
   thinkingOff?: string;
   betaApi?: boolean;
+  /** User opted into provider-native tool search (settings / hand-written); not set by catalog import. */
+  nativeToolSearchUser?: boolean;
 }
 
 export interface AppModelPrompt {

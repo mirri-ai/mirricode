@@ -114,4 +114,4 @@ pub use permission_mode::PermissionModeInjector;
 pub use plan_mode::PlanModeInjector;
 pub use plugin_session_start::PluginSessionStartInjector;
 pub use todo_list::TodoListReminderInjector;
-pub use tools_diff::ToolsDiffInjector;
+pub use tools_diff::{ResidentTierMemory, ToolsDiffInjector};

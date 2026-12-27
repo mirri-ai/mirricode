@@ -1006,20 +1006,18 @@ function focusComposerAfterDraft(): void {
   });
 }
 
-/** SDR-011 ⑤ 的统一入口：委托卡 / dock 成员行 / 表面标签都落到同一个
- *  「激活该批次的表面」动作。`memberId` 来自成员行点击——先聚焦该成员。
+/** Every "open the subagent" entry funnels here: the delegation card (it already
+ *  holds the batch key — the spawning tool call id), the dock's batch header and
+ *  member rows, and a member name in a card's expanded state (both hold a TASK
+ *  id). Resolve a task id to its batch here rather than at each call site, so no
+ *  entry can silently do nothing. A member with no parent tool call belongs to
+ *  the synthetic unclassified surface (ADR-013 ④) — it has a home, so the entry
+ *  still works.
  *
- *  A batch key that has no surface (the delegation's task is gone: a
- *  foreground subagent after a refresh) has nothing to show; activating it
- *  would leave the host on the main surface with a dead tab, so the request
- *  is dropped rather than faked (与旧成员面板找不到任务时静默返回一致). */
-/** Every "open the subagent" entry funnels here. Two callers pass different
- *  keys: the delegation card already holds the batch key (the spawning tool
- *  call id), while the dock holds a TASK id. Resolve a task id to its batch
- *  here rather than at each call site, so no entry can silently do nothing.
- *
- *  A member with no parent tool call belongs to the synthetic unclassified
- *  surface (ADR-013 ④) — it has a home, so the entry still works. */
+ *  A batch key with no candidate behind it (the delegation's task is gone: a
+ *  foreground subagent after a refresh) has nothing to show, so the request is
+ *  dropped rather than faked — the same silence the old member panel had when it
+ *  could not find the task. `memberId` comes from a member row: focus it first. */
 function handleOpenSurface(keyOrTaskId: string, memberId?: string): void {
   const pane = conversationPaneRef.value;
   const batchKey = pane
@@ -1030,7 +1028,10 @@ function handleOpenSurface(keyOrTaskId: string, memberId?: string): void {
   // caller actually named one.
   const focusMember = memberId ?? (batchKey === keyOrTaskId ? undefined : keyOrTaskId);
   if (focusMember !== undefined) pane.selectSurfaceMember(batchKey, focusMember);
-  pane.activateSurface(batchKey);
+  // Open, not activate (ADR-015 ①): the target may be a batch the user closed,
+  // and opening is what brings it back. Activating alone would only move focus
+  // to a surface that is not there.
+  pane.openSurface(batchKey);
 }
 
 // Primary "+ New": enter the draft state in the current workspace so the
@@ -1204,6 +1205,8 @@ function openPr(url: string): void {
         :collaboration-supported="client.collaborationSupported.value"
         :goal-mode="client.goalMode.value"
         :models="client.models.value"
+        :config-models="client.config.value?.models"
+        :providers="client.providers.value"
         :starred-ids="client.starredModelIds.value"
         :skills="client.skills.value"
         :questions="client.questions.value"

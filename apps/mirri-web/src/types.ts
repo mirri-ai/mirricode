@@ -228,7 +228,12 @@ export interface DiffLine {
  *   - `add`     — an added line (`+...`); has `newNo`.
  *   - `del`     — a removed line (`-...`); has `oldNo`.
  *   - `context` — an unchanged line; has both `oldNo` + `newNo`.
- *   - `hunk`    — a `@@ -a,b +c,d @@` hunk header (no line numbers).
+ *   - `hunk`    — dual-meaning, discriminated by exact `text`: a real
+ *                `@@ -a,b +c,d @@` hunk header (no line numbers), OR one of
+ *                the Edit card's marker rows from lib/toolDiff.ts —
+ *                `__HUNK__` (divider between two hunks of a multi-hunk Edit)
+ *                or `__REPLACE_ALL__` (an `all: true` hunk with no
+ *                line-level diff). Marker rows never count toward the +/- chip.
  *
  * `text` is the line content WITHOUT the leading +/-/space marker.
  */
@@ -316,10 +321,11 @@ export interface FilePreviewRequest {
 
 /**
  * Payload for opening an Edit/Write tool-call diff in the right-side detail
- * panel. `lines` carries the synthesized diff for single edits / new writes;
- * it is null for operations a from-args diff can't represent (replace_all,
- * append, multi-edit, errors), in which case `output` (the tool result) is
- * shown instead.
+ * panel. `lines` carries the synthesized from-args diff — per-hunk and
+ * divider-separated for a canonical `changes[]` edit, the single pair for a
+ * legacy edit. It is null for operations a from-args diff can't represent
+ * (legacy replace_all, append, oversized hunks, Write) and on error, in
+ * which case `output` (the tool result) is shown instead.
  */
 export interface ToolDiffTarget {
   /** Tool-call id; used so clicking the same card again toggles the panel closed. */

@@ -112,9 +112,9 @@ pub struct AgentScope {
     /// can resolve and read discovered `SKILL.md` files.
     skill_catalog: Arc<SkillCatalog>,
     /// The per-agent tool-select service backing
-    /// [`SelectToolsTool`](crate::tools::SelectToolsTool). The host can
-    /// configure progressive disclosure (deferred / selective mode) and
-    /// register deferred tools via this handle.
+    /// [`SelectToolsTool`](crate::tools::SelectToolsTool) — its usage history.
+    /// Disclosure state (live MCP tools, their loaded flags, the on/off
+    /// switch) is the agent's [`ToolManager`]'s, not this handle's.
     tool_select: Arc<Mutex<ToolSelectService>>,
     /// Agent-level configuration (interior-mutable so runtime setters like
     /// `set_model` / `set_thinking` can update it without rebuilding the
@@ -159,6 +159,12 @@ pub struct AgentScopeParts {
     /// build the tools on the same section it hands to the turn flow
     /// ([`AgentScope::command_fence_config`]).
     pub command_fence_config: Option<Arc<crate::config::CommandFenceConfig>>,
+    /// The resolved `[progressive-disclosure]` tier this agent's
+    /// [`ToolManager`] is created under (SDR-011). Carried on the parts —
+    /// not read from `config` inside `new` — because the tool manager is
+    /// built FIRST (the background gate needs it before registration) and
+    /// the tier is applied to it at that point, before any MCP tool registers.
+    pub progressive_disclosure_config: Arc<crate::config::ProgressiveDisclosureConfig>,
 }
 
 impl AgentScope {
@@ -181,13 +187,20 @@ impl AgentScope {
     /// session's wire-log handle — the goal/plan tools persist their
     /// mutations through it (an empty-slot handle records nothing).
     pub fn new(inputs: AgentScopeParts) -> Self {
-        let AgentScopeParts { id, config, session_id, todo_list, tasks, cron, goal, plan, collaboration, hook_engine, swarm_mode, skill_catalog, workspace_paths, wire_recorder, command_fence_config } = inputs;
+        let AgentScopeParts { id, config, session_id, todo_list, tasks, cron, goal, plan, collaboration, hook_engine, swarm_mode, skill_catalog, workspace_paths, wire_recorder, command_fence_config, progressive_disclosure_config } = inputs;
         // Build the shared tool manager FIRST (B1 D-50): the Agent tool's
         // background gate consults the live activation state, so it must
         // capture a handle to the same manager the tools register into.
         // The gate holds a Weak handle — a strong Arc would cycle
         // (manager → AgentTool → gate → manager) and leak per agent.
         let tool_manager = Arc::new(parking_lot::RwLock::new(ToolManager::new()));
+        // SDR-011: the `[progressive-disclosure]` tier is applied to the
+        // manager the moment it exists — before any MCP tool can register —
+        // so a resident server's tools are table members from their very
+        // first registration (the tier is table-rebuild state, not a
+        // per-registration instruction the five host registration sites
+        // would each have to spell out).
+        tool_manager.write().apply_disclosure_tier(&progressive_disclosure_config);
         let tool_select = Arc::new(Mutex::new(ToolSelectService::new()));
         let background_gate: Arc<dyn Fn() -> bool + Send + Sync> = {
             let weak = Arc::downgrade(&tool_manager);
@@ -246,6 +259,7 @@ impl AgentScope {
                 collaboration: Arc::clone(&collaboration),
                 skill_catalog: Arc::clone(&skill_catalog),
                 tool_select: Arc::clone(&tool_select),
+                tool_manager: Arc::downgrade(&tool_manager),
                 reverse_rpc_slot: config.reverse_rpc_slot.clone(),
                 interaction_kernel: config.interaction_kernel.clone(),
                 subagent_host: config.subagent_host.clone(),
@@ -426,11 +440,14 @@ impl AgentScope {
 
     /// Shared handle to the per-agent tool-select service.
     ///
-    /// The host uses this to configure progressive tool disclosure (set
-    /// `Deferred` or `Selective` mode, register deferred tools) before
-    /// starting a turn. When disclosure is not enabled (the default `All`
-    /// mode), [`SelectToolsTool`](crate::tools::SelectToolsTool) returns a
-    /// clear "not configured" message instead of erroring.
+    /// The service now holds only the session's usage history. Progressive
+    /// disclosure state itself lives in the agent's
+    /// [`ToolManager`]:
+    /// [`SelectToolsTool`](crate::tools::SelectToolsTool) asks the registry
+    /// which MCP tools are loadable, so a host enables disclosure with
+    /// `ToolManager::set_disclosure` and never needs to seed a deferred set
+    /// here. While disclosure is off, the tool answers with a clear "not
+    /// configured" message instead of erroring.
     pub fn tool_select(&self) -> Arc<Mutex<ToolSelectService>> {
         Arc::clone(&self.tool_select)
     }

@@ -23,6 +23,8 @@ pub mod create_goal;
 pub mod create_scheduled_task;
 pub mod set_timer;
 pub mod edit;
+pub mod file_io_meta;
+pub mod file_revision;
 pub mod enter_plan_mode;
 pub mod exit_plan_mode;
 pub mod fetch_url;
@@ -37,6 +39,7 @@ pub mod powershell;
 pub mod read;
 pub mod read_media;
 pub mod request_directory_grant;
+pub mod mcp_facade;
 pub mod select_tools;
 pub mod set_goal_budget;
 pub mod skill;
@@ -77,6 +80,7 @@ pub use powershell::PowerShellTool;
 pub use read::ReadTool;
 pub use read_media::ReadMediaFileTool;
 pub use request_directory_grant::RequestDirectoryGrantTool;
+pub use mcp_facade::{CallDynamicToolTool, GetDynamicToolsTool};
 pub use select_tools::SelectToolsTool;
 pub use set_goal_budget::SetGoalBudgetTool;
 pub use skill::SkillTool;
@@ -91,7 +95,7 @@ pub use web_providers::{
 pub use web_search::WebSearchTool;
 pub use write::WriteTool;
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use crate::cron::CronManager;
 use crate::goal::GoalManager;
@@ -176,7 +180,23 @@ pub struct BuiltinToolServices {
     /// The session-scoped skill catalog backing [`SkillTool`].
     pub skill_catalog: Arc<SkillCatalog>,
     /// The per-agent tool-select service backing [`SelectToolsTool`].
+    ///
+    /// After the single-source-of-truth ruling this is the **usage-history
+    /// layer**: [`SelectToolsTool`] reads every disclosure decision from the
+    /// session's [`ToolManager`], and the
+    /// only method production still needs here is
+    /// [`ToolSelectService::record_usage`].
     pub tool_select: Arc<Mutex<ToolSelectService>>,
+    /// The agent's tool manager — the single source of truth for progressive
+    /// disclosure state (which MCP tools are registered, which are loaded,
+    /// whether disclosure is on).
+    ///
+    /// A `Weak` handle, for the same reason `background_gate` holds one: the
+    /// manager owns the tools, and a tool holding a strong `Arc` back to it
+    /// would form a cycle (`manager → SelectToolsTool → manager`) that leaks
+    /// the whole registry per agent. Treat the weak handle as absent for the
+    /// purposes of disclosure: "nothing to load" — not an error condition.
+    pub tool_manager: Weak<parking_lot::RwLock<ToolManager>>,
     /// The session's reverse-RPC slot for the `AskUserQuestion` tool.
     ///
     /// The slot is the session's mutable, shared callback holder — the
@@ -296,6 +316,7 @@ impl std::fmt::Debug for BuiltinToolServices {
             .field("collaboration", &Arc::as_ptr(&self.collaboration))
             .field("skill_catalog", &self.skill_catalog)
             .field("tool_select", &Arc::as_ptr(&self.tool_select))
+            .field("tool_manager", &Weak::as_ptr(&self.tool_manager))
             .field("reverse_rpc_slot", &self.reverse_rpc_slot.is_some())
             .field("interaction_kernel", &self.interaction_kernel.is_some())
             .field("subagent_host", &self.subagent_host.is_some())
@@ -503,9 +524,16 @@ pub fn register_builtin_tools(tool_manager: &mut ToolManager, services: &Builtin
     }
 
     // Tool-select and Skill tools
-    tool_manager.register_builtin(Arc::new(SelectToolsTool::new(Arc::clone(
-        &services.tool_select,
-    ))));
+    tool_manager.register_builtin(Arc::new(SelectToolsTool::new(
+        services.tool_manager.clone(),
+        Arc::clone(&services.tool_select),
+    )));
+    tool_manager.register_builtin(Arc::new(GetDynamicToolsTool::new(
+        services.tool_manager.clone(),
+    )));
+    tool_manager.register_builtin(Arc::new(CallDynamicToolTool::new(
+        services.tool_manager.clone(),
+    )));
     tool_manager.register_builtin(Arc::new(
         SkillTool::new(Arc::clone(&services.skill_catalog))
             .with_event_bus(services.event_bus.clone()),
@@ -725,6 +753,48 @@ pub fn tool_execution_error(message: impl Into<String>) -> ToolExecution {
     })
 }
 
+/// Number of skipped ignored directories the empty-result note names; the rest
+/// are folded into the leading count (token budget — one line).
+const SKIPPED_NOTE_LISTED_PATHS: usize = 3;
+
+/// The empty-result note: `None` unless the search was empty *and* left part of
+/// its own scope unsearched (requirement N2.1, architecture §2.4).
+///
+/// A search that returns nothing cannot distinguish "the thing does not exist"
+/// from "the thing lives where this search never looked", and the model's
+/// default reading is the first one. The note carries the second possibility
+/// plus the one action that resolves it — naming a skipped directory as the
+/// search root.
+///
+/// The literal is shared by Glob and Grep so both faces phrase the same
+/// situation the same way (architecture §2.4). It lists the first
+/// [`SKIPPED_NOTE_LISTED_PATHS`] entries in the order the resolver reported them
+/// and folds the remainder into the count.
+///
+/// Suppressed when the result was not empty: a non-empty result needs no
+/// explanation, and a note there would spend tokens on a search that already
+/// answered (N2.4). Also suppressed when nothing was skipped — a search that
+/// covered its whole scope has nothing to disclose.
+pub(crate) fn skipped_ignored_paths_note(
+    skipped_ignored_paths: &[String],
+    result_is_empty: bool,
+) -> Option<String> {
+    if !result_is_empty || skipped_ignored_paths.is_empty() {
+        return None;
+    }
+    let listed: Vec<String> = skipped_ignored_paths
+        .iter()
+        .take(SKIPPED_NOTE_LISTED_PATHS)
+        .map(|directory| format!("{directory}/"))
+        .collect();
+    Some(format!(
+        "Note: {count} ignored path(s) were skipped in this search: {listed} (top 3). \
+         Pass one of them as `path` to search its contents.",
+        count = skipped_ignored_paths.len(),
+        listed = listed.join(", "),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -751,5 +821,56 @@ mod tests {
                 "catalog row for {name} must carry a description"
             );
         }
+    }
+
+    /// Extract the note text of a note built by the helper.
+    fn note(skipped: &[&str], result_is_empty: bool) -> String {
+        let skipped: Vec<String> = skipped.iter().map(|p| p.to_string()).collect();
+        skipped_ignored_paths_note(&skipped, result_is_empty).unwrap_or_default()
+    }
+
+    /// Given two skipped ignored directories and an empty result, When the
+    /// note is built, Then it carries the agreed literal — the count, both
+    /// directories with a trailing separator, and the action guidance
+    /// (N2.1/N2.2).
+    #[test]
+    fn should_render_the_skipped_paths_literal_when_the_result_is_empty() {
+        let text = note(&["agg/infra", "target"], true);
+
+        assert_eq!(
+            text,
+            "Note: 2 ignored path(s) were skipped in this search: agg/infra/, target/ \
+             (top 3). Pass one of them as `path` to search its contents."
+        );
+    }
+
+    /// Given more than three skipped directories, When the note is built, Then
+    /// only the first three are named and the leading count carries the whole
+    /// total (token budget — the literal stays one line).
+    #[test]
+    fn should_fold_the_count_when_more_than_three_paths_were_skipped() {
+        let text = note(&["a", "b", "c", "d", "e"], true);
+
+        assert!(
+            text.starts_with("Note: 5 ignored path(s) were skipped in this search: a/, b/, c/ "),
+            "note was: {text:?}"
+        );
+        assert!(!text.contains("d/"), "only the top 3 are named: {text:?}");
+        assert!(!text.contains("e/"), "only the top 3 are named: {text:?}");
+    }
+
+    /// Given a non-empty result, When the note would fire on the skipped
+    /// paths alone, Then it is suppressed — a result that answered needs no
+    /// explanation (N2.4).
+    #[test]
+    fn should_not_render_the_note_when_the_result_is_not_empty() {
+        assert_eq!(note(&["target"], false), "");
+    }
+
+    /// Given a search that skipped nothing, When the result is empty, Then no
+    /// note appears — there is no blind spot to disclose.
+    #[test]
+    fn should_not_render_the_note_when_nothing_was_skipped() {
+        assert_eq!(note(&[], true), "");
     }
 }

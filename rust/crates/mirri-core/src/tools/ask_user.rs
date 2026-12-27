@@ -1266,6 +1266,7 @@ mod tests {
             cancel: CancelToken::new(),
             progress: crate::tool::ToolProgressHandle::default(),
             turn_origin,
+            turn_scope: None,
         }
     }
 
@@ -2007,6 +2008,7 @@ mod tests {
                     cancel: CancelToken::new(),
                     progress,
                     turn_origin: Default::default(),
+                    turn_scope: None,
                 };
 
                 // Advance far past the engine's stall window in virtual

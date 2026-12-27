@@ -75,7 +75,7 @@ interface ContextInjectionProvider {
 | 事件层 | `btw` | 侧问子代理 fork 时 | 信封 | 一次性 |
 | 事件层 | `init` | `/init` 子代理完成后 | 信封（含最新项目说明全文） | 每次显式调用 |
 | 事件层 | `goal_cancelled` / `goal_budget_stop` / `goal_fork_cleared` | 目标取消 / 预算触顶宽限步 / 分叉恢复 | 信封 | 一次性；fork 清除由 wire 待办标志保证恢复补发 |
-| 事件层 | `loadable-tools`（tools diff） | 步开始（首步 + 压缩后边界） | 信封（`<tools_added>/<tools_removed>`） | 差集为空不注；历史已公告集合折叠自愈 |
+| 事件层 | `loadable-tools`（tools diff） | 步开始（首步 + 压缩后边界） | 信封（`<tools_catalog>` 按服务器分桶目录 + `<tools_added>/<tools_removed>` 增量） | 差集为空不注；历史已公告集合折叠自愈；首回合与后到服务器出目录行，已知服务器只出增减名单；目录行最多列 20 个工具名，超出以 `… (N tools)` 收尾，裁剪桶仅在工具数量变化时整行重画 |
 | 事件层 | `swarm_mode` / `swarm_mode_exit` | 用户开关蜂群模式 | 信封 | tool 触发不注；退出时进入说明恰为末条消息则**弹出**（wire reducer 保证重放一致） |
 | 事件层 | `image_compression` | 用户消息物化 / 被 hook 阻断时 | 信封（`ownerPromptId` 关联归属消息） | 随所属消息撤销连带删除 |
 | 事件层 | `compaction_elision` | 压缩划定保留窗口、中间段被省略时 | 信封（插在保留头与摘要之间） | 每次压缩按需生成；内容语义归压缩域 |

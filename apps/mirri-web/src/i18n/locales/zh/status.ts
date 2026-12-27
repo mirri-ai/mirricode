@@ -48,6 +48,7 @@ export default {
   usageInput: '未缓存输入 {n}',
   usageCacheWrite: '缓存写入 {n}',
   usageOutput: '输出 {n}',
+  usageToolContext: '工具定义 {n} B',
   // 状态面板
   statusPanelTitle: '会话状态',
   statusPanelClose: '关闭',
@@ -70,4 +71,7 @@ export default {
   activityAwaitingQuestion: '等待回答',
   interrupt: '中断',
   runningShort: '进行中',
+  nativeToolSearchFallback:
+    '你已为此模型启用原生工具检索，但当前提供商线路不支持，本会话将使用标准工具集。',
+  nativeToolSearchDismiss: '关闭',
 };

@@ -12,6 +12,15 @@ export function terminalStatusToPhase(status: AppTaskStatus): AppSubagentPhase {
   return 'failed';
 }
 
+/** Whether a DERIVED phase is terminal — the phase-side counterpart of
+ *  `isTerminalStatus`, from the same mapping (`completed` / `failed` /
+ *  `aborted`). A consumer that branches on a phase already derived by
+ *  `deriveMemberPhase` uses this rather than re-deriving from `status`, so a
+ *  row can never read "settled" in one column and "live" in another. */
+export function isTerminalPhase(phase: AppSubagentPhase): boolean {
+  return phase === 'completed' || phase === 'failed' || phase === 'aborted';
+}
+
 /** ADR-010 ③ 唯一派生点：终态映射优先，未终态取中间阶段，缺省 working。 */
 export function deriveMemberPhase(task: Pick<AppTask, 'status' | 'subagentPhase'>): AppSubagentPhase {
   if (isTerminalStatus(task.status)) return terminalStatusToPhase(task.status);

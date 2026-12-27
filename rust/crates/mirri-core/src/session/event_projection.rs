@@ -1270,6 +1270,8 @@ struct WireUsageStatus<'a> {
     /// absent before any call or for pre-field history.
     #[serde(skip_serializing_if = "Option::is_none")]
     first_call: Option<WireTokenUsage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_context_bytes: Option<u64>,
 }
 
 impl<'a> From<&'a UsageStatus> for WireUsageStatus<'a> {
@@ -1283,6 +1285,7 @@ impl<'a> From<&'a UsageStatus> for WireUsageStatus<'a> {
             current_turn: WireTokenUsage::from(&status.current_turn),
             total: WireTokenUsage::from(&status.total),
             first_call: status.first_call.as_ref().map(WireTokenUsage::from),
+            tool_context_bytes: status.tool_context_bytes,
         }
     }
 }

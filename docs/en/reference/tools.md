@@ -17,9 +17,9 @@ File tools handle reading, writing, and searching the local filesystem — the f
 | `Glob` | Auto-allow | Find files by glob pattern |
 | `ReadMediaFile` | Auto-allow | Read an image or video file |
 
-**`Read`** accepts a file path (`path`) plus optional `line_offset` (starting line number; negative values count from the end) and `n_lines` (maximum number of lines to read). Returns at most 1000 lines or 100 KB per call, and the rendered output stays within a 50,000-byte budget; content beyond those limits is accompanied by a truncation notice that tells you which lines were delivered and suggests paging with `line_offset` from the start. If the file is an image or video, the tool suggests using `ReadMediaFile` instead.
+**`Read`** accepts one or more file reads via `reads` (array of `{ "path", optional "from_line", optional "max_lines" }`; a single file is a one-element array). Line numbers are 1-based (`from_line` defaults to 1; never use 0). Each entry returns at most 1000 lines; whole-file reads without an explicit range are capped at 100 KB. The batch output (body plus `<<<read_meta>>>` footer) stays within a 50,000-byte budget; truncation notes and the meta footer describe how to continue (`next_from_line`, `pending_from_index`). Images and videos are refused—use `ReadMediaFile` instead.
 
-**`Write`** accepts `path`, `content`, and an optional `mode` (`overwrite` or `append`; defaults to overwrite). Missing parent directories are created automatically; `append` mode appends content to the end of the file without automatically adding a newline.
+**`Write`** accepts `path`, `content`, and an optional `mode` (`overwrite` or `append`; defaults to overwrite). Missing parent directories are created automatically; `append` mode appends content to the end of the file without automatically adding a newline. An optional `revision` (copied from a prior `<<<read_meta>>>`) guards overwrites of existing files; successful writes return a `<<<write_meta>>>` footer carrying the new revision.
 
 **`Edit`** accepts `path`, `old_string` (the exact text to replace), and `new_string` (the replacement text). By default it replaces only one unique match; if the same content appears multiple times in the file, the tool returns an error and suggests using `replace_all: true`. `old_string` and `new_string` must not be identical.
 

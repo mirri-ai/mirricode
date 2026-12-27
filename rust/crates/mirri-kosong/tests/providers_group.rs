@@ -2,6 +2,7 @@
 // Domain group binary consolidated from per-file test binaries
 // per 16-test-execution-strategy.md §4.4 (pure file moves).
 mod anthropic_tests {
+use mirri_kosong::provider::ThinkCredentialWireKind;
 use mirri_kosong::{AnthropicProvider, ChatProvider, StreamEvent};
 use serde_json::json;
 use wiremock::{Mock, MockServer, ResponseTemplate, matchers::*};
@@ -467,9 +468,212 @@ async fn should_carry_cache_buckets_when_message_start_reports_cache_usage() {
     assert!(saw_cache_usage, "expected a Usage event with cache buckets");
 }
 
+/// Given a thinking block that accumulates a `signature_delta`, When the
+/// block closes, Then the dispatcher must emit the block's replay credential
+/// (the signature, tagged with the model that issued it) immediately before
+/// the block boundary event.
+#[tokio::test]
+async fn should_capture_signature_and_emit_think_credential_when_thinking_block_closes() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(
+                    "event: message_start\n\
+                     data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"model\":\"claude-test\",\"usage\":{\"input_tokens\":10}}}\n\n\
+                     event: content_block_start\n\
+                     data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n\
+                     event: content_block_delta\n\
+                     data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Let me think.\"}}\n\n\
+                     event: content_block_delta\n\
+                     data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig-1\"}}\n\n\
+                     event: content_block_stop\n\
+                     data: {\"type\":\"content_block_stop\",\"index\":0}\n\n\
+                     event: message_delta\n\
+                     data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":10}}\n\n\
+                     event: message_stop\n\
+                     data: {\"type\":\"message_stop\"}\n\n",
+                ),
+        )
+        .mount(&server)
+        .await;
+
+    let provider = AnthropicProvider::new("test-api-key".to_string(), format!("{}/v1", server.uri()));
+
+    let mut stream = provider
+        .chat(json!({
+            "model": "claude-test",
+            "max_tokens": 1024,
+            "messages": [{"role": "user", "content": "hi"}],
+        }))
+        .await
+        .expect("chat should succeed");
+
+    let mut events = vec![];
+    while let Some(event) = stream.next_event().await {
+        events.push(event.expect("event should parse"));
+    }
+
+    let credential = events
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                StreamEvent::ThinkCredential { kind, source_model }
+                    if kind == &ThinkCredentialWireKind::Signature("sig-1".to_string())
+                        && source_model == "claude-test"
+            )
+        })
+        .expect("expected a Signature credential emitted when the thinking block closes");
+    let block_end = events
+        .iter()
+        .position(|e| matches!(e, StreamEvent::ThinkBlockEnd))
+        .expect("expected a ThinkBlockEnd event when the thinking block closes");
+    assert_eq!(
+        credential + 1,
+        block_end,
+        "the credential must be emitted immediately before its block boundary, events: {events:?}"
+    );
+}
+
+/// Given a `redacted_thinking` block (opaque `data` instead of text), When
+/// the block closes, Then its `data` payload must be emitted as a
+/// RedactedData credential followed by the block boundary — and no think
+/// text delta may be produced for it.
+#[tokio::test]
+async fn should_capture_redacted_data_and_emit_think_credential_without_think_deltas() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(
+                    "event: message_start\n\
+                     data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"model\":\"claude-test\",\"usage\":{\"input_tokens\":10}}}\n\n\
+                     event: content_block_start\n\
+                     data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\"rd-1\"}}\n\n\
+                     event: content_block_stop\n\
+                     data: {\"type\":\"content_block_stop\",\"index\":0}\n\n\
+                     event: message_delta\n\
+                     data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":10}}\n\n\
+                     event: message_stop\n\
+                     data: {\"type\":\"message_stop\"}\n\n",
+                ),
+        )
+        .mount(&server)
+        .await;
+
+    let provider = AnthropicProvider::new("test-api-key".to_string(), format!("{}/v1", server.uri()));
+
+    let mut stream = provider
+        .chat(json!({
+            "model": "claude-test",
+            "max_tokens": 1024,
+            "messages": [{"role": "user", "content": "hi"}],
+        }))
+        .await
+        .expect("chat should succeed");
+
+    let mut events = vec![];
+    while let Some(event) = stream.next_event().await {
+        events.push(event.expect("event should parse"));
+    }
+
+    let credential = events
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                StreamEvent::ThinkCredential { kind, source_model }
+                    if kind == &ThinkCredentialWireKind::RedactedData("rd-1".to_string())
+                        && source_model == "claude-test"
+            )
+        })
+        .expect("expected a RedactedData credential emitted when the redacted block closes");
+    let block_end = events
+        .iter()
+        .position(|e| matches!(e, StreamEvent::ThinkBlockEnd))
+        .expect("expected a ThinkBlockEnd event for the redacted block");
+    assert_eq!(
+        credential + 1,
+        block_end,
+        "the credential must be emitted immediately before its block boundary, events: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, StreamEvent::ThinkDelta { .. })),
+        "a redacted block carries no text and must not produce think deltas, events: {events:?}"
+    );
+}
+
+/// Given a thinking block without any `signature_delta`, When the block
+/// closes, Then no credential may be emitted — but the block boundary must
+/// still be emitted so it does not merge with a following thinking block.
+#[tokio::test]
+async fn should_not_emit_think_credential_when_signature_delta_absent() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(
+                    "event: message_start\n\
+                     data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"model\":\"claude-test\",\"usage\":{\"input_tokens\":10}}}\n\n\
+                     event: content_block_start\n\
+                     data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n\
+                     event: content_block_delta\n\
+                     data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Let me think.\"}}\n\n\
+                     event: content_block_stop\n\
+                     data: {\"type\":\"content_block_stop\",\"index\":0}\n\n\
+                     event: message_delta\n\
+                     data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":10}}\n\n\
+                     event: message_stop\n\
+                     data: {\"type\":\"message_stop\"}\n\n",
+                ),
+        )
+        .mount(&server)
+        .await;
+
+    let provider = AnthropicProvider::new("test-api-key".to_string(), format!("{}/v1", server.uri()));
+
+    let mut stream = provider
+        .chat(json!({
+            "model": "claude-test",
+            "max_tokens": 1024,
+            "messages": [{"role": "user", "content": "hi"}],
+        }))
+        .await
+        .expect("chat should succeed");
+
+    let mut events = vec![];
+    while let Some(event) = stream.next_event().await {
+        events.push(event.expect("event should parse"));
+    }
+
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, StreamEvent::ThinkCredential { .. })),
+        "a thinking block without a signature carries no credential, events: {events:?}"
+    );
+    assert!(
+        events.iter().any(|e| matches!(e, StreamEvent::ThinkBlockEnd)),
+        "the thinking block boundary must be emitted regardless of credential presence, events: {events:?}"
+    );
+}
+
 }
 
 mod google_tests {
+use mirri_kosong::provider::ThinkCredentialWireKind;
 use mirri_kosong::{ChatProvider, GoogleGenAIProvider, StreamEvent};
 use serde_json::json;
 use wiremock::{Mock, MockServer, ResponseTemplate, matchers::*};
@@ -767,6 +971,139 @@ async fn should_emit_think_delta_when_thought_content_is_present() {
     assert_eq!(done.as_deref(), Some("completed"));
 }
 
+/// Given a thought part carrying a `thoughtSignature` on a chunk that also
+/// reports `modelVersion`, When the stream is consumed, Then the signature
+/// must be emitted as a ThoughtSignature credential tagged with that model,
+/// immediately before the thought block boundary.
+#[tokio::test]
+async fn should_capture_thought_signature_when_thought_part_carries_it() {
+    let server = MockServer::start().await;
+
+    mount_sse(
+        &server,
+        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"thought\":true,\"text\":\"reasoning\",\"thoughtSignature\":\"ts-1\"}],\"role\":\"model\"},\"finishReason\":\"STOP\"}],\"modelVersion\":\"gemini-test\"}\n\n",
+    )
+    .await;
+
+    let provider = GoogleGenAIProvider::new("test-key".to_string(), format!("{}/v1beta", server.uri()));
+
+    let mut stream = provider
+        .chat(json!({
+            "model": "gemini-2.0-flash",
+            "contents": [{"role": "user", "parts": [{"text": "what is 40+2"}]}],
+        }))
+        .await
+        .expect("chat should succeed");
+
+    let events = collect_events(&mut stream).await;
+
+    let credential = events
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                StreamEvent::ThinkCredential { kind, source_model }
+                    if kind == &ThinkCredentialWireKind::ThoughtSignature("ts-1".to_string())
+                        && source_model == "gemini-test"
+            )
+        })
+        .expect("expected a ThoughtSignature credential for the signed thought part");
+    let block_end = events
+        .iter()
+        .position(|e| matches!(e, StreamEvent::ThinkBlockEnd))
+        .expect("expected a ThinkBlockEnd event for the thought part");
+    assert_eq!(
+        credential + 1,
+        block_end,
+        "the credential must be emitted immediately before its block boundary, events: {events:?}"
+    );
+}
+
+/// Given a thought part without any signature, When the stream is consumed,
+/// Then the thought block boundary must still be emitted (block attribution
+/// must not depend on a credential being present).
+#[tokio::test]
+async fn should_emit_think_block_end_when_thought_part_has_no_signature() {
+    let server = MockServer::start().await;
+
+    mount_sse(
+        &server,
+        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"thought\":true,\"text\":\"reasoning\"}],\"role\":\"model\"},\"finishReason\":\"STOP\"}],\"modelVersion\":\"gemini-test\"}\n\n",
+    )
+    .await;
+
+    let provider = GoogleGenAIProvider::new("test-key".to_string(), format!("{}/v1beta", server.uri()));
+
+    let mut stream = provider
+        .chat(json!({
+            "model": "gemini-2.0-flash",
+            "contents": [{"role": "user", "parts": [{"text": "what is 40+2"}]}],
+        }))
+        .await
+        .expect("chat should succeed");
+
+    let events = collect_events(&mut stream).await;
+
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, StreamEvent::ThinkCredential { .. })),
+        "an unsigned thought part carries no credential, events: {events:?}"
+    );
+    assert!(
+        events.iter().any(|e| matches!(e, StreamEvent::ThinkBlockEnd)),
+        "the thought block boundary must be emitted regardless of credential presence, events: {events:?}"
+    );
+}
+
+/// Given a function-call part carrying a `thoughtSignature`, When the stream
+/// is consumed, Then the signature must be emitted as a ThoughtSignature
+/// credential BEFORE the ToolCall event — the downstream pump flushes the
+/// residual think buffer when it sees the ToolCall, so the credential has to
+/// be already out by then.
+#[tokio::test]
+async fn should_capture_thought_signature_when_function_call_part_carries_it() {
+    let server = MockServer::start().await;
+
+    mount_sse(
+        &server,
+        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"get_weather\",\"args\":{\"city\":\"SF\"}},\"thoughtSignature\":\"ts-2\"}],\"role\":\"model\"},\"finishReason\":\"STOP\"}],\"modelVersion\":\"gemini-test\"}\n\n",
+    )
+    .await;
+
+    let provider = GoogleGenAIProvider::new("test-key".to_string(), format!("{}/v1beta", server.uri()));
+
+    let mut stream = provider
+        .chat(json!({
+            "model": "gemini-2.0-flash",
+            "contents": [{"role": "user", "parts": [{"text": "weather in SF"}]}],
+        }))
+        .await
+        .expect("chat should succeed");
+
+    let events = collect_events(&mut stream).await;
+
+    let credential = events
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                StreamEvent::ThinkCredential { kind, source_model }
+                    if kind == &ThinkCredentialWireKind::ThoughtSignature("ts-2".to_string())
+                        && source_model == "gemini-test"
+            )
+        })
+        .expect("expected a ThoughtSignature credential for the signed function call");
+    let tool_call = events
+        .iter()
+        .position(|e| matches!(e, StreamEvent::ToolCall { .. }))
+        .expect("expected a ToolCall event");
+    assert!(
+        credential < tool_call,
+        "the credential must precede the ToolCall (index {credential} vs {tool_call}), events: {events:?}"
+    );
+}
+
 /// Given a streaming response with `MAX_TOKENS` finish reason, When the
 /// stream is consumed, Then `Done` should carry stop reason "truncated".
 #[tokio::test]
@@ -910,6 +1247,7 @@ async fn should_return_error_when_api_returns_non_success_status() {
 }
 
 mod openai_responses_tests {
+use mirri_kosong::provider::ThinkCredentialWireKind;
 use mirri_kosong::{ChatProvider, OpenAIResponsesProvider, StreamEvent};
 use serde_json::json;
 use wiremock::{Mock, MockServer, ResponseTemplate, matchers::*};
@@ -1477,6 +1815,59 @@ async fn should_return_error_when_api_returns_non_success_status() {
     assert!(
         err.contains("401"),
         "error should mention the status code, got: {err}"
+    );
+}
+
+/// Given a completed response whose output contains a `reasoning` item
+/// carrying `encrypted_content`, When the stream is consumed, Then the
+/// encrypted payload must be emitted as an EncryptedContent credential
+/// tagged with the response model, followed by the reasoning item's block
+/// boundary.
+#[tokio::test]
+async fn should_capture_encrypted_content_when_completed_response_has_reasoning_item() {
+    let server = MockServer::start().await;
+
+    mount_sse(
+        &server,
+        "event: response.reasoning.delta\n\
+         data: {\"type\":\"response.reasoning.delta\",\"delta\":\"Let me think\"}\n\n\
+         event: response.completed\n\
+         data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"model\":\"gpt-test\",\"output\":[{\"type\":\"reasoning\",\"id\":\"rs_1\",\"encrypted_content\":\"enc-1\"},{\"type\":\"function_call\",\"id\":\"fc_1\",\"name\":\"get_weather\",\"call_id\":\"call_abc\",\"arguments\":\"{\\\"city\\\":\\\"SF\\\"}\"}]}}\n\n",
+    )
+    .await;
+
+    let provider = OpenAIResponsesProvider::new("test-key".to_string(), format!("{}/v1", server.uri()));
+
+    let mut stream = provider
+        .chat(json!({
+            "model": "gpt-test",
+            "input": "weather in SF",
+            "stream": true,
+        }))
+        .await
+        .expect("chat should succeed");
+
+    let events = collect_events(&mut stream).await;
+
+    let credential = events
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                StreamEvent::ThinkCredential { kind, source_model }
+                    if kind == &ThinkCredentialWireKind::EncryptedContent("enc-1".to_string())
+                        && source_model == "gpt-test"
+            )
+        })
+        .expect("expected an EncryptedContent credential for the reasoning item");
+    let block_end = events
+        .iter()
+        .position(|e| matches!(e, StreamEvent::ThinkBlockEnd))
+        .expect("expected a ThinkBlockEnd event for the reasoning item");
+    assert_eq!(
+        credential + 1,
+        block_end,
+        "the credential must be emitted immediately before its block boundary, events: {events:?}"
     );
 }
 
@@ -2408,6 +2799,8 @@ fn event_type_name(event: &StreamEvent) -> &'static str {
         StreamEvent::Usage { .. } => "Usage",
         StreamEvent::Done { .. } => "Done",
         StreamEvent::Error { .. } => "Error",
+        StreamEvent::ThinkCredential { .. } => "ThinkCredential",
+        StreamEvent::ThinkBlockEnd => "ThinkBlockEnd",
     }
 }
 

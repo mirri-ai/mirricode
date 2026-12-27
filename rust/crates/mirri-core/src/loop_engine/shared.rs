@@ -14,6 +14,7 @@ use crate::cancel::CancelToken;
 use crate::error::{EngineError, EngineResult};
 use crate::llm::{LlmEvent, LlmEventStream, LlmToolCall, LlmUsage, StopReason};
 use crate::loop_engine::events::{LiveEvent, LiveEventCallback};
+use crate::message::ThinkCredentials;
 
 /// The user-facing message of a turn aborted by the [`crate::loop_engine`]'s
 /// turn-abort guard — the engine-loop-generic wording (the loop only knows
@@ -131,17 +132,42 @@ pub(crate) fn normalize_stop_reason(raw: &str, has_tool_calls: bool) -> StopReas
 // Stream consumption (shared core)
 // ---------------------------------------------------------------------------
 
+/// One thinking block, at the provider's block granularity (thinking-replay
+/// ADR-006: never a whole-step join — a provider may interleave several
+/// blocks that each carry their own credential).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThinkBlock {
+    /// The block's thinking text. Empty for a credential-only block
+    /// (redacted thinking / signature-only).
+    pub text: String,
+    /// The block's replay credential, when the provider sent one.
+    pub credentials: Option<ThinkCredentials>,
+}
+
 /// All data collected from consuming an [`LlmEventStream`].
 ///
 /// Both the retry path and the compaction round need to drain an
 /// `LlmEventStream` into structured data. This struct holds the raw collected
 /// fields; each caller then assembles its own result type from it.
 #[derive(Default)]
-pub(crate) struct CollectedStream {
+pub struct CollectedStream {
     /// Concatenated text from `TextPart` events.
     pub text_parts: Vec<String>,
     /// Concatenated thinking/reasoning text from `ThinkPart` events.
     pub think_parts: Vec<String>,
+    /// The thinking blocks at block granularity (thinking-replay ADR-006):
+    /// each `ThinkPart` closes one block and takes the credential that
+    /// arrived for it, if any.
+    pub think_blocks: Vec<ThinkBlock>,    /// Thinking text that arrived as `ThinkDelta`s for a block that has not
+    /// closed yet. Closed blocks carry their text in `think_blocks`; this is
+    /// the OPEN block only, so a stream that ends without its boundary still
+    /// keeps the thinking the user already saw, in place.
+    pub open_think_text: String,
+    /// The credential that has arrived but whose block has not closed yet
+    /// (`ThinkCredential` precedes its block's `ThinkPart`). A residue left
+    /// here at stream end is a credential without a block — folded by the
+    /// caller (`consume_stream`), never dropped.
+    pub pending_credential: Option<ThinkCredentials>,
     /// Tool calls from `ToolCall` events.
     pub tool_calls: Vec<LlmToolCall>,
     /// Token usage from the `Usage` event (if any).
@@ -179,7 +205,7 @@ impl CollectedStream {
 /// If `live_callback` is `Some`, incremental delta events (`TextDelta`,
 /// `ThinkDelta`, `ToolCallPart`) are forwarded to it. Block-level events are
 /// always collected into the returned [`CollectedStream`].
-pub(crate) async fn collect_stream_events(
+pub async fn collect_stream_events(
     stream: LlmEventStream,
     live_callback: Option<&LiveEventCallback>,
 ) -> CollectedStream {
@@ -256,6 +282,7 @@ fn collect_llm_event(
             }
         }
         LlmEvent::ThinkDelta { text } => {
+            collected.open_think_text.push_str(&text);
             if let Some(cb) = live_callback {
                 cb(LiveEvent::ThinkDelta { text });
             }
@@ -279,7 +306,19 @@ fn collect_llm_event(
             collected.text_parts.push(text);
         }
         LlmEvent::ThinkPart { text } => {
+            // One `ThinkPart` closes one thinking block: the credential that
+            // arrived for it rides along (and is cleared), so consecutive
+            // blocks never share or swap credentials. The open block's delta
+            // accumulator is reset — its text landed as this part.
+            collected.think_blocks.push(ThinkBlock {
+                text: text.clone(),
+                credentials: collected.pending_credential.take(),
+            });
             collected.think_parts.push(text);
+            collected.open_think_text.clear();
+        }
+        LlmEvent::ThinkCredential { credentials } => {
+            collected.pending_credential = Some(credentials);
         }
         LlmEvent::ToolCall {
             tool,

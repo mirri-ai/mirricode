@@ -1502,65 +1502,87 @@ impl PermissionPolicy for WorkspaceBoundaryPolicy {
         if !BOUNDARY_TOOLS.contains(&ctx.tool_name) {
             return PermissionPolicyResult::Pass;
         }
-        let Some(path_arg) = ctx.args.get("path").and_then(|value| value.as_str()) else {
-            return PermissionPolicyResult::Pass;
-        };
-        if path_arg.is_empty() {
+        // Read's canonical shape is `reads[]` (one or more files); Write /
+        // Edit / Glob / Grep / ReadMediaFile keep the top-level `path`.
+        // Collect the candidate paths from whichever shape the args carry,
+        // then adjudicate the first outside one — a missed shape here makes
+        // the boundary gate silently Pass (the regression the batch-read
+        // shape introduced).
+        let mut candidate_paths: Vec<&str> = Vec::new();
+        if let Some(reads) = ctx.args.get("reads").and_then(|value| value.as_array()) {
+            for entry in reads {
+                if let Some(path) = entry.get("path").and_then(|value| value.as_str()) {
+                    candidate_paths.push(path);
+                }
+            }
+        } else if let Some(path_arg) = ctx.args.get("path").and_then(|value| value.as_str()) {
+            candidate_paths.push(path_arg);
+        }
+        if candidate_paths.is_empty() {
             return PermissionPolicyResult::Pass;
         }
 
-        let PathClassification::Outside(canonical) = workspace_paths.classify(Path::new(path_arg))
-        else {
-            // Inside → the regular policies decide (session approvals,
-            // default-approve, ...); Escape → refused at the tool layer
-            // before the chain ever runs.
-            return PermissionPolicyResult::Pass;
-        };
-
-        // `path:` rules, first match wins. Only rules carrying the `path:`
-        // prefix are interpreted here — the tool-name DSL
-        // (`match_permission_rule`) is a dead end and stays untouched (plan
-        // D2). A malformed glob never matches (the rule is skipped).
-        let matched = ctx.rules.iter().find(|rule| {
-            let Some(suffix) = rule.pattern.strip_prefix("path:") else {
-                return false;
+        for path_arg in candidate_paths {
+            if path_arg.is_empty() {
+                continue;
+            }
+            let PathClassification::Outside(canonical) =
+                workspace_paths.classify(Path::new(path_arg))
+            else {
+                // Inside → the regular policies decide (session approvals,
+                // default-approve, ...); Escape → refused at the tool layer
+                // before the chain ever runs.
+                continue;
             };
-            Glob::new(suffix)
-                .map(|glob| glob.compile_matcher().is_match(&canonical))
-                .unwrap_or(false)
-        });
 
-        let grant_dir = grant_dir_for(ctx.tool_name, &canonical);
-        match matched {
-            Some(rule) if rule.decision == RuleDecision::Deny => PermissionPolicyResult::Deny {
-                reason: Some("outside-sandbox path rule".into()),
-                // Plan D4: every outside-sandbox denial carries the
-                // NEVER-bypass contract — the model must not route around
-                // the declined rule through other tools or spellings.
-                message: Some(format!(
-                    "access to paths matching '{}' is denied by rule. \
-                     {OUTSIDE_SANDBOX_DENIAL_CONTRACT}",
-                    rule.pattern
-                )),
-            },
-            Some(rule) if rule.decision == RuleDecision::Allow => PermissionPolicyResult::Approve {
-                reason: Some("outside-sandbox path rule".into()),
-            },
-            Some(_) => PermissionPolicyResult::Ask {
-                reason: Some("outside-sandbox path rule".into()),
-                grant_dir: Some(grant_dir),
-                hint: None,
-                deny_when_unattended: false,
-                never_auto_approve: false,
-            },
-            None => PermissionPolicyResult::Ask {
-                reason: Some("the path is outside the workspace sandbox".into()),
-                grant_dir: Some(grant_dir),
-                hint: None,
-                deny_when_unattended: false,
-                never_auto_approve: false,
-            },
+            // `path:` rules, first match wins. Only rules carrying the `path:`
+            // prefix are interpreted here — the tool-name DSL
+            // (`match_permission_rule`) is a dead end and stays untouched (plan
+            // D2). A malformed glob never matches (the rule is skipped).
+            let matched = ctx.rules.iter().find(|rule| {
+                let Some(suffix) = rule.pattern.strip_prefix("path:") else {
+                    return false;
+                };
+                Glob::new(suffix)
+                    .map(|glob| glob.compile_matcher().is_match(&canonical))
+                    .unwrap_or(false)
+            });
+
+            let grant_dir = grant_dir_for(ctx.tool_name, &canonical);
+            return match matched {
+                Some(rule) if rule.decision == RuleDecision::Deny => PermissionPolicyResult::Deny {
+                    reason: Some("outside-sandbox path rule".into()),
+                    // Plan D4: every outside-sandbox denial carries the
+                    // NEVER-bypass contract — the model must not route around
+                    // the declined rule through other tools or spellings.
+                    message: Some(format!(
+                        "access to paths matching '{}' is denied by rule. \
+                         {OUTSIDE_SANDBOX_DENIAL_CONTRACT}",
+                        rule.pattern
+                    )),
+                },
+                Some(rule) if rule.decision == RuleDecision::Allow => {
+                    PermissionPolicyResult::Approve {
+                        reason: Some("outside-sandbox path rule".into()),
+                    }
+                }
+                Some(_) => PermissionPolicyResult::Ask {
+                    reason: Some("outside-sandbox path rule".into()),
+                    grant_dir: Some(grant_dir),
+                    hint: None,
+                    deny_when_unattended: false,
+                    never_auto_approve: false,
+                },
+                None => PermissionPolicyResult::Ask {
+                    reason: Some("the path is outside the workspace sandbox".into()),
+                    grant_dir: Some(grant_dir),
+                    hint: None,
+                    deny_when_unattended: false,
+                    never_auto_approve: false,
+                },
+            };
         }
+        PermissionPolicyResult::Pass
     }
 }
 
@@ -2999,6 +3021,107 @@ mod tests {
                 );
             }
             other => panic!("an outside read must ask, got {other:?}"),
+        }
+    }
+
+    /// Given a Read call in the canonical `reads[]` shape (the only shape the
+    /// pipeline hands the policy chain after preflight hoisting), When an
+    /// entry targets a file outside the sandbox, Then the boundary policy
+    /// still asks with the parent grant_dir — the extraction must not
+    /// silently Pass just because the path moved off the top-level `path`
+    /// key (the regression the batch-read shape introduced).
+    #[test]
+    fn should_ask_when_a_reads_entry_targets_an_outside_path() {
+        let (root, outside, file) = outside_file_fixture();
+        let policy =
+            WorkspaceBoundaryPolicy::new(Some(Arc::new(WorkspacePaths::new(root.path().into()))));
+        let args = serde_json::json!({ "reads": [{ "path": file }] });
+        match evaluate_boundary(&policy, "Read", &args, &[]) {
+            PermissionPolicyResult::Ask {
+                reason, grant_dir, ..
+            } => {
+                assert_eq!(
+                    reason.as_deref(),
+                    Some("the path is outside the workspace sandbox")
+                );
+                assert_eq!(
+                    grant_dir.as_deref(),
+                    Some(outside.path().canonicalize().unwrap().as_path())
+                );
+            }
+            other => panic!("an outside batch-read entry must ask, got {other:?}"),
+        }
+    }
+
+    /// Given a Read call in the canonical `reads[]` shape where every entry
+    /// targets a file outside the sandbox, When the first entry's ask is
+    /// resolved (the boundary policy consults entries in order and stops at
+    /// the first outside target), Then the ask names that entry's parent as
+    /// the grant_dir — the multi-entry shape still yields one deterministic
+    /// ask, not a Pass.
+    #[test]
+    fn should_ask_for_the_first_outside_entry_when_a_batch_spans_multiple_outside_dirs() {
+        let (root, outside, file) = outside_file_fixture();
+        let other_outside = tempfile::tempdir().unwrap();
+        let other_file = other_outside.path().join("other.txt");
+        std::fs::write(&other_file, "other").unwrap();
+        let policy =
+            WorkspaceBoundaryPolicy::new(Some(Arc::new(WorkspacePaths::new(root.path().into()))));
+        let args = serde_json::json!({
+            "reads": [
+                { "path": file },
+                { "path": other_file.canonicalize().unwrap() }
+            ]
+        });
+        match evaluate_boundary(&policy, "Read", &args, &[]) {
+            PermissionPolicyResult::Ask { grant_dir, .. } => assert_eq!(
+                grant_dir.as_deref(),
+                Some(outside.path().canonicalize().unwrap().as_path()),
+                "the first outside entry's parent is the grant dir"
+            ),
+            other => panic!("a batch with outside entries must ask, got {other:?}"),
+        }
+    }
+
+    /// Given a Read call in the canonical `reads[]` shape whose entries are
+    /// all inside the sandbox, When the boundary policy evaluates it, Then it
+    /// passes — the reads[] extraction must not turn inside reads into asks.
+    #[test]
+    fn should_pass_when_every_reads_entry_is_inside_the_workspace() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("a.txt"), "a").unwrap();
+        std::fs::write(root.path().join("b.txt"), "b").unwrap();
+        let policy =
+            WorkspaceBoundaryPolicy::new(Some(Arc::new(WorkspacePaths::new(root.path().into()))));
+        let args = serde_json::json!({
+            "reads": [
+                { "path": root.path().join("a.txt") },
+                { "path": root.path().join("b.txt") }
+            ]
+        });
+        let result = evaluate_boundary(&policy, "Read", &args, &[]);
+        assert!(matches!(result, PermissionPolicyResult::Pass));
+    }
+
+    /// Given an Edit call in the canonical `changes[]` shape, When the path
+    /// is outside the sandbox, Then the boundary policy still asks with the
+    /// parent grant_dir — Edit's canonical shape keeps the top-level `path`
+    /// key, and the extraction must not regress it either.
+    #[test]
+    fn should_ask_when_an_edit_targets_an_outside_path_in_the_changes_shape() {
+        let (root, outside, file) = outside_file_fixture();
+        let policy =
+            WorkspaceBoundaryPolicy::new(Some(Arc::new(WorkspacePaths::new(root.path().into()))));
+        let args = serde_json::json!({
+            "path": file,
+            "changes": [{ "old": "s3cret", "new": "renamed" }]
+        });
+        match evaluate_boundary(&policy, "Edit", &args, &[]) {
+            PermissionPolicyResult::Ask { grant_dir, .. } => assert_eq!(
+                grant_dir.as_deref(),
+                Some(outside.path().canonicalize().unwrap().as_path())
+            ),
+            other => panic!("an outside edit must ask in the changes[] shape, got {other:?}"),
         }
     }
 

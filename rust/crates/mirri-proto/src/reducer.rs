@@ -1875,18 +1875,23 @@ struct MaterializationPlan {
 /// Mirror of live `is_vacuous_content_part` for the raw wire part JSON:
 /// only text-bearing parts can be vacuous (whitespace-only); media
 /// parts (image/audio/video/file, and unknown types) never are. TS
-/// think parts carry the text under `"think"`, rust's under `"text"`.
+/// think parts carry the text under `"think"`, rust's under `"text"`,
+/// and a think part carrying replay `credentials` is never vacuous even
+/// with empty text (a redacted-thinking block is real content).
 fn is_vacuous_part(part: &serde_json::Value) -> bool {
     match part.get("type").and_then(serde_json::Value::as_str) {
         Some("text") => part
             .get("text")
             .and_then(serde_json::Value::as_str)
             .is_none_or(|text| text.trim().is_empty()),
-        Some("think") => part
-            .get("think")
-            .or_else(|| part.get("text"))
-            .and_then(serde_json::Value::as_str)
-            .is_none_or(|text| text.trim().is_empty()),
+        Some("think") => {
+            part.get("credentials").is_none()
+                && part
+                    .get("think")
+                    .or_else(|| part.get("text"))
+                    .and_then(serde_json::Value::as_str)
+                    .is_none_or(|text| text.trim().is_empty())
+        }
         _ => false,
     }
 }
@@ -2165,7 +2170,8 @@ fn plan_materialization_with_limits(
                             {
                                 // Whitespace-only text parts stay vacuous; media parts and TS think
                                 // parts (keyed "think") always carry content — mirror of live
-                                // `is_vacuous_content_part` (context_memory/mod.rs:962-971).
+                                // `is_vacuous_content_part`. A credential-bearing think part is
+                                // never vacuous either (its empty text still carries replay data).
                                 let vacuous = raw.get("part").is_none_or(is_vacuous_part);
                                 if !vacuous {
                                     step.has_content = true;
@@ -3285,6 +3291,40 @@ mod tests {
         // drops (context_memory/mod.rs:1036-1045)
         assert_eq!(plan.entry_slot, vec![Some(0), Some(0), Some(0)]);
         assert_eq!(plan.slot_survives, vec![false]);
+    }
+
+    #[test]
+    fn should_keep_step_alive_when_empty_think_part_carries_credentials() {
+        // Given a credential-only think block — the redacted-thinking shape:
+        // empty text, but a vendor credential that must be sent back
+        let loop_events = vec![
+            serde_json::json!({"type": "step.begin", "uuid": "s1"}),
+            serde_json::json!({
+                "type": "think.part", "uuid": "s1",
+                "part": {
+                    "type": "think", "text": "",
+                    "credentials": {
+                        "sourceModel": "claude-sonnet-4-5",
+                        "kind": {"redactedData": "redacted-1"}
+                    }
+                }
+            }),
+            serde_json::json!({"type": "step.end", "uuid": "s1"}),
+        ];
+        let timeline = vec![
+            TimelineEntry::LoopEvent { index: 0 },
+            TimelineEntry::LoopEvent { index: 1 },
+            TimelineEntry::LoopEvent { index: 2 },
+        ];
+
+        // When the fold runs
+        let plan = plan_materialization(&timeline, &[], &loop_events, None);
+
+        // Then the step survives — mirror of live `is_vacuous_content_part`,
+        // where a credential-bearing empty Think block is not vacuous
+        // (dropping it would lose the credential)
+        assert_eq!(plan.entry_slot, vec![Some(0), Some(0), Some(0)]);
+        assert_eq!(plan.slot_survives, vec![true]);
     }
 
     #[test]

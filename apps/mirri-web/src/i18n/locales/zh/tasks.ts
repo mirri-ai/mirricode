@@ -1,7 +1,10 @@
 export default {
   tag: '任务',
   summary: '{run} 运行中 · {done} 完成',
-  stop: 'stop',
+  stop: '停止',
+  /** 任务坞批次行里单个成员停止入口的可访问名：屏幕上可能同时有多个
+   *  “停止”按钮，单靠可见文案无法区分停的是哪个成员（US5.1）。 */
+  stopMember: '停止 {name}',
   defaultDescription: '后台任务',
   dockTasks: '后台任务',
   dockBash: '后台 Bash',

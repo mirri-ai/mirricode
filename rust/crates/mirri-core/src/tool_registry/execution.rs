@@ -40,11 +40,12 @@ use crate::hooks::{
 use crate::tool::{
     ExecutableToolContext, ExecutionPlan, Tool, ToolFuture, ToolProgressHandle, ToolResult,
 };
-use crate::tool_registry::ToolManager;
+use crate::tool_registry::{OffTableReason, ToolManager};
 use crate::tool_registry::arg_converter::convert_tool_args;
 use crate::tool_registry::args_validator::ValidatorCache;
 use crate::tool_registry::cancellation::{
-    CANCELLED_BY_USER_STOP_NOTE, CancellationClass, cancellation_class_for, not_started_confession,
+    CANCELLED_BY_USER_STOP_NOTE, CancellationClass, cancellation_class_for_origin,
+    not_started_confession,
 };
 use crate::tool_registry::scheduler::{PendingToolTask, schedule_and_execute};
 
@@ -87,6 +88,12 @@ pub struct RejectedToolCall {
 /// 2. Looks up the tool in the registry (builtin → user → MCP)
 /// 3. Converts args (alias remapping, numeric coercion)
 /// 4. Validates args against the tool's JSON Schema
+///
+/// A name that is missing from this turn's table but present somewhere in
+/// the registry is refused with the advice its reason calls for (see
+/// [`off_table_rejection`]) rather than a bare not-found: under progressive
+/// disclosure most off-table names are tools the model simply has not loaded,
+/// and "not found" would teach it the tool does not exist.
 pub fn preflight_tool_call(
     tool_name: &str,
     raw_args: &str,
@@ -98,14 +105,17 @@ pub fn preflight_tool_call(
     let mut args: Value =
         serde_json::from_str(raw_args).unwrap_or_else(|_| Value::Object(Default::default()));
 
-    // Find tool
+    // Find tool. A name missing from the table is not necessarily unknown:
+    // under progressive disclosure it is usually a registered tool the model
+    // has not loaded yet, and the rejection must say which of the two it is
+    // (see `off_table_rejection`).
     let tool = match tools.find_tool(tool_name) {
         Some(t) => t,
         None => {
             return PreflightResult::Rejected(RejectedToolCall {
                 tool_name: tool_name.to_string(),
                 tool_call_id: tool_call_id.to_string(),
-                error: format!("Tool \"{}\" not found", tool_name),
+                error: off_table_rejection(tools, tool_name),
             });
         }
     };
@@ -135,6 +145,102 @@ pub fn preflight_tool_call(
         args,
         tool_call_id: tool_call_id.to_string(),
     })
+}
+
+/// The rejection text for a tool name that does not resolve to this turn's
+/// table.
+///
+/// This is the one place the engine decides what a missing tool means to the
+/// model. A name the registry does not hold at all keeps the plain not-found
+/// wording; a registered but off-table name gets the advice its
+/// [`OffTableReason`] calls for, so the model can tell "load it" from "ask
+/// the user" from "this name is shadowed".
+fn off_table_rejection(tools: &ToolManager, tool_name: &str) -> String {
+    if tools.mcp_unified_facade_active()
+        && let Some((namespace, local)) = facade_hint_for_misnamed_call(tools, tool_name)
+    {
+        return format!(
+            "Tool \"{tool_name}\" is not callable directly. Use CallDynamicTool with \
+             namespace \"{namespace}\" and toolName \"{local}\" (discover tools with \
+             GetDynamicTools first)."
+        );
+    }
+    match tools.off_table_reason(tool_name) {
+        Some(OffTableReason::NotLoaded) if tools.mcp_unified_facade_active() => {
+            if let Some((namespace, local)) =
+                facade_hint_for_qualified_name(tools, tool_name)
+            {
+                format!(
+                    "Tool \"{tool_name}\" is not in the model tool table. Use CallDynamicTool with \
+                     namespace \"{namespace}\" and toolName \"{local}\"."
+                )
+            } else {
+                format!(
+                    "Tool \"{tool_name}\" is not in the model tool table. Use GetDynamicTools to \
+                     list MCP tools, then CallDynamicTool with `namespace` and `toolName`."
+                )
+            }
+        }
+        Some(OffTableReason::NotLoaded) => format!(
+            "Tool \"{tool_name}\" is available but not loaded. Call select_tools with \
+             \"{tool_name}\" to load it, then call it again."
+        ),
+        // A policy-blocked name has two different histories: it was loaded and
+        // a policy now holds it back, or the policy never admitted it at all.
+        // "Loaded but no longer active" would be a false statement of fact to
+        // the second, so the wording follows the entry's load state.
+        Some(OffTableReason::PolicyDenied) if tools.mcp_tool_is_loaded(tool_name) => format!(
+            "Tool \"{tool_name}\" is loaded but no longer active: the current tool policy \
+             blocks it. Ask the user to enable it before calling it again."
+        ),
+        Some(OffTableReason::PolicyDenied) => format!(
+            "Tool \"{tool_name}\" is held back by the current tool policy, so it cannot be \
+             loaded. Ask the user to enable it before calling it again."
+        ),
+        // Reachable when the name is shadowed: a builtin of the same name is
+        // in force, or `select_tools` itself is not part of this turn's table.
+        // (A server that stopped offering a tool, or one registered after the
+        // request went out, is unknown to this view and keeps not-found.)
+        Some(OffTableReason::Unavailable) => format!(
+            "Tool \"{tool_name}\" is shadowed right now: a builtin tool of the same name is \
+             in force. Call that builtin, or do not call this name again."
+        ),
+        None if tools.mcp_unified_facade_active() => {
+            if let Some((namespace, local)) = facade_hint_for_misnamed_call(tools, tool_name) {
+                format!(
+                    "Tool \"{tool_name}\" not found. Did you mean MCP tool \"{local}\" in \
+                     namespace \"{namespace}\"? Call GetDynamicTools, then CallDynamicTool — not \
+                     bare tool names."
+                )
+            } else {
+                format!(
+                    "Tool \"{tool_name}\" not found. MCP tools are invoked via GetDynamicTools + \
+                     CallDynamicTool (namespace + toolName), not bare names or qualified mcp__ keys."
+                )
+            }
+        }
+        None => format!("Tool \"{tool_name}\" not found"),
+    }
+}
+
+fn facade_hint_for_qualified_name(
+    tools: &ToolManager,
+    qualified: &str,
+) -> Option<(String, String)> {
+    let server = tools.mcp_server_for_qualified(qualified)?;
+    let local = qualified.rsplit_once("__").map(|(_, tail)| tail.to_string())?;
+    Some((server, local))
+}
+
+fn facade_hint_for_misnamed_call(tools: &ToolManager, name: &str) -> Option<(String, String)> {
+    if name.starts_with("mcp__") {
+        return facade_hint_for_qualified_name(tools, name);
+    }
+    let servers = tools.find_mcp_servers_for_local_tool(name);
+    if servers.len() == 1 {
+        return Some((servers[0].clone(), name.to_string()));
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -167,9 +273,13 @@ pub struct PreparedToolCall {
     /// (ADR-010: the private-network exemption payload). `None` for the
     /// vast majority of calls.
     pub approval_metadata: Option<serde_json::Value>,
+    /// The turn's registry, for a call whose tool changes the turn's own
+    /// view (see [`crate::tool::TurnScope`]). Captured at prepare time so it
+    /// travels with THIS call — never stored on the shared tool instance.
+    pub turn_scope: Option<std::sync::Arc<dyn crate::tool::TurnScope>>,
     /// The kill mode the engine recorded for this call, from the registry
     /// that owns the tool's execution (see
-    /// [`cancellation_class_for`]).
+    /// [`cancellation_class_for`](crate::tool_registry::cancellation_class_for)).
     /// Recorded here, where the tool is resolved, and carried onto
     /// [`PendingToolTask`] so the
     /// scheduler can word an abandonment without re-resolving the registry.
@@ -212,7 +322,7 @@ pub struct SyntheticToolCall {
 /// 5. `authorize_tool_execution` — permission gate (block/synthetic)
 ///
 /// `tools` resolves the call's kill class
-/// ([`cancellation_class_for`])
+/// ([`cancellation_class_for`](crate::tool_registry::cancellation_class_for))
 /// from the registry that owns the tool, recorded on the prepared call.
 pub async fn prepare_tool_call(
     valid: ValidatedToolCall,
@@ -222,12 +332,50 @@ pub async fn prepare_tool_call(
     hooks: &dyn LoopHooks,
     tools: &ToolManager,
 ) -> EngineResult<PrepareResult> {
+    prepare_tool_call_in_turn(valid, turn_id, step, cancel, hooks, tools, None).await
+}
+
+/// [`prepare_tool_call`] running inside a turn whose registry is
+/// `turn_registry`.
+///
+async fn prepare_tool_call_with_turn(
+    valid: ValidatedToolCall,
+    turn_id: &str,
+    step: u32,
+    cancel: &CancelToken,
+    hooks: &dyn LoopHooks,
+    tools: &ToolManager,
+    turn_registry: Option<crate::turn_flow::TurnToolHandles>,
+) -> EngineResult<PrepareResult> {
+    prepare_tool_call_in_turn(valid, turn_id, step, cancel, hooks, tools, turn_registry).await
+}
+
+async fn prepare_tool_call_in_turn(
+    valid: ValidatedToolCall,
+    turn_id: &str,
+    step: u32,
+    cancel: &CancelToken,
+    hooks: &dyn LoopHooks,
+    tools: &ToolManager,
+    turn_registry: Option<crate::turn_flow::TurnToolHandles>,
+) -> EngineResult<PrepareResult> {
     let ValidatedToolCall {
         tool,
         args,
         tool_call_id,
     } = valid;
-    let tool_name = tool.name().to_string();
+    let mut tool = tool;
+    let mut tool_name = tool.name().to_string();
+    // The turn's registry rides the CALL, not the tool: `select_tools` is one
+    // shared tool object, and a batch may run several of its calls
+    // concurrently — a binding stored on the instance would be overwritten by
+    // whichever call prepared last. The scope captured here belongs to this
+    // call and is handed to it at execution (`ExecutableToolContext`).
+    let turn_scope: Option<std::sync::Arc<dyn crate::tool::TurnScope>> =
+        turn_registry.as_ref().map(|registry| {
+            std::sync::Arc::new(crate::tool::TurnRegistry(Arc::clone(registry)))
+                as std::sync::Arc<dyn crate::tool::TurnScope>
+        });
 
     // 1. prepare_tool_execution hook
     let prepare_ctx = PrepareToolContext {
@@ -263,6 +411,49 @@ pub async fn prepare_tool_call(
 
     // 2. rewrite_tool_input hook
     hooks.rewrite_tool_input(&tool_name, &mut effective_args)?;
+
+    // 2b. MCP unified façade: expand CallDynamicTool → qualified MCP tool before
+    // resolve_execution and authorization (same permission surface as a direct call).
+    if tool_name == crate::tool_registry::CALL_DYNAMIC_TOOL_NAME {
+        match crate::tools::mcp_facade::expand_call_dynamic_for_prepare(
+            tools,
+            turn_registry.as_ref(),
+            &effective_args,
+        ) {
+            Ok(expanded) => {
+                tool = expanded.tool;
+                tool_name = expanded.qualified_name;
+                effective_args = expanded.args;
+            }
+            Err(message) => {
+                return Ok(PrepareResult::Synthetic(SyntheticToolCall {
+                    tool_call_id,
+                    tool_name: crate::tool_registry::CALL_DYNAMIC_TOOL_NAME.to_string(),
+                    args: effective_args,
+                    result: ToolResult::error(message),
+                }));
+            }
+        }
+    }
+
+    // 3a. The table gate — defence in depth, not a live path. Every caller
+    // today (`run_tool_batch`) hands preflight and prepare the SAME view, so
+    // the two never disagree and this cannot fire. It is kept so that an
+    // off-table call stays refusable if a future caller ever validates
+    // against one view and prepares against another: the refusal is worded by
+    // the same function preflight uses, so the model gets one story either
+    // way.
+    let served = tools.is_tool_served(&tool_name)
+        || (tools.mcp_unified_facade_active()
+            && tools.find_mcp_tool_for_facade_execution(&tool_name).is_some());
+    if !served {
+        return Ok(PrepareResult::Synthetic(SyntheticToolCall {
+            tool_call_id,
+            tool_name: tool_name.clone(),
+            args: effective_args,
+            result: ToolResult::error(off_table_rejection(tools, &tool_name)),
+        }));
+    }
 
     // 3. resolve_execution (tool builds its execution plan)
     let execution = tool
@@ -336,13 +527,21 @@ pub async fn prepare_tool_call(
     };
 
     Ok(PrepareResult::Ready(PreparedToolCall {
-        cancellation_class: cancellation_class_for(&tool_name, tools),
+        // Resolved from the same registry view that produced `tool` above,
+        // so the kill class always describes the implementation this call
+        // actually runs (a frozen turn view classifies off-table names as
+        // `None` — generic — because it resolved no tool for them).
+        cancellation_class: cancellation_class_for_origin(
+            &tool_name,
+            tools.execution_origin(&tool_name),
+        ),
         tool_call_id,
         tool_name,
         args: effective_args,
         plan,
         execute,
         approval_metadata,
+        turn_scope,
     }))
 }
 
@@ -361,6 +560,8 @@ pub struct ExecuteToolBatchInputs<'a> {
     pub live_callback: Option<&'a crate::loop_engine::LiveEventCallback>,
     pub hooks: &'a dyn LoopHooks,
     pub wait_registry: Option<&'a std::sync::Arc<crate::turn_flow::WaitRegistry>>,
+    /// The turn's registry: the scope every call of this batch carries.
+    pub turn_registry: Option<crate::turn_flow::TurnToolHandles>,
 }
 
 /// Execute a batch of tool calls: schedule, execute, finalize.
@@ -379,7 +580,7 @@ pub struct ExecuteToolBatchInputs<'a> {
 /// Returns `(tool_call_id, ToolResult)` pairs. The caller is responsible for
 /// re-ordering by matching `tool_call_id` against the original provider order.
 pub async fn execute_tool_batch(inputs: ExecuteToolBatchInputs<'_>) -> Vec<(String, ToolResult)> {
-    let ExecuteToolBatchInputs { ready, blocked, synthetic, turn_id, step, cancel, live_callback, hooks, wait_registry } = inputs;
+    let ExecuteToolBatchInputs { ready, blocked, synthetic, turn_id, step, cancel, live_callback, hooks, wait_registry, turn_registry } = inputs;
     let mut results: Vec<(String, ToolResult)> = Vec::new();
 
     // Collect blocked results (error results)
@@ -419,6 +620,14 @@ pub async fn execute_tool_batch(inputs: ExecuteToolBatchInputs<'_>) -> Vec<(Stri
     }
 
     // Schedule and execute ready calls
+    // The turn scope every call of this batch carries (see `TurnScope`):
+    // resolved once, shared by the batch's calls.
+    let turn_scope: Option<std::sync::Arc<dyn crate::tool::TurnScope>> = turn_registry
+        .as_ref()
+        .map(|registry| {
+            std::sync::Arc::new(crate::tool::TurnRegistry(std::sync::Arc::clone(registry)))
+                as std::sync::Arc<dyn crate::tool::TurnScope>
+        });
     let tasks: Vec<PendingToolTask> = ready
         .into_iter()
         .map(|p| {
@@ -447,6 +656,9 @@ pub async fn execute_tool_batch(inputs: ExecuteToolBatchInputs<'_>) -> Vec<(Stri
                 // S5: the turn's origin rides the tool context so the
                 // Agent tool can propagate the lineage into its spawns.
                 turn_origin: hooks.turn_origin(),
+                // The call's own capture wins: a tool that changes the turn's
+                // view must act on the registry ITS call was prepared for.
+                turn_scope: p.turn_scope.clone().or_else(|| turn_scope.clone()),
             };
             PendingToolTask {
                 tool_call_id,
@@ -610,6 +822,10 @@ pub struct RunToolBatchInputs<'a> {
     pub hooks: &'a dyn LoopHooks,
     pub dispatch: Option<&'a mut (dyn FnMut(&DispatchedToolCall<'_>) + Send)>,
     pub wait_registry: Option<&'a std::sync::Arc<crate::turn_flow::WaitRegistry>>,
+    /// The registry the turn runs on, when it is not the agent-wide one: bound
+    /// onto every call so a turn-scoped tool (`select_tools`) writes the view
+    /// the turn actually resolves against.
+    pub turn_registry: Option<crate::turn_flow::TurnToolHandles>,
 }
 
 /// Run the full pipeline for a batch of tool calls.
@@ -631,7 +847,7 @@ pub struct RunToolBatchInputs<'a> {
 ///
 /// Returns `(tool_call_id, ToolResult)` pairs.
 pub async fn run_tool_batch(inputs: RunToolBatchInputs<'_>) -> Vec<(String, ToolResult)> {
-    let RunToolBatchInputs { tool_calls, tools, validators, turn_id, step, cancel, live_callback, hooks, mut dispatch, wait_registry } = inputs;
+    let RunToolBatchInputs { tool_calls, tools, validators, turn_id, step, cancel, live_callback, hooks, mut dispatch, wait_registry, turn_registry } = inputs;
     // Preflight all tool calls
     let mut ready: Vec<PreparedToolCall> = Vec::new();
     let mut blocked: Vec<BlockedToolCall> = Vec::new();
@@ -662,7 +878,7 @@ pub async fn run_tool_batch(inputs: RunToolBatchInputs<'_>) -> Vec<(String, Tool
                 // Keep a copy for the prepare-error path below — the
                 // prepare hook consumes the validated call.
                 let call_args = v.args.clone();
-                match prepare_tool_call(v, turn_id, step, cancel, hooks, tools).await {
+                match prepare_tool_call_with_turn(v, turn_id, step, cancel, hooks, tools, turn_registry.clone()).await {
                     Ok(PrepareResult::Ready(p)) => {
                         notify_dispatched(
                             &mut dispatch,
@@ -724,6 +940,7 @@ pub async fn run_tool_batch(inputs: RunToolBatchInputs<'_>) -> Vec<(String, Tool
         ready,
         blocked,
         synthetic,
+        turn_registry,
         turn_id,
         step,
         cancel,
@@ -910,6 +1127,7 @@ mod tests {
         hooks,
         dispatch: None,
         wait_registry: None,
+        turn_registry: None,
     })
         .await
     }
@@ -1060,6 +1278,7 @@ mod tests {
         hooks: &hooks,
         dispatch: None,
         wait_registry: None,
+        turn_registry: None,
     })
                 .await
             }
@@ -1124,6 +1343,7 @@ mod tests {
         hooks: &hooks,
         dispatch: None,
         wait_registry: None,
+        turn_registry: None,
     })
         .await;
 
