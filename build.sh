@@ -7,8 +7,8 @@
 # for a clean ship build use `./package-desktop.sh` (after this passes).
 #
 #   static gates (pnpm gate, oxlint, root script tests, version check,
-#                 cargo-deny, typecheck) → rust core tests + clippy → web
-#   vitest incl. real-engine e2e → desktop vitest
+#                 cargo-deny, typecheck) → rust core tests + clippy + rustdoc
+#   → web vitest incl. real-engine e2e → desktop vitest
 #
 # Three intentional differences from CI:
 #   - `pnpm install` runs without `--frozen-lockfile` so a local dependency
@@ -16,7 +16,7 @@
 #   - `cargo deny` is skipped when the binary is not installed (CI installs it
 #     in its own job); the skip is reported in the final summary.
 # The web e2e suites run here but are skipped in CI's `pnpm test` — see the
-# Step 6/7 comment.
+# Step 7/8 comment.
 #
 # The web/desktop typecheck and tests do NOT need `build:packages` first: the
 # workspace packages they consume for tests (e2e-harness, protocol) export
@@ -26,7 +26,7 @@
 # Flags:
 #   -x, --skip-tests   skip all test phases (unified gate, oxlint, root script
 #                      tests, version check, cargo-deny, rust workspace tests,
-#                      clippy, web vitest, desktop vitest)
+#                      clippy, rustdoc, web vitest, desktop vitest)
 set -e
 
 cd "$(dirname "$0")"
@@ -114,25 +114,34 @@ if [ "$SKIP_TESTS" -ne 1 ]; then
   echo ""
 
   echo "=== Step 5: Rust clippy (deny warnings) ==="
-  cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets --locked -- -D warnings
+  cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets --all-features --locked -- -D warnings
+  echo ""
+
+  # Doc-link gate, mirroring the CI `Rustdoc (deny doc-link warnings)` step:
+  # `[workspace.lints.rustdoc]` denies broken intra-doc links, redundant
+  # explicit targets, invalid HTML tags and unescaped backticks, so a bad doc
+  # comment fails here rather than surfacing only in CI or a manual
+  # `cargo doc`.
+  echo "=== Step 6: Rustdoc (deny doc-link warnings) ==="
+  cargo doc --manifest-path rust/Cargo.toml --workspace --no-deps --all-features --locked
   echo ""
 
   # The web e2e suites drive the real rust server via rust/target/debug/mirri
   # (they self-skip with MIRRICODE_E2E_SKIP_RUST=1 when it is missing), so
   # build the debug binary first to make them actually run.
-  echo "=== Step 6: Build rust debug binary (for web e2e) ==="
+  echo "=== Step 7: Build rust debug binary (for web e2e) ==="
   cargo build --manifest-path rust/Cargo.toml -p mirri-cli --locked
   echo ""
 
-  echo "=== Step 7: Web tests (vitest, incl. rust-backend e2e) ==="
+  echo "=== Step 8: Web tests (vitest, incl. rust-backend e2e) ==="
   pnpm -C apps/mirri-web run test
   echo ""
 
-  echo "=== Step 8: Desktop tests (vitest) ==="
+  echo "=== Step 9: Desktop tests (vitest) ==="
   pnpm --filter @mirri-ai/mirri-desktop exec vitest run
   echo ""
 else
-  echo "=== Step 3-8: Skipped (-x) ==="
+  echo "=== Step 3-9: Skipped (-x) ==="
   echo ""
 fi
 
