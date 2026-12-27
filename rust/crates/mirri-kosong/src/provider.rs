@@ -55,38 +55,6 @@ pub fn http_client_with_timeouts(
         .build()
 }
 
-#[cfg(test)]
-mod join_url_tests {
-    use super::join_url;
-
-    #[test]
-    fn should_append_the_path_verbatim_when_the_base_has_no_trailing_slash() {
-        assert_eq!(
-            join_url("https://api.moonshot.ai/v1", "/files"),
-            "https://api.moonshot.ai/v1/files"
-        );
-    }
-
-    #[test]
-    fn should_trim_trailing_slashes_from_the_base_before_appending_the_path() {
-        assert_eq!(
-            join_url("https://api.moonshot.ai/v1/", "/files"),
-            "https://api.moonshot.ai/v1/files"
-        );
-    }
-
-    #[test]
-    fn should_not_inject_a_version_segment_when_the_base_has_none() {
-        // A provider whose endpoints carry no version prefix (e.g. GitHub
-        // Copilot's /chat/completions) must keep the bare path — the engine
-        // never guesses a version segment the user did not configure.
-        assert_eq!(
-            join_url("https://api.githubcopilot.com", "/chat/completions"),
-            "https://api.githubcopilot.com/chat/completions"
-        );
-    }
-}
-
 /// Events emitted by a streaming LLM provider.
 ///
 /// These are the logical, normalized events produced by parsing the provider's
@@ -203,4 +171,36 @@ pub trait ChatProvider: Send + Sync {
     /// format; the provider is responsible for authentication headers,
     /// endpoint routing, and error handling for non-success HTTP statuses.
     fn chat(&self, request: Value) -> impl std::future::Future<Output = Result<SseStream>> + Send;
+}
+
+#[cfg(test)]
+mod join_url_tests {
+    use super::join_url;
+
+    #[test]
+    fn should_append_the_path_verbatim_when_the_base_has_no_trailing_slash() {
+        assert_eq!(
+            join_url("https://api.moonshot.ai/v1", "/files"),
+            "https://api.moonshot.ai/v1/files"
+        );
+    }
+
+    #[test]
+    fn should_trim_trailing_slashes_from_the_base_before_appending_the_path() {
+        assert_eq!(
+            join_url("https://api.moonshot.ai/v1/", "/files"),
+            "https://api.moonshot.ai/v1/files"
+        );
+    }
+
+    #[test]
+    fn should_not_inject_a_version_segment_when_the_base_has_none() {
+        // A provider whose endpoints carry no version prefix (e.g. GitHub
+        // Copilot's /chat/completions) must keep the bare path — the engine
+        // never guesses a version segment the user did not configure.
+        assert_eq!(
+            join_url("https://api.githubcopilot.com", "/chat/completions"),
+            "https://api.githubcopilot.com/chat/completions"
+        );
+    }
 }
