@@ -5093,8 +5093,10 @@ async fn should_survive_attach_replay_larger_than_the_outbox_capacity() {
     let terminal_id = terminal["id"].as_str().expect("terminal id").to_string();
 
     // An observer socket attaches and drives a large burst of output: the
-    // PTY reader emits one frame per <=4 KiB read, so 2 MiB of output is
-    // guaranteed to produce >2x OUTBOX_CAPACITY frames (>=489).
+    // PTY reader emits one frame per <=4 KiB read, so 3 MB of output is
+    // guaranteed to produce >2x OUTBOX_CAPACITY frames (>=733 at the 4 KiB
+    // frame ceiling — 2 MB only guarantees 489, which misses the >512 bar
+    // on a platform whose reads come back full-size).
     let mut observer = connected_socket(&server).await;
     let attach = terminal_call(
         &mut observer,
@@ -5111,7 +5113,7 @@ async fn should_survive_attach_replay_larger_than_the_outbox_capacity() {
         json!({
             "session_id": session_id,
             "terminal_id": terminal_id,
-            "data": "head -c 2000000 /dev/zero | tr '\\0' x; m=REPLAY; printf \"\\n$m-END\\n\"\r"
+            "data": "head -c 3000000 /dev/zero | tr '\\0' x; m=REPLAY; printf \"\\n$m-END\\n\"\r"
         }),
     )
     .await;
