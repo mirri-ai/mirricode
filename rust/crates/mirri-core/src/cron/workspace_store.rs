@@ -1,6 +1,6 @@
 //! The workspace-level cron store (stage-2 A.2 / D-M1 / ADR-007): the
 //! single JSON document `<sessions_root>/<workspace_key>/cron/tasks.json`
-//! holding every workspace-scoped [`CronTask`], its run records, and (from
+//! holding every workspace-scoped `CronTask`, its run records, and (from
 //! batch 4b) the pending proposals.
 //!
 //! Conventions — deliberately the session-index family's, not new ones:
