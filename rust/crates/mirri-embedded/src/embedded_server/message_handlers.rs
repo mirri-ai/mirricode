@@ -434,6 +434,21 @@ pub(super) async fn run_engine_turn(inputs: RunEngineTurnInputs) -> Result<TurnE
         // guard anyway, so the turn sees one stable view either way (the
         // per-step `loop_tools` re-read now re-reads the snapshot).
         let tools = agent_tools.read().clone();
+        // This turn runs on `tools` (the snapshot clone above), so tell the
+        // flow that THIS is the registry the turn executes on: `select_tools`
+        // inside it must write here, not into the agent-wide `agent_tools`,
+        // or a load it reports would still be refused by this turn's view
+        // (the model's load → call → "load it first" loop).
+        //
+        // The handle below OWNS the registry for the whole turn: it is built
+        // once here, handed to the flow as a strong `Arc`, and only dropped
+        // when this turn's scope ends — so nothing a step or a tool call
+        // reads can find a dropped registry underneath it. (A `Weak` to a
+        // temporary would be dead by the first step; that is the shape this
+        // wiring must never take again.)
+        let turn_registry: mirri_core::turn_flow::TurnToolHandles =
+            Arc::new(parking_lot::RwLock::new(tools.clone()));
+        turn_flow.set_turn_registry(Arc::clone(&turn_registry));
         // Stall-watchdog feed: the turn's live events (LLM deltas, tool
         // starts/completions, retries) each reset the inactivity deadline,
         // so the bound measures engine silence — a provider that never

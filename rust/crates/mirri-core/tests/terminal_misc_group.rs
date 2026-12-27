@@ -1330,6 +1330,10 @@ struct MockResponse {
     /// When set, the stream ends after the delivered text with no `Usage` and
     /// no `Done` (mid-stream cancellation shape).
     interrupted: bool,
+    /// Credentials to emit, one per thinking block: `(source_model, kind)`.
+    /// They are emitted as `ThinkCredential` events before the block's
+    /// `ThinkPart` — the provider arrival order the pump preserves.
+    think_credentials: Vec<(&'static str, mirri_core::message::ThinkCredentialKind)>,
 }
 
 impl MockResponse {
@@ -1347,6 +1351,7 @@ impl MockResponse {
             },
             error: None,
             interrupted: false,
+            think_credentials: Vec::new(),
         }
     }
 
@@ -1364,6 +1369,7 @@ impl MockResponse {
             },
             error: None,
             interrupted: false,
+            think_credentials: Vec::new(),
         }
     }
 
@@ -1398,6 +1404,7 @@ impl MockResponse {
             usage: LlmUsage::default(),
             error: None,
             interrupted: true,
+            think_credentials: Vec::new(),
         }
     }
 
@@ -1411,6 +1418,7 @@ impl MockResponse {
             usage: LlmUsage::default(),
             error: Some(message.to_string()),
             interrupted: false,
+            think_credentials: Vec::new(),
         }
     }
 
@@ -1440,6 +1448,7 @@ impl MockResponse {
             },
             error: None,
             interrupted: false,
+            think_credentials: Vec::new(),
         }
     }
 
@@ -1456,6 +1465,7 @@ impl MockResponse {
             usage: LlmUsage::default(),
             error: None,
             interrupted: true,
+            think_credentials: Vec::new(),
         }
     }
 }
@@ -1575,15 +1585,43 @@ fn build_events(resp: &MockResponse) -> Vec<LlmEvent> {
         });
     }
 
-    // A mid-stream cancellation ends the stream right after the delivered
-    // text — no usage, no stop reason.
+    // A mid-stream cancellation ends the stream with no usage and no `Done`:
+    // only a thinking block's credential whose deltas were cut off has
+    // arrived. Its text never closed a block, so no `ThinkPart` is delivered.
     if resp.interrupted {
+        for (source_model, kind) in &resp.think_credentials {
+            events.push(LlmEvent::ThinkCredential {
+                credentials: mirri_core::message::ThinkCredentials {
+                    source_model: source_model.to_string(),
+                    kind: kind.clone(),
+                },
+            });
+        }
         return events;
+    }
+
+    // Credentials arrive as block-level events before their block's
+    // `ThinkPart` (the pump's credential-then-part order), so each credential
+    // reaches the collection layer's pending slot before its block closes.
+    // A credential with no think text models the redacted / signature-only
+    // block: the part is still emitted (empty text) so the engine sees the
+    // block boundary.
+    for (source_model, kind) in &resp.think_credentials {
+        events.push(LlmEvent::ThinkCredential {
+            credentials: mirri_core::message::ThinkCredentials {
+                source_model: source_model.to_string(),
+                kind: kind.clone(),
+            },
+        });
     }
 
     if !resp.think_text.is_empty() {
         events.push(LlmEvent::ThinkPart {
             text: resp.think_text.clone(),
+        });
+    } else if !resp.think_credentials.is_empty() {
+        events.push(LlmEvent::ThinkPart {
+            text: String::new(),
         });
     }
 
@@ -1872,6 +1910,8 @@ async fn should_end_turn_in_single_step_when_llm_returns_completed_response() {
         live_callback: None,
         record_step_usage: None,
         wire_recorder: None,
+        turn_registry: None,
+        usage_sink: None,
     })
     .await
     .expect("turn should succeed");
@@ -1911,6 +1951,8 @@ async fn should_continue_to_next_step_when_tool_call_is_made() {
         live_callback: None,
         record_step_usage: None,
         wire_recorder: None,
+        turn_registry: None,
+        usage_sink: None,
     })
     .await
     .expect("turn should succeed");
@@ -1961,6 +2003,8 @@ async fn should_return_max_steps_exceeded_error_when_step_limit_reached() {
         live_callback: None,
         record_step_usage: None,
         wire_recorder: None,
+        turn_registry: None,
+        usage_sink: None,
     })
     .await;
 
@@ -1994,6 +2038,8 @@ async fn should_abort_when_cancel_token_cancelled_before_turn() {
         live_callback: None,
         record_step_usage: None,
         wire_recorder: None,
+        turn_registry: None,
+        usage_sink: None,
     })
     .await
     .expect("turn should return (aborted)");
@@ -2047,6 +2093,8 @@ async fn should_refuse_the_first_llm_call_when_the_session_is_halted() {
         live_callback: Some(&live_callback),
         record_step_usage: None,
         wire_recorder: None,
+        turn_registry: None,
+        usage_sink: None,
     })
     .await
     .expect("a halted refusal is an aborted turn, not an error");
@@ -2153,6 +2201,8 @@ async fn should_close_the_turn_before_the_next_llm_call_when_the_session_halts_m
         live_callback: None,
         record_step_usage: None,
         wire_recorder: None,
+        turn_registry: None,
+        usage_sink: None,
     })
     .await
     .expect("the refused step aborts the turn, it never errors");
@@ -2203,6 +2253,8 @@ async fn should_run_a_normal_turn_when_the_session_halt_probe_reports_revived() 
         live_callback: None,
         record_step_usage: None,
         wire_recorder: None,
+        turn_registry: None,
+        usage_sink: None,
     })
     .await
     .expect("the revived turn succeeds");
@@ -2243,6 +2295,8 @@ async fn should_hit_max_steps_error_when_should_continue_returns_true() {
         live_callback: None,
         record_step_usage: None,
         wire_recorder: None,
+        turn_registry: None,
+        usage_sink: None,
     })
     .await;
 
@@ -2277,6 +2331,8 @@ async fn should_end_turn_when_should_continue_returns_false() {
         live_callback: None,
         record_step_usage: None,
         wire_recorder: None,
+        turn_registry: None,
+        usage_sink: None,
     })
     .await
     .expect("turn should succeed");
@@ -2315,6 +2371,8 @@ async fn should_aggregate_usage_across_steps_when_multiple_steps_executed() {
         live_callback: None,
         record_step_usage: None,
         wire_recorder: None,
+        turn_registry: None,
+        usage_sink: None,
     })
     .await
     .expect("turn should succeed");
@@ -2353,6 +2411,8 @@ async fn should_record_tool_call_results_in_history_when_tool_call_executed() {
         live_callback: None,
         record_step_usage: None,
         wire_recorder: None,
+        turn_registry: None,
+        usage_sink: None,
     })
     .await
     .expect("turn should succeed");
@@ -2401,6 +2461,7 @@ async fn should_pause_turn_with_unexecuted_tool_calls_when_stop_reason_is_paused
         },
         error: None,
         interrupted: false,
+        think_credentials: Vec::new(),
     }]);
     let hooks = TestHooks::default();
     let tools = make_tool_manager_with_echo();
@@ -2421,6 +2482,8 @@ async fn should_pause_turn_with_unexecuted_tool_calls_when_stop_reason_is_paused
         live_callback: None,
         record_step_usage: None,
         wire_recorder: None,
+        turn_registry: None,
+        usage_sink: None,
     })
     .await
     .expect("turn should succeed");
@@ -2476,6 +2539,8 @@ async fn should_succeed_on_retry_when_first_attempt_errors() {
         live_callback: None,
         record_step_usage: None,
         wire_recorder: None,
+        turn_registry: None,
+        usage_sink: None,
     })
     .await
     .expect("turn should succeed after retry");
@@ -2515,6 +2580,8 @@ async fn should_return_provider_error_when_retry_attempts_exhausted() {
         live_callback: None,
         record_step_usage: None,
         wire_recorder: None,
+        turn_registry: None,
+        usage_sink: None,
     })
     .await;
 
@@ -2555,6 +2622,8 @@ async fn should_fail_without_retry_when_error_is_non_retryable() {
         live_callback: None,
         record_step_usage: None,
         wire_recorder: None,
+        turn_registry: None,
+        usage_sink: None,
     })
     .await;
 
@@ -2591,6 +2660,8 @@ async fn should_stop_turn_when_tool_returns_stop_turn_flag() {
         live_callback: None,
         record_step_usage: None,
         wire_recorder: None,
+        turn_registry: None,
+        usage_sink: None,
     })
     .await
     .expect("turn should succeed");
@@ -2626,6 +2697,8 @@ async fn should_return_hook_blocked_error_when_before_step_blocks() {
         live_callback: None,
         record_step_usage: None,
         wire_recorder: None,
+        turn_registry: None,
+        usage_sink: None,
     })
     .await;
 
@@ -2667,6 +2740,8 @@ async fn should_stop_turn_when_after_step_hook_returns_stop_turn() {
         live_callback: None,
         record_step_usage: None,
         wire_recorder: None,
+        turn_registry: None,
+        usage_sink: None,
     })
     .await
     .expect("turn should succeed");
@@ -2709,6 +2784,8 @@ async fn should_stop_turn_when_record_step_usage_returns_stop() {
         live_callback: None,
         record_step_usage: Some(&record_fn),
         wire_recorder: None,
+        turn_registry: None,
+        usage_sink: None,
     })
     .await
     .expect("turn should succeed");
@@ -2733,6 +2810,7 @@ async fn should_record_think_part_in_assistant_message_when_llm_returns_thinking
         },
         error: None,
         interrupted: false,
+        think_credentials: Vec::new(),
     }]);
     let hooks = TestHooks::default();
     let tools = ToolManager::new();
@@ -2753,6 +2831,8 @@ async fn should_record_think_part_in_assistant_message_when_llm_returns_thinking
         live_callback: None,
         record_step_usage: None,
         wire_recorder: None,
+        turn_registry: None,
+        usage_sink: None,
     })
     .await
     .expect("turn should succeed");
@@ -2772,7 +2852,7 @@ async fn should_record_think_part_in_assistant_message_when_llm_returns_thinking
         |p| matches!(p, mirri_core::message::ContentPart::Text { text } if text == "Response"),
     );
     let has_think = assistant.content.iter().any(
-        |p| matches!(p, mirri_core::message::ContentPart::Think { text } if text == "Thinking..."),
+        |p| matches!(p, mirri_core::message::ContentPart::Think { text, .. } if text == "Thinking..."),
     );
     assert!(has_text, "assistant message should have text part");
     assert!(has_think, "assistant message should have think part");
@@ -2796,6 +2876,7 @@ async fn should_record_the_think_part_before_the_text_part_when_llm_returns_both
         },
         error: None,
         interrupted: false,
+        think_credentials: Vec::new(),
     }]);
     let hooks = TestHooks::default();
     let tools = ToolManager::new();
@@ -2816,6 +2897,8 @@ async fn should_record_the_think_part_before_the_text_part_when_llm_returns_both
         live_callback: None,
         record_step_usage: None,
         wire_recorder: None,
+        turn_registry: None,
+        usage_sink: None,
     })
     .await
     .expect("turn should succeed");
@@ -2849,6 +2932,132 @@ async fn should_record_the_think_part_before_the_text_part_when_llm_returns_both
 }
 
 #[tokio::test]
+async fn should_attach_captured_credentials_to_the_think_block_in_history() {
+    // Given a provider stream that emits a thinking block together with its
+    // replay credential (the Anthropic signature shape)
+    let mut response = MockResponse::end_turn("Response");
+    response.think_text = "think-1".to_string();
+    response.think_credentials.push((
+        "test-model",
+        mirri_core::message::ThinkCredentialKind::Signature("sig-1".into()),
+    ));
+    let llm = MockLlm::new(vec![response]);
+    let hooks = TestHooks::default();
+    let tools = ToolManager::new();
+    let mut validators = ValidatorCache::new();
+    let memory = Arc::new(Mutex::new(ContextMemory::new()));
+    let cancel = CancelToken::new();
+    let builders = make_message_builders();
+
+    // When the turn runs to completion
+    run_turn(mirri_core::loop_engine::run_turn::RunTurnInputs {
+        config: RunTurnConfig::new("turn-1"),
+        llm_resolver: &FixedLlmResolver::new(Arc::new(llm)),
+        hooks: &hooks,
+        tools: &tools,
+        validators: &mut validators,
+        memory: memory.clone(),
+        cancel: &cancel,
+        message_builders: &builders,
+        live_callback: None,
+        record_step_usage: None,
+        wire_recorder: None,
+        turn_registry: None,
+        usage_sink: None,
+    })
+    .await
+    .expect("turn should succeed");
+
+    // Then the history's think block carries the credential beside its text
+    // (thinking-replay ADR-001: the credential rides the block, so compaction
+    // and truncation keep the two co-destined)
+    let history = {
+        let guard = memory.lock().unwrap();
+        guard.history().to_vec()
+    };
+    let assistant = &history[0].message;
+    let think = assistant
+        .content
+        .iter()
+        .find_map(|p| match p {
+            mirri_core::message::ContentPart::Think { text, credentials } => {
+                Some((text.clone(), credentials.clone()))
+            }
+            _ => None,
+        })
+        .expect("assistant message should carry a think block");
+    assert_eq!(think.0, "think-1");
+    let creds = think.1.expect("credential captured onto the think block");
+    assert_eq!(creds.source_model, "test-model");
+    assert_eq!(
+        creds.kind,
+        mirri_core::message::ThinkCredentialKind::Signature("sig-1".into())
+    );
+}
+
+#[tokio::test]
+async fn should_persist_a_credential_only_block_when_the_thought_text_is_empty() {
+    // Given a stream whose thinking block carries only a credential and no
+    // text — the redacted_thinking shape (architecture A.4: "has credential"
+    // and "has text" are decoupled)
+    let mut response = MockResponse::end_turn("Response");
+    response.think_credentials.push((
+        "test-model",
+        mirri_core::message::ThinkCredentialKind::RedactedData("redacted-1".into()),
+    ));
+    let llm = MockLlm::new(vec![response]);
+    let hooks = TestHooks::default();
+    let tools = ToolManager::new();
+    let mut validators = ValidatorCache::new();
+    let memory = Arc::new(Mutex::new(ContextMemory::new()));
+    let cancel = CancelToken::new();
+    let builders = make_message_builders();
+
+    // When the turn runs to completion
+    run_turn(mirri_core::loop_engine::run_turn::RunTurnInputs {
+        config: RunTurnConfig::new("turn-1"),
+        llm_resolver: &FixedLlmResolver::new(Arc::new(llm)),
+        hooks: &hooks,
+        tools: &tools,
+        validators: &mut validators,
+        memory: memory.clone(),
+        cancel: &cancel,
+        message_builders: &builders,
+        live_callback: None,
+        record_step_usage: None,
+        wire_recorder: None,
+        turn_registry: None,
+        usage_sink: None,
+    })
+    .await
+    .expect("turn should succeed");
+
+    // Then the credential-only block survives into history: an empty-text
+    // Think block with credentials is NOT vacuous, so it must not be dropped
+    let history = {
+        let guard = memory.lock().unwrap();
+        guard.history().to_vec()
+    };
+    let assistant = &history[0].message;
+    let think = assistant
+        .content
+        .iter()
+        .find_map(|p| match p {
+            mirri_core::message::ContentPart::Think { text, credentials } => {
+                Some((text.clone(), credentials.clone()))
+            }
+            _ => None,
+        })
+        .expect("credential-only think block should survive into history");
+    assert_eq!(think.0, "");
+    let creds = think.1.expect("credential captured onto the think block");
+    assert_eq!(
+        creds.kind,
+        mirri_core::message::ThinkCredentialKind::RedactedData("redacted-1".into())
+    );
+}
+
+#[tokio::test]
 async fn should_return_max_tokens_stop_reason_when_stop_reason_is_truncated() {
     let llm = MockLlm::new(vec![MockResponse {
         text: "Truncated response".to_string(),
@@ -2863,6 +3072,7 @@ async fn should_return_max_tokens_stop_reason_when_stop_reason_is_truncated() {
         },
         error: None,
         interrupted: false,
+        think_credentials: Vec::new(),
     }]);
     let hooks = TestHooks::default();
     let tools = ToolManager::new();
@@ -2883,6 +3093,8 @@ async fn should_return_max_tokens_stop_reason_when_stop_reason_is_truncated() {
         live_callback: None,
         record_step_usage: None,
         wire_recorder: None,
+        turn_registry: None,
+        usage_sink: None,
     })
     .await
     .expect("turn should succeed");
@@ -2905,6 +3117,7 @@ async fn should_return_filtered_stop_reason_when_stop_reason_is_filtered() {
         },
         error: None,
         interrupted: false,
+        think_credentials: Vec::new(),
     }]);
     let hooks = TestHooks::default();
     let tools = ToolManager::new();
@@ -2925,6 +3138,8 @@ async fn should_return_filtered_stop_reason_when_stop_reason_is_filtered() {
         live_callback: None,
         record_step_usage: None,
         wire_recorder: None,
+        turn_registry: None,
+        usage_sink: None,
     })
     .await
     .expect("turn should succeed");
@@ -2966,6 +3181,8 @@ async fn should_forward_text_delta_events_to_callback_when_live_events_provided(
         live_callback: Some(&callback),
         record_step_usage: None,
         wire_recorder: None,
+        turn_registry: None,
+        usage_sink: None,
     })
     .await
     .expect("turn should succeed");
@@ -3047,6 +3264,8 @@ async fn should_forward_tool_call_part_identity_to_callback_when_parts_carry_it(
         live_callback: Some(&callback),
         record_step_usage: None,
         wire_recorder: None,
+        turn_registry: None,
+        usage_sink: None,
     })
     .await
     .expect("turn should succeed");
@@ -3130,6 +3349,8 @@ async fn should_forward_tool_progress_updates_to_callback_when_tool_emits_update
         live_callback: Some(&callback),
         record_step_usage: None,
         wire_recorder: None,
+        turn_registry: None,
+        usage_sink: None,
     })
     .await
     .expect("turn should succeed");
@@ -3200,6 +3421,8 @@ async fn should_emit_step_retrying_event_when_request_level_retry_occurs() {
         live_callback: Some(&callback),
         record_step_usage: None,
         wire_recorder: None,
+        turn_registry: None,
+        usage_sink: None,
     })
     .await
     .expect("turn should succeed");
@@ -3253,6 +3476,8 @@ async fn should_retry_failed_step_when_step_level_retry_is_granted() {
         live_callback: Some(&callback),
         record_step_usage: None,
         wire_recorder: None,
+        turn_registry: None,
+        usage_sink: None,
     })
     .await
     .expect("turn should succeed after step-level retry");
@@ -3302,6 +3527,8 @@ async fn should_give_up_step_retry_when_step_retry_budget_is_exhausted() {
         live_callback: None,
         record_step_usage: None,
         wire_recorder: None,
+        turn_registry: None,
+        usage_sink: None,
     })
     .await;
 
@@ -3351,6 +3578,8 @@ async fn should_retry_step_when_llm_returns_empty_end_turn_response() {
         live_callback: Some(&callback),
         record_step_usage: None,
         wire_recorder: None,
+        turn_registry: None,
+        usage_sink: None,
     })
     .await
     .expect("the turn should succeed after the empty response was retried");
@@ -3410,6 +3639,8 @@ async fn should_fail_with_visible_wire_marker_when_empty_response_exhausts_step_
         live_callback: None,
         record_step_usage: None,
         wire_recorder: Some(&recorder as &dyn WireOpRecorder),
+        turn_registry: None,
+        usage_sink: None,
     })
     .await;
 
@@ -3496,6 +3727,8 @@ async fn should_fallback_to_media_degraded_when_payload_too_large() {
         live_callback: None,
         record_step_usage: None,
         wire_recorder: None,
+        turn_registry: None,
+        usage_sink: None,
     })
     .await;
 
@@ -3531,6 +3764,8 @@ async fn should_strip_image_into_placeholder_for_text_only_model() {
         live_callback: None,
         record_step_usage: None,
         wire_recorder: None,
+        turn_registry: None,
+        usage_sink: None,
     })
     .await
     .expect("turn should succeed");
@@ -3589,6 +3824,8 @@ async fn should_strip_image_into_placeholder_for_strict_retry_after_structure_er
         live_callback: None,
         record_step_usage: None,
         wire_recorder: None,
+        turn_registry: None,
+        usage_sink: None,
     })
     .await
     .expect("turn should succeed via the strict fallback");
@@ -3636,6 +3873,8 @@ async fn should_strip_image_into_placeholder_for_media_degraded_retry_after_413(
         live_callback: None,
         record_step_usage: None,
         wire_recorder: None,
+        turn_registry: None,
+        usage_sink: None,
     })
     .await
     .expect("turn should succeed via the degraded fallback");
@@ -3726,6 +3965,8 @@ async fn should_use_format_rejected_placeholders_for_stripped_retry_after_format
         live_callback: None,
         record_step_usage: None,
         wire_recorder: None,
+        turn_registry: None,
+        usage_sink: None,
     })
     .await
     .expect("turn should succeed via the stripped fallback");
@@ -3804,6 +4045,8 @@ async fn should_keep_size_limit_placeholders_for_stripped_retry_after_413() {
         live_callback: None,
         record_step_usage: None,
         wire_recorder: None,
+        turn_registry: None,
+        usage_sink: None,
     })
     .await
     .expect("turn should succeed via the stripped fallback");
@@ -3874,6 +4117,8 @@ async fn should_hide_read_media_file_from_models_without_media_input() {
         live_callback: None,
         record_step_usage: None,
         wire_recorder: None,
+        turn_registry: None,
+        usage_sink: None,
     })
     .await
     .expect("turn should succeed");
@@ -3901,6 +4146,7 @@ async fn should_return_unknown_stop_reason_when_stop_reason_is_unrecognized() {
         usage: LlmUsage::default(),
         error: None,
         interrupted: false,
+        think_credentials: Vec::new(),
     }]);
     let hooks = TestHooks::default();
     let tools = ToolManager::new();
@@ -3921,6 +4167,8 @@ async fn should_return_unknown_stop_reason_when_stop_reason_is_unrecognized() {
         live_callback: None,
         record_step_usage: None,
         wire_recorder: None,
+        turn_registry: None,
+        usage_sink: None,
     })
     .await
     .expect("turn should succeed");
@@ -3956,6 +4204,8 @@ async fn should_execute_all_tool_calls_when_multiple_tool_calls_in_one_step() {
         live_callback: None,
         record_step_usage: None,
         wire_recorder: None,
+        turn_registry: None,
+        usage_sink: None,
     })
     .await
     .expect("turn should succeed");
@@ -4000,6 +4250,8 @@ async fn should_fail_turn_when_text_is_empty_and_no_retry_service_is_wired() {
         live_callback: None,
         record_step_usage: None,
         wire_recorder: None,
+        turn_registry: None,
+        usage_sink: None,
     })
     .await;
 
@@ -4051,6 +4303,8 @@ async fn should_retry_step_when_llm_returns_empty_response_with_unknown_stop_rea
         live_callback: Some(&callback),
         record_step_usage: None,
         wire_recorder: None,
+        turn_registry: None,
+        usage_sink: None,
     })
     .await
     .expect("the turn should succeed after the empty response was retried");
@@ -4092,6 +4346,8 @@ async fn should_fail_turn_when_empty_response_stops_truncated_without_retry_serv
         live_callback: None,
         record_step_usage: None,
         wire_recorder: None,
+        turn_registry: None,
+        usage_sink: None,
     })
     .await;
 
@@ -4142,6 +4398,8 @@ async fn should_settle_aborted_without_step_retry_when_empty_stream_is_interrupt
         live_callback: Some(&callback),
         record_step_usage: None,
         wire_recorder: None,
+        turn_registry: None,
+        usage_sink: None,
     })
     .await
     .expect("the cancelled turn should settle through the abort path");
@@ -4318,6 +4576,8 @@ async fn should_abort_with_interrupted_anchor_when_stream_cancelled_mid_flight()
         live_callback: None,
         record_step_usage: None,
         wire_recorder: None,
+        turn_registry: None,
+        usage_sink: None,
     })
     .await
     .expect("turn should return, not error");
@@ -4368,6 +4628,8 @@ async fn should_abort_with_interrupted_anchor_when_stream_cancelled_mid_flight()
         live_callback: None,
         record_step_usage: None,
         wire_recorder: None,
+        turn_registry: None,
+        usage_sink: None,
     })
     .await
     .expect("second turn should succeed");
@@ -4391,6 +4653,490 @@ async fn should_abort_with_interrupted_anchor_when_stream_cancelled_mid_flight()
             .iter()
             .any(|t| t.contains("[Request interrupted]")),
         "the second request must include the interrupted anchor, got: {assistant_texts:?}"
+    );
+}
+
+/// Serve one raw event list as a stream and cancel `cancel` as `chat()` is
+/// called — the engine-side mid-stream cancellation shape: every configured
+/// event is delivered, then the stream ends with no `Done` while the token is
+/// set. Unlike `MockLlm`, the events bypass the mock's own ordering rules, so
+/// they can express a cut that lands mid-thinking.
+struct ScriptedCancelledLlm {
+    events: Mutex<Option<Vec<LlmEvent>>>,
+    cancel: CancelToken,
+}
+
+impl ScriptedCancelledLlm {
+    fn new(events: Vec<LlmEvent>, cancel: CancelToken) -> Self {
+        Self {
+            events: Mutex::new(Some(events)),
+            cancel,
+        }
+    }
+}
+
+impl Llm for ScriptedCancelledLlm {
+    fn system_prompt(&self) -> &str {
+        "You are a test assistant."
+    }
+
+    fn model_name(&self) -> &str {
+        "test-model"
+    }
+
+    fn capability(&self) -> &ModelCapability {
+        static CAP: std::sync::OnceLock<ModelCapability> = std::sync::OnceLock::new();
+        CAP.get_or_init(ModelCapability::default)
+    }
+
+    fn chat(&self, _params: LlmChatParams) -> EngineResult<LlmEventStream> {
+        self.cancel.cancel();
+        let events = self
+            .events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .expect("the scripted stream is served once");
+        Ok(Box::pin(stream::iter(events)))
+    }
+}
+
+/// Drive one chat through the engine's real stream-consumption path (the
+/// `chat_with_retry` boundary that owns `consume_stream`'s credential folding)
+/// with `cancel` already tripped, and return the collected result.
+async fn consume_scripted_cancelled_stream(events: Vec<LlmEvent>) -> (CancelToken, ChatResult) {
+    let cancel = CancelToken::new();
+    let llm = ScriptedCancelledLlm::new(events, cancel.clone());
+    let params = LlmChatParams {
+        messages: vec![Message::user("hi")],
+        tools: Vec::new(),
+        cancel: cancel.clone(),
+        request_log_fields: None,
+        cache_root_id: None,
+        tool_choice: None,
+    };
+    let result = miiri_chat_with_retry(&llm, params).await;
+    (cancel, result)
+}
+
+async fn miiri_chat_with_retry(llm: &dyn Llm, params: LlmChatParams) -> ChatResult {
+    chat_with_retry(llm, params, 1, None, "turn-1", 1, None)
+        .await
+        .expect("a cancelled stream must collect, not error")
+}
+
+#[tokio::test]
+async fn should_keep_a_credential_whose_block_never_closed_when_the_stream_ends_after_it() {
+    // Given a stream that ends mid-flight with ONE event delivered — the
+    // block's credential. No thinking delta closed a block and no text
+    // arrived: the signature-only / redacted shape caught by the cut.
+    let sig = mirri_core::message::ThinkCredentials {
+        source_model: "test-model".to_string(),
+        kind: mirri_core::message::ThinkCredentialKind::Signature("sig-only".into()),
+    };
+    let (cancel, result) = consume_scripted_cancelled_stream(vec![LlmEvent::ThinkCredential {
+        credentials: sig.clone(),
+    }])
+    .await;
+
+    // Then the collection layer reads the cut and folds the residue into its
+    // ONE landing spot: a credential-only block whose text is empty
+    // (thinking-replay V18 / A.5) — never dropped, never duplicated.
+    assert!(cancel.is_cancelled());
+    assert!(
+        result.interrupted,
+        "a stream with no Done under cancel is interrupted"
+    );
+    assert_eq!(
+        result.think_blocks,
+        vec![ThinkBlock {
+            text: String::new(),
+            credentials: Some(sig),
+        }],
+        "the never-closed credential must fold into exactly one block"
+    );
+    assert_eq!(
+        result.think_text, "",
+        "an empty block contributes no thought text"
+    );
+    assert_eq!(result.response.text, "", "no answer text arrived");
+}
+
+/// The memory-level turn shape for a stream whose events are scripted: the
+/// engine loop front (hooks, tools, memory) with a canned stream behind an
+/// LLM resolver.
+async fn run_turn_over_scripted_cancelled_stream(
+    events: Vec<LlmEvent>,
+) -> (TurnResult, CancelToken, Arc<Mutex<ContextMemory>>) {
+    let cancel = CancelToken::new();
+    let llm = Arc::new(ScriptedCancelledLlm::new(events, cancel.clone()));
+    let hooks = TestHooks::default();
+    let tools = ToolManager::new();
+    let mut validators = ValidatorCache::new();
+    let memory = Arc::new(Mutex::new(ContextMemory::new()));
+    let builders = memory_backed_builders(memory.clone());
+    let result = run_turn(mirri_core::loop_engine::run_turn::RunTurnInputs {
+        config: RunTurnConfig::new("turn-1"),
+        llm_resolver: &FixedLlmResolver::new(llm as Arc<dyn Llm>),
+        hooks: &hooks,
+        tools: &tools,
+        validators: &mut validators,
+        memory: memory.clone(),
+        cancel: &cancel,
+        message_builders: &builders,
+        live_callback: None,
+        record_step_usage: None,
+        wire_recorder: None,
+        turn_registry: None,
+        usage_sink: None,
+    })
+    .await
+    .expect("turn should return, not error");
+    (result, cancel, memory)
+}
+
+#[tokio::test]
+async fn should_keep_credentials_with_the_partial_think_block_when_stream_is_cancelled_mid_thinking()
+ {
+    // Given a stream cut mid-flight after a thinking block closed with its
+    // credential and the answer's prefix was delivered (no `Done`)
+    let (result, _cancel, memory) = run_turn_over_scripted_cancelled_stream(vec![
+        LlmEvent::ThinkCredential {
+            credentials: mirri_core::message::ThinkCredentials {
+                source_model: "test-model".to_string(),
+                kind: mirri_core::message::ThinkCredentialKind::Signature("sig-1".into()),
+            },
+        },
+        LlmEvent::ThinkDelta {
+            text: "th".to_string(),
+        },
+        LlmEvent::ThinkPart {
+            text: "th".to_string(),
+        },
+        LlmEvent::TextDelta {
+            text: "Partial answer".to_string(),
+        },
+        LlmEvent::TextPart {
+            text: "Partial answer".to_string(),
+        },
+    ])
+    .await;
+
+    // Then the step settles as aborted with the thought (credentialed) first,
+    // then the delivered prefix, then the anchor marking where it was cut
+    assert_eq!(result.stop_reason, TurnStopReason::Aborted);
+    let assistant = {
+        let mem = memory.lock().unwrap_or_else(|e| e.into_inner());
+        mem.history()
+            .iter()
+            .rev()
+            .find(|m| m.message.role == mirri_core::message::Role::Assistant)
+            .expect("the interrupted step must settle")
+            .message
+            .clone()
+    };
+    assert!(!assistant.partial);
+    assert!(
+        matches!(
+            &assistant.content[0],
+            ContentPart::Think { text, credentials: Some(creds) }
+                if text == "th"
+                    && creds.kind == mirri_core::message::ThinkCredentialKind::Signature("sig-1".into())
+        ),
+        "the credentialed thought must lead, got: {:?}",
+        assistant.content
+    );
+    let texts: Vec<&str> = assistant
+        .content
+        .iter()
+        .filter_map(|p| match p {
+            ContentPart::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(texts, ["Partial answer", "[Request interrupted]"]);
+}
+
+#[tokio::test]
+async fn should_keep_a_closed_blocks_credential_on_its_own_block_when_the_stream_is_cancelled_inside_the_next_block(
+) {
+    // Given a stream where block A's credential was consumed by A's part, the
+    // next block B delivered a delta, and the stream was cut there (no `Done`,
+    // no boundary for B) — the exact event order the pump emits on cancel.
+    // The cut is observed at the stream consumer, so this is a pure stream
+    // shape (no sleeping, no threads): the same events with or without a
+    // cancel token.
+    let stream: LlmEventStream = Box::pin(stream::iter(vec![
+        LlmEvent::ThinkCredential {
+            credentials: mirri_core::message::ThinkCredentials {
+                source_model: "test-model".to_string(),
+                kind: mirri_core::message::ThinkCredentialKind::Signature("sig-A".into()),
+            },
+        },
+        LlmEvent::ThinkPart {
+            text: "block-A".to_string(),
+        },
+        LlmEvent::ThinkDelta {
+            text: "block-B".to_string(),
+        },
+    ]));
+    let cancel = CancelToken::new();
+    let result = chat_with_retry(
+        &BlockOwnershipLlm::new(stream),
+        chat_params_for(&cancel),
+        1,
+        None,
+        "turn-1",
+        1,
+        None,
+    )
+    .await
+    .expect("a cut stream collects");
+
+    // Then the signature stays on block A, and B settles as a credential-less
+    // block carrying the text the user saw — the cut never re-attributes A's
+    // signature to the block it interrupted
+    let thinks: Vec<(&str, Option<&mirri_core::message::ThinkCredentials>)> = result
+        .think_blocks
+        .iter()
+        .map(|block| (block.text.as_str(), block.credentials.as_ref()))
+        .collect();
+    assert_eq!(thinks.len(), 2, "two blocks settle, got: {thinks:?}");
+    assert_eq!(thinks[0].0, "block-A");
+    assert!(
+        matches!(
+            thinks[0].1.map(|c| &c.kind),
+            Some(mirri_core::message::ThinkCredentialKind::Signature(sig)) if sig == "sig-A"
+        ),
+        "block A keeps its signature: {thinks:?}"
+    );
+    assert_eq!(thinks[1].0, "block-B");
+    assert!(
+        thinks[1].1.is_none(),
+        "block B must stay credential-less: {thinks:?}"
+    );
+    assert_eq!(result.think_text, "block-Ablock-B");
+}
+
+/// An LLM whose single response is the given event stream, served once — the
+/// end-to-end shape of one pump emission without a live provider.
+struct BlockOwnershipLlm {
+    events: std::sync::Mutex<Option<LlmEventStream>>,
+}
+
+impl BlockOwnershipLlm {
+    fn new(stream: LlmEventStream) -> Self {
+        Self {
+            events: std::sync::Mutex::new(Some(stream)),
+        }
+    }
+}
+
+impl Llm for BlockOwnershipLlm {
+    fn system_prompt(&self) -> &str {
+        "You are a test assistant."
+    }
+
+    fn model_name(&self) -> &str {
+        "test-model"
+    }
+
+    fn capability(&self) -> &ModelCapability {
+        static CAP: std::sync::OnceLock<ModelCapability> = std::sync::OnceLock::new();
+        CAP.get_or_init(ModelCapability::default)
+    }
+
+    fn chat(&self, _params: LlmChatParams) -> EngineResult<LlmEventStream> {
+        Ok(self
+            .events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .expect("the scripted stream is served once"))
+    }
+}
+
+fn chat_params_for(cancel: &CancelToken) -> LlmChatParams {
+    LlmChatParams {
+        messages: vec![Message::user("hi")],
+        tools: Vec::new(),
+        cancel: cancel.clone(),
+        request_log_fields: None,
+        cache_root_id: None,
+        tool_choice: None,
+    }
+}
+
+#[tokio::test]
+async fn should_replay_the_interrupted_thought_with_its_credential_when_the_next_turn_runs() {
+    // Given the memory of a turn cut mid-flight after a credentialed thought
+    // and an answer prefix
+    let (result, _cancel, memory) = run_turn_over_scripted_cancelled_stream(vec![
+        LlmEvent::ThinkCredential {
+            credentials: mirri_core::message::ThinkCredentials {
+                source_model: "test-model".to_string(),
+                kind: mirri_core::message::ThinkCredentialKind::Signature("sig-1".into()),
+            },
+        },
+        LlmEvent::ThinkPart {
+            text: "th".to_string(),
+        },
+        LlmEvent::TextPart {
+            text: "Partial answer".to_string(),
+        },
+    ])
+    .await;
+    assert_eq!(result.stop_reason, TurnStopReason::Aborted);
+
+    // When the next turn runs against the same memory
+    let llm = Arc::new(MockLlm::new(vec![MockResponse::end_turn(
+        "Second turn answer",
+    )]));
+    let hooks = TestHooks::default();
+    let tools = ToolManager::new();
+    let mut validators = ValidatorCache::new();
+    let builders = memory_backed_builders(memory.clone());
+    let cancel = CancelToken::new();
+    run_turn(mirri_core::loop_engine::run_turn::RunTurnInputs {
+        config: RunTurnConfig::new("turn-2"),
+        llm_resolver: &FixedLlmResolver::new(Arc::clone(&llm) as Arc<dyn Llm>),
+        hooks: &hooks,
+        tools: &tools,
+        validators: &mut validators,
+        memory: memory.clone(),
+        cancel: &cancel,
+        message_builders: &builders,
+        live_callback: None,
+        record_step_usage: None,
+        wire_recorder: None,
+        turn_registry: None,
+        usage_sink: None,
+    })
+    .await
+    .expect("second turn should succeed");
+
+    // Then the request replays the half-finished thought with its credential
+    // beside the delivered prefix and the cut marker (V3 / V7)
+    let requests = llm
+        .requests
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let replayed = requests[0]
+        .iter()
+        .find(|m| m.role == mirri_core::message::Role::Assistant)
+        .expect("the interrupted assistant turn must be replayed")
+        .clone();
+    let think = replayed
+        .content
+        .iter()
+        .find_map(|p| match p {
+            ContentPart::Think { text, credentials } => {
+                Some((text.clone(), credentials.clone()))
+            }
+            _ => None,
+        })
+        .expect("the replayed request must carry the thinking block");
+    assert_eq!(think.0, "th");
+    assert_eq!(
+        think.1.map(|c| c.kind),
+        Some(mirri_core::message::ThinkCredentialKind::Signature(
+            "sig-1".into()
+        )),
+        "the credential must ride the replayed thought"
+    );
+    let replayed_text = replayed.text_content();
+    assert!(
+        replayed_text.contains("Partial answer"),
+        "got: {replayed_text:?}"
+    );
+    assert!(
+        replayed_text.contains("[Request interrupted]"),
+        "got: {replayed_text:?}"
+    );
+}
+
+#[tokio::test]
+async fn should_keep_a_credential_only_turn_anchor_free_when_the_stream_is_cancelled() {
+    // Given a stream whose only delivered content is a thinking block
+    // carrying just a credential (the redacted / signature-only shape), cut
+    // mid-flight before any thinking or answer text arrives
+    let cancel = CancelToken::new();
+    let mut response = MockResponse::interrupted_after("");
+    response.think_credentials.push((
+        "test-model",
+        mirri_core::message::ThinkCredentialKind::Signature("sig-only".into()),
+    ));
+    let llm = Arc::new(MockLlm::new(vec![response]).with_cancel_on_chat(cancel.clone()));
+    let hooks = TestHooks::default();
+    let tools = ToolManager::new();
+    let mut validators = ValidatorCache::new();
+    let memory = Arc::new(Mutex::new(ContextMemory::new()));
+    let builders = memory_backed_builders(memory.clone());
+
+    // When the turn runs and aborts
+    let result = run_turn(mirri_core::loop_engine::run_turn::RunTurnInputs {
+        config: RunTurnConfig::new("turn-1"),
+        llm_resolver: &FixedLlmResolver::new(Arc::clone(&llm) as Arc<dyn Llm>),
+        hooks: &hooks,
+        tools: &tools,
+        validators: &mut validators,
+        memory: memory.clone(),
+        cancel: &cancel,
+        message_builders: &builders,
+        live_callback: None,
+        record_step_usage: None,
+        wire_recorder: None,
+        turn_registry: None,
+        usage_sink: None,
+    })
+    .await
+    .expect("turn should return, not error");
+
+    assert_eq!(result.stop_reason, TurnStopReason::Aborted);
+
+    // Then the credential-only block survives into history: a Think carrying
+    // credentials is not vacuous (V18 / A.5), so the settle step must keep it
+    // instead of dropping the message as an empty partial — with no text
+    // anchor: no thought or answer text was delivered to mark.
+    let history = {
+        let mem = memory.lock().unwrap_or_else(|e| e.into_inner());
+        mem.history().to_vec()
+    };
+    assert_eq!(history.len(), 1, "the credential-bearing step must survive");
+    let assistant = &history[0].message;
+    assert_eq!(assistant.role, mirri_core::message::Role::Assistant);
+    assert!(!assistant.partial, "the step must settle, not stay partial");
+    let think_blocks: Vec<_> = assistant
+        .content
+        .iter()
+        .filter_map(|p| match p {
+            ContentPart::Think { text, credentials } => {
+                Some((text.clone(), credentials.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        think_blocks.len(),
+        1,
+        "exactly one (credential-only) think block, got: {:?}",
+        assistant.content
+    );
+    let think = think_blocks[0].clone();
+    assert_eq!(think.0, "");
+    let creds = think.1.expect("credential kept on the empty-text block");
+    assert_eq!(
+        creds.kind,
+        mirri_core::message::ThinkCredentialKind::Signature("sig-only".into())
+    );
+    assert!(
+        !assistant.content.iter().any(|p| matches!(
+            p,
+            ContentPart::Text { text } if text.contains("[Request interrupted]")
+        )),
+        "no text anchor must be invented when only a credential arrived, got: {:?}",
+        assistant.content
     );
 }
 
@@ -4421,6 +5167,8 @@ async fn should_record_interrupted_closure_events_to_wire_when_recorder_installe
         live_callback: None,
         record_step_usage: None,
         wire_recorder: Some(&recorder as &dyn WireOpRecorder),
+        turn_registry: None,
+        usage_sink: None,
     })
     .await
     .expect("turn should return, not error");
@@ -4512,6 +5260,8 @@ async fn should_use_the_switched_llm_for_the_next_step_when_the_resolver_changes
         live_callback: None,
         record_step_usage: None,
         wire_recorder: None,
+        turn_registry: None,
+        usage_sink: None,
     })
     .await
     .expect("turn should succeed");
@@ -4567,6 +5317,8 @@ async fn should_record_request_header_changed_when_media_fallback_switches_proje
         live_callback: None,
         record_step_usage: None,
         wire_recorder: Some(&recorder as &dyn WireOpRecorder),
+        turn_registry: None,
+        usage_sink: None,
     })
     .await
     .expect("turn should succeed with the fallback");

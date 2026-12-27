@@ -66,15 +66,24 @@ pnpm -C apps/mirri-desktop run typecheck
 
 ## Package
 
-`dist` builds the main process and runs electron-builder for the **current**
-platform. Build the backend first with the packaging profile, then package —
-`scripts/before-pack.cjs` stages the matching-platform Rust `mirri` binary from
-`build/backend/<target>/` into the app's resources (`<resources>/bin/<target>/`).
+For a **clean** local ship build (wipes `rust/target/dist`, then packages), run
+from the repo root:
 
 ```bash
-pnpm -C apps/mirri-desktop run build:backend   # SPA + stage-web + cargo --profile dist
-CSC_IDENTITY_AUTO_DISCOVERY=false pnpm -C apps/mirri-desktop run dist
+./package-desktop.sh
 # -> apps/mirri-desktop/dist-app/
+```
+
+That runs `build:backend` (SPA + stage-web + `cargo --profile dist`) and
+`electron-builder`; `scripts/before-pack.cjs` stages `build/backend/<target>/`
+into `<resources>/bin/<target>/`. Run `./build.sh` first when you want the full
+test gate; packaging is intentionally separate.
+
+Manual steps (same pipeline, no dist wipe):
+
+```bash
+pnpm -C apps/mirri-desktop run build:backend
+CSC_IDENTITY_AUTO_DISCOVERY=false pnpm -C apps/mirri-desktop run dist
 ```
 
 > Do **not** rename a built `.app` bundle — renaming invalidates its code

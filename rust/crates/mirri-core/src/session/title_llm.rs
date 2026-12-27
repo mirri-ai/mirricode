@@ -37,6 +37,7 @@ pub async fn generate_session_title(
         cancel: crate::cancel::CancelToken::new(),
         request_log_fields: Some(serde_json::json!({ "purpose": "session-title" })),
         cache_root_id: None,
+        tool_choice: None,
     };
     if let Err(error) = llm.materialize_media(&mut params).await {
         tracing::warn!(

@@ -1474,15 +1474,32 @@ async fn should_restore_active_tools_and_user_tools_when_resuming_session() {
         reverse_rpc_slot: Some(Arc::new(std::sync::RwLock::new(Some(
             Arc::new(NoopCallback) as Arc<dyn crate::reverse_rpc::ReverseRpcCallback>,
         )))),
+        // Disclosure off, so this test inspects the restored active set alone:
+        // with it on (the product default) the table would also carry the
+        // pinned `select_tools` entry point, which is covered by the
+        // disclosure tests instead of widening every restore assertion.
+        progressive_disclosure_config: Arc::new(crate::config::ProgressiveDisclosureConfig {
+            enabled: false,
+            resident_servers: Vec::new(),
+            mcp_unified_facade: false,
+        }),
         ..AgentScopeConfig::default()
     };
+    let scope_config = crate::SessionScopeConfig {
+        progressive_disclosure_config: Arc::clone(&base_config.progressive_disclosure_config),
+        ..crate::SessionScopeConfig::default()
+    };
     let session = manager
-        .resume_session_with_config(&session_id, base_config)
+        .resume_session_with_scope(&session_id, base_config, None, scope_config)
         .await
         .unwrap();
 
     // Then the recreated agent's tool manager carries the restricted
-    // active set, and the LLM-visible tool list matches it exactly
+    // active set, and the LLM-visible tool list matches it exactly — the
+    // table's stable core is lexicographically ordered, so the assertion
+    // pins `Grep` before `Read` even though the wire log recorded the pair
+    // in the opposite order. Normalizing the expectation would hide a
+    // regression that replayed the table in arrival order instead.
     let agent = session
         .get_agent(&AgentId::new(MAIN_AGENT_ID))
         .await
@@ -1494,8 +1511,7 @@ async fn should_restore_active_tools_and_user_tools_when_resuming_session() {
         .into_iter()
         .map(|definition| definition.name)
         .collect();
-    let mut expected = vec!["Grep".to_string(), "Read".to_string()];
-    expected.sort();
+    let expected = vec!["Grep".to_string(), "Read".to_string()];
     assert_eq!(visible, expected);
 
     // And the registered user tool is replayed back into the registry

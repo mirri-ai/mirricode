@@ -356,6 +356,39 @@ pub struct TurnFlow {
     /// fire-mode turn holds this `TurnFlow` locked. Observe-only: the
     /// recordings never alter loop control flow.
     activity: Arc<ActivityTracker>,
+    /// The resident tools the model has been shown as visible — session-level
+    /// state the tools-diff announcement needs and history cannot carry
+    /// (residents are never announced, so a resident server's disappearance
+    /// would otherwise be silent). Survives across turns: each turn's injector
+    /// reads it, and the flow records the tier that turn ran with.
+    resident_tier: Arc<crate::turn_flow::injection::ResidentTierMemory>,
+    /// How many turns this flow has run — session-level state, like
+    /// [`resident_tier`](Self::resident_tier), so the opening turn can be
+    /// told apart from every later one. The first-turn tool-choice gate
+    /// (ADR-10-R3) reads it: a `TrailingSystem` disclosure session forces
+    /// one tool call on turn 1 and never again, which is what keeps every
+    /// later request cacheable. Counted once the step loop returns — a turn
+    /// that opened is spent whether it finished or closed aborted.
+    turns_run: u64,
+    /// The agent's tool registry, when the flow can reach one: the
+    /// compaction boundary resets the disclosure load state through it
+    /// (US6.3④). Either a directly handed handle
+    /// ([`TurnFlow::set_tools_handle`]) or a resolver evaluated at the
+    /// boundary ([`TurnFlow::set_tools_resolver`]) — the resolver exists
+    /// because the host mints flows per agent address and the agent (and so
+    /// its registry) may be replaced across a resume, so the handle must be
+    /// looked up when it is used, not when the flow is created. Either form
+    /// yields a `Weak`: the agent owns the registry and the flow lives inside
+    /// the same agent, so a strong handle would keep the registry alive past
+    /// the agent and cycle. `None` in constructions without an agent
+    /// (standalone tests).
+    tools: Option<ToolHandleSource>,
+    /// The registry the turns this flow runs actually execute on — declared
+    /// by the producer of a turn's work list (the embedded turn driver runs
+    /// on its own snapshot), so `select_tools` inside such a turn writes the
+    /// view that turn resolves against. `None` when the host never declared
+    /// one; the flow then has nothing to say about the turn's registry.
+    turn_registry: Option<TurnToolHandles>,
     /// The command fence's inputs (P-006 M1), wired by the subagent host and
     /// the session's turn dispatcher at the same points as
     /// [`set_permission_manager`](Self::set_permission_manager). The turn
@@ -444,6 +477,122 @@ pub struct TurnFlow {
     approval_wait_hook: Option<ApprovalWaitHook>,
 }
 
+/// Where a [`TurnFlow`] gets the agent's tool registry for the
+/// compaction-boundary disclosure reset — see [`TurnFlow::tools`].
+#[derive(Clone)]
+pub enum ToolHandleSource {
+    /// A handle the wiring already had.
+    Handed(ToolHandles),
+    /// Evaluated at the boundary: the host resolves the agent lazily, so a
+    /// flow that outlives an agent replacement still reaches the live one.
+    Resolved(Arc<dyn Fn() -> Option<ToolHandles> + Send + Sync>),
+}
+
+/// The registry handle an external `TurnFlowHooks` construction can hand in
+/// ([`ToolHandleSource::Handed`]) — a `Weak`, for the cycle reason above.
+pub type ToolHandles = std::sync::Weak<parking_lot::RwLock<ToolManager>>;
+
+/// The registry a TURN runs on — a STRONG handle.
+///
+/// Unlike [`ToolHandles`] (a weak handle for the compaction boundary, which
+/// must not keep an agent alive), the turn registry belongs to the turn: the
+/// driver builds it, holds it across the whole `run_one_turn` await, and no
+/// registry it points at can be dropped underneath a running turn. The type
+/// says so, and every read is a plain deref — there is no "upgrade failed"
+/// branch for a caller to get wrong.
+pub type TurnToolHandles = Arc<parking_lot::RwLock<ToolManager>>;
+
+/// Replays a turn's disclosure loads onto the agent registry when the turn
+/// ends — dropped on EVERY exit path (success, error, cancellation, panic).
+///
+/// Only the turn's load journal is replayed, name by name through
+/// [`ToolManager::load_mcp_tool`](crate::tool_registry::ToolManager::load_mcp_tool):
+/// the agent registry may have been changed concurrently by the host (a
+/// server connecting or disconnecting mid-turn), and copying the turn's view
+/// wholesale would silently undo those changes. Replay is additive and
+/// idempotent, and a name the agent registry does not hold is ignored.
+struct LoadWriteback {
+    /// The turn's own view — the loads to replay. `None` when the host
+    /// declared no registry, i.e. the turn already ran on the agent's own
+    /// registry and its writes landed there directly.
+    turn_registry: Option<TurnToolHandles>,
+    /// The agent's registry, when this flow holds a handle to it. `None`
+    /// (a standalone flow) has nowhere to write back to — the turn's loads
+    /// then simply end with the turn.
+    agent_registry: Option<TurnToolHandles>,
+    /// The agent registry's compaction generation when the turn was captured.
+    ///
+    /// A turn view is a snapshot of the load state. If a compaction lands
+    /// while the turn is queued or running — the manual-compaction window:
+    /// the RPC returns, the apply task is still in flight, the user's next
+    /// message snapshots the registry, and the settle wait comes later — that
+    /// snapshot's baseline has been invalidated, and replaying its loads
+    /// would resurrect exactly what the boundary just cleared. A changed
+    /// epoch skips the whole write-back (not just the new names).
+    captured_epoch: Option<u64>,
+}
+
+impl LoadWriteback {
+    fn take(
+        turn_registry: Option<&TurnToolHandles>,
+        agent: Option<&ToolHandleSource>,
+    ) -> Self {
+        let turn_registry = turn_registry.map(Arc::clone);
+        // A turn running on its own view has something to replay; skip the
+        // agent resolution entirely otherwise (it may be a resolver that
+        // walks the agent map).
+        let (agent_registry, captured_epoch) = match &turn_registry {
+            Some(_) => match agent.and_then(ToolHandleSource::upgrade) {
+                Some(registry) => {
+                    let epoch = registry.read().disclosure_epoch();
+                    (Some(registry), Some(epoch))
+                }
+                None => (None, None),
+            },
+            None => (None, None),
+        };
+        Self {
+            turn_registry,
+            agent_registry,
+            captured_epoch,
+        }
+    }
+}
+
+impl Drop for LoadWriteback {
+    fn drop(&mut self) {
+        let (Some(turn_registry), Some(agent_registry), Some(captured_epoch)) = (
+            self.turn_registry.as_ref(),
+            self.agent_registry.as_ref(),
+            self.captured_epoch,
+        ) else {
+            return;
+        };
+        // The turn's baseline was invalidated mid-flight (a compaction landed
+        // after the snapshot): its loads were justified by a conversation the
+        // summary replaced, so replaying them would undo the boundary.
+        if agent_registry.read().disclosure_epoch() != captured_epoch {
+            return;
+        }
+        // Copy the journal out under the turn's read guard, then take the
+        // agent's write guard — one lock at a time, no ordering hazard.
+        let journal = turn_registry.read().disclosure_load_journal().to_vec();
+        if journal.is_empty() {
+            return;
+        }
+        agent_registry.write().replay_disclosure_loads(&journal);
+    }
+}
+
+impl ToolHandleSource {
+    fn upgrade(&self) -> Option<Arc<parking_lot::RwLock<ToolManager>>> {
+        match self {
+            Self::Handed(weak) => weak.upgrade(),
+            Self::Resolved(resolve) => resolve().and_then(|weak| weak.upgrade()),
+        }
+    }
+}
+
 /// Parameter object for `run_one_turn` — one argument instead of 9.
 pub struct RunOneTurnInputs<'a> {
     pub prompt: Vec<ContentPart>,
@@ -496,6 +645,10 @@ impl TurnFlow {
             steer_buffer: Arc::new(Mutex::new(SteerBuffer::new())),
             active_turn_id: None,
             activity: Arc::new(ActivityTracker::new(Arc::clone(&compaction))),
+            resident_tier: Arc::new(crate::turn_flow::injection::ResidentTierMemory::new()),
+            turns_run: 0,
+            tools: None,
+            turn_registry: None,
             command_fence_inputs: None,
             compaction,
             config,
@@ -694,6 +847,8 @@ impl TurnFlow {
             activity: Arc::clone(&self.activity),
             wait_registry: Some(wait_registry),
             command_fence_roots: self.command_fence_roots(),
+            tools: None,
+            turn_registry: self.turn_registry.clone(),
         })
     }
 
@@ -1237,6 +1392,119 @@ impl TurnFlow {
             .set_max_context_tokens(tokens);
     }
 
+    /// Hand the flow the agent's tool registry — the compaction boundary
+    /// resets the progressive-disclosure load state through it (US6.3④).
+    ///
+    /// A load is a claim reasoned from the conversation that is in context;
+    /// compaction replaces that conversation with a summary, so every loaded
+    /// MCP tool goes back to deferred at the boundary and `select_tools`
+    /// becomes the way in again. Only an APPLIED compaction resets: a refused
+    /// round leaves memory byte-identical, so the model's view — and the load
+    /// that fits it — is unchanged ([`release_compaction_reset_if_applied`]).
+    ///
+    /// The resident tier is deliberately untouched: its tools are table
+    /// members by config, not by load, so they survive the reset exactly as
+    /// registration put them there.
+    ///
+    /// [`release_compaction_reset_if_applied`]: Self::release_compaction_reset_if_applied
+    pub fn set_tools_handle(&mut self, tools: ToolHandles) {
+        self.tools = Some(ToolHandleSource::Handed(tools));
+    }
+
+    /// Hand the flow a resolver for the agent's tool registry — the host's
+    /// form when the agent may be replaced after the flow is minted.
+    ///
+    /// The resolver runs at the compaction boundary (once per applied round)
+    /// and must not block the turn: it is synchronous, so a host that needs
+    /// to look the agent up asynchronously captures whatever map it already
+    /// holds rather than awaiting inside it. See [`TurnFlow::tools`].
+    pub fn set_tools_resolver(
+        &mut self,
+        resolve: impl Fn() -> Option<ToolHandles> + Send + Sync + 'static,
+    ) {
+        self.tools = Some(ToolHandleSource::Resolved(Arc::new(resolve)));
+    }
+
+    /// Declare the registry the turns this flow runs actually execute on.
+    ///
+    /// The embedded turn driver runs each turn on its own snapshot (see
+    /// `message_handlers`), which is a DEEP copy of the registry: a tool
+    /// cannot write into the borrowed `&ToolManager` the turn body holds.
+    /// Declaration is how the driver tells the turn which shared handle its
+    /// work is to run on, so `select_tools` loads into the same registry the
+    /// step resolves against.
+    pub fn set_turn_registry(&mut self, tools: TurnToolHandles) {
+        self.turn_registry = Some(tools);
+    }
+
+    /// Apply the compaction-boundary disclosure reset when, and only when,
+    /// the round was actually applied.
+    ///
+    /// The reset has two kinds of apply site, and they differ in what they
+    /// can reach:
+    ///
+    /// - The overflow-recovery path in the turn body calls THIS method, which
+    ///   clears the turn view and the agent registry together.
+    /// - The auto path in [`hooks::TurnFlowHooks`] cannot borrow the flow
+    ///   mid-step, so it inlines the same two-registry rule over its own
+    ///   handles. The rule itself is stated once, in the body below; that
+    ///   site must stay in step with it.
+    ///
+    /// The manual compaction path lives in the host (mirri-embedded) and
+    /// clears only the agent registry, because it refuses to start while a
+    /// turn is active — no turn view exists to clear there.
+    pub fn release_compaction_reset_if_applied(&self, applied: bool) -> bool {
+        if !applied {
+            return false;
+        }
+        // BOTH registries, because a mid-turn compaction must clear the view
+        // the model is still reading: the turn's own registry holds the loads
+        // this turn made (clearing only the agent's would be a no-op on the
+        // product path), and the agent's holds the loads carried in from
+        // earlier turns. The compaction invalidated the conversation both
+        // were reasoned from.
+        let mut any = false;
+        if let Some(turn_tools) = self.turn_registry.as_ref() {
+            turn_tools.write().reset_disclosure_loads();
+            any = true;
+        }
+        let agent_tools = self.tools.as_ref().and_then(ToolHandleSource::upgrade);
+        if let Some(tools) = agent_tools {
+            // A turn whose registry IS the agent's (no declared turn view)
+            // already reset it above; resetting twice is harmless but the
+            // flag should not claim a distinct write.
+            let same = self
+                .turn_registry
+                .as_ref()
+                .is_some_and(|turn| Arc::ptr_eq(turn, &tools));
+            if !same {
+                tools.write().reset_disclosure_loads();
+                any = true;
+            }
+        }
+        any
+    }
+
+    /// Capture what the turn must do when it ends, whatever its outcome:
+    /// replay the turn registry's disclosure loads onto the agent's registry.
+    ///
+    /// A load is SESSION state — the model asked for a tool and that decision
+    /// outlives the conversation turn that made it, until the compaction
+    /// boundary or a restart clears it. The turn itself runs on its own
+    /// registry view (see [`Self::set_turn_registry`]), so without this replay
+    /// every turn would open with nothing loaded and the model would re-load
+    /// the same tools forever.
+    /// The write-back guard that ends a turn, exposed so a caller (or a test)
+    /// can end a turn without running one. Dropping it performs the
+    /// write-back — or skips it, when the captured baseline was invalidated.
+    pub fn load_writeback_on_return(&self) -> impl Drop + '_ {
+        self.load_writeback_guard()
+    }
+
+    fn load_writeback_guard(&self) -> LoadWriteback {
+        LoadWriteback::take(self.turn_registry.as_ref(), self.tools.as_ref())
+    }
+
     /// Get a shared handle to the compaction orchestrator.
     ///
     /// Used by manual compaction dispatch to apply results from a background
@@ -1342,6 +1610,11 @@ impl TurnFlow {
     /// the field absent, exactly like every non-inline turn.
     pub async fn run_one_turn(&mut self, inputs: RunOneTurnInputs<'_>) -> EngineResult<TurnEndResult> {
         let RunOneTurnInputs { prompt, origin, memory, tools, llm_resolver, cancel, validators, live_callback, with_skills } = inputs;
+        // The turn-boundary write-back: a load is session state, so whatever
+        // this turn's registry loaded must reach the agent's registry even if
+        // the turn is cancelled or fails mid-flight — hence a guard, not a
+        // trailing statement.
+        let _load_writeback = self.load_writeback_guard();
         self.run_one_turn_inner(RunOneTurnInnerInputs {
         prompt: Some(prompt),
         origin,
@@ -1370,6 +1643,8 @@ impl TurnFlow {
         validators: &mut ValidatorCache,
         live_callback: Option<LiveEventCallback>,
     ) -> EngineResult<TurnEndResult> {
+        // Same turn-boundary write-back as `run_one_turn` (see there).
+        let _load_writeback = self.load_writeback_guard();
         self.run_one_turn_inner(RunOneTurnInnerInputs {
         prompt: None,
         origin: PromptOrigin::SystemTrigger, // unused when no prompt rides along (UserPromptSubmit only fires for `User` origins); SystemTrigger mirrors the subagent spawn face
@@ -1983,10 +2258,38 @@ impl TurnFlow {
         // disclosure is off) is fully visible in each request's tool
         // definitions, so announcing it would duplicate what the model
         // already has.
+        //
+        // The catalog is bucketed here rather than in the injector: which
+        // servers exist, and which of their tools are still deferred, is
+        // registry state, while the announcement's shape is policy the
+        // assembly point owns (ADR-3-R2 — the injector stays a pure
+        // function of the data it is handed).
+        //
+        // The resident tier rides along for a different reason: a resident
+        // tool is a table member from registration, so it is in neither the
+        // loadable snapshot nor the catalog, and the diff would name its
+        // first sighting as an arrival. It is handed over twice — the tier
+        // live now, and the tier the model was last told about — so the first
+        // turn stays silent while a resident server that goes away is named
+        // as removed instead of vanishing silently.
+        //
+        // The injector is assembled from THIS turn's registry (the declared
+        // turn view, `RunTurnInputs::tools`), not from the agent's: an
+        // announcement is a turn-level diff — what changed for the model
+        // since the view it was last handed — so a load made earlier in the
+        // same turn must show up on the next step, and the loads the previous
+        // turn made show up because the turn view was built from the agent
+        // registry after their write-back. Do not "fix" this to read the agent
+        // registry: that would announce loads the model cannot see yet and
+        // re-announce, mid-turn, what it just loaded.
         if tools.disclosure_enabled() {
             injection.add(Box::new(ToolsDiffInjector::new(
                 tools.loadable_dynamic_tool_names(),
+                tools.deferred_catalog_by_server(),
+                tools.resident_tool_names(),
+                self.resident_tier.announced(),
                 true,
+                tools.mcp_unified_facade_active(),
             )));
         }
         // Persistent injectors (state survives across turns, same Arc'd instances).
@@ -2006,6 +2309,10 @@ impl TurnFlow {
             injection.add_shared(Arc::clone(ti) as Arc<dyn Injector>);
         }
         let injection = Arc::new(injection);
+        // The tier this turn's injector was handed: recorded once the turn is
+        // over, so the next turn knows what the model holds as visible (see
+        // `ResidentTierMemory`).
+        self.resident_tier.remember(&tools.resident_tool_names());
 
         // Build message builders that lock memory for short critical sections.
         // The production builders share the sticky format-rejected flag with
@@ -2309,6 +2616,10 @@ impl TurnFlow {
         // once per turn so the finalize hook completes an auto-mode command
         // run's bypass marker without a second policy consultation per call.
         command_fence_roots: self.command_fence_roots(),
+        tools: self.tools.clone(),
+        // The turn's own registry: a mid-turn compaction must clear the view
+        // the model is still reading, not only the agent's.
+        turn_registry: self.turn_registry.clone(),
     });
 
             let external_bridge = self.external_hooks.as_ref().map(|engine| {
@@ -2325,6 +2636,7 @@ impl TurnFlow {
                 session_halted: self.session_halted.clone(),
                 cache_root_id: cache_root_id.clone(),
                 wait_registry: Some(Arc::clone(&wait_registry)),
+                first_turn_of_session: self.turns_run == 0,
             };
 
             // Run the inner loop — under the ADR-006 InStep registration:
@@ -2339,6 +2651,9 @@ impl TurnFlow {
         llm_resolver: llm_resolver.as_ref(),
         hooks: &hooks,
         tools,
+        // The declared turn registry rides along so the steps resolve on it
+        // and the calls are bound to it — see `set_turn_registry`.
+        turn_registry: self.turn_registry.clone(),
         validators,
         memory: memory.clone(),
         cancel,
@@ -2346,8 +2661,14 @@ impl TurnFlow {
         live_callback,
         record_step_usage: record_step_usage.as_ref(),
         wire_recorder: self.wire_recorder.as_deref(),
+        usage_sink: self.usage_sink.clone(),
     })
             .await;
+            // The turn ran — the next one is never the session's first, even
+            // when this one aborted or failed (its request was already sent
+            // under the forced tool choice; repeating that on a retry would
+            // change nothing the cache could reuse).
+            self.turns_run = self.turns_run.saturating_add(1);
 
             match result {
                 Ok(turn_result) => return Ok(turn_result),
@@ -2473,6 +2794,10 @@ impl TurnFlow {
                                 let mut mem = memory.lock().unwrap_or_else(|e| e.into_inner());
                                 comp.apply_compaction_result(&mut mem, compaction_result)
                             };
+                            // The boundary reset (US6.3④): the conversation the
+                            // loaded tools were reasoned from is gone, so the
+                            // load state goes with it (applied rounds only).
+                            self.release_compaction_reset_if_applied(applied.applied);
 
                             // Persist the applied compaction (TS parity:
                             // `contextMemoryService.applyCompaction`) so

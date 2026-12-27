@@ -87,6 +87,7 @@ timeout = 5
 | `loop_control` | `table` | — | Agent 循环控制参数 → [`loop_control`](#loop_control) |
 | `background` | `table` | — | 后台任务运行参数 → [`background`](#background) |
 | `task` | `table` | — | 后台任务生命周期参数（当前写法）→ [`task`](#task) |
+| `progressive-disclosure` | `table` | `{ enabled = true }` | MCP 工具按需披露与常驻 server 名单 → [`progressive-disclosure`](#progressive-disclosure) |
 | `services` | `table` | — | 内置外部服务配置 → [`services`](#services) |
 | `permission` | `table` | — | 初始权限规则 → [`permission`](#permission) |
 | `hooks` | `array<table>` | — | 生命周期 hook，详见 [Hooks](../customization/hooks.md) |
@@ -137,7 +138,7 @@ MIRRI_BASE_URL = "https://api.moonshot.ai/v1"
 | `model` | `string` | 是 | 调用 API 时实际传给服务端的模型 ID |
 | `max_context_size` | `integer` | 是 | 最大上下文长度（token 数），必须 ≥ 1 |
 | `max_output_size` | `integer` | 否 | 单次请求的输出 token 上限（对应 `max_tokens`）。目前仅 `anthropic` 供应商读取。为 Claude 模型设置后，这个显式值会覆盖内置的服务端最大值 |
-| `capabilities` | `array<string>` | 否 | 显式追加的能力标签：`thinking`、`always_thinking`、`image_in`、`video_in`、`audio_in`、`tool_use`。与供应商自动识别的能力取并集，只能追加不能移除 |
+| `capabilities` | `array<string>` | 否 | 显式追加的能力标签：`thinking`、`always_thinking`、`image_in`、`video_in`、`audio_in`、`tool_use`、`provider_tool_search`（原生线服务商侧工具检索，等同 models.dev v2 的 `tools.search`）、`dynamically_loaded_tools`（v1 目录布尔投影，与 `provider_tool_search` 二选一即可）。与供应商自动识别的能力取并集，只能追加不能移除 |
 | `support_efforts` | `array<string>` | 否 | 模型支持的 Thinking 档位（如 `["low", "high", "max"]`） |
 | `default_effort` | `string` | 否 | 模型的默认 Thinking 档位 |
 | `thinking_off` | `string` | 否 | 仅 `openai` 供应商。决定"关闭思考"时发往该端点的是哪个字段：`thinking_type` / `reasoning_effort` / `enable_thinking`。省略时按端点自动推断（内置覆盖 MiMo、DeepSeek、智谱、Kimi、Qwen、MiniMax） |
@@ -273,6 +274,33 @@ disable_model_prompts = true
 `timeout_ms` 可被环境变量 `MIRRICODE_SUBAGENT_TIMEOUT_MS` 覆盖，优先级高于配置文件。
 
 `max_nesting_depth` 与 `max_swarm_items` 都在派发门（spawn gate）强制执行——超过上限的派发会被拒绝，拒绝消息会写明具体上限。
+
+## `progressive-disclosure`
+
+`progressive-disclosure` 控制 MCP 工具的披露策略：工具默认不直接进入模型的工具列表，模型通过 `select_tools` 按需加载（工具表只增不重排，缓存前缀稳定）。该段在会话创建时读取，修改后对新会话生效。
+
+| 字段 | 类型 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `enabled` | `boolean` | `true` | 是否启用按需披露。<br>・`true`：MCP 工具进延迟目录，模型看到每个 server 一行的目录和 `select_tools`，需要时加载<br>・`false`：所有 MCP 工具完整进入每次请求的工具列表（旧行为） |
+| `resident_servers` | `array<string>` | `[]` | 常驻 MCP server 名单（用 `mcp.json` 里的 server 名）。<br>・名单内 server 的工具注册即进工具表，不走延迟目录<br>・不绕过 `enabledTools` / `mcp.json` 的 `disabledTools` 过滤<br>・仅在 `enabled = true` 时有意义 |
+
+```toml
+[progressive-disclosure]
+enabled = true
+resident_servers = ["jira", "github"]
+```
+
+::: tip 什么时候关闭
+关闭披露会回到“所有 MCP 工具每一次请求都完整可见”的行为：好处是不依赖模型主动加载，坏处是——<br>・工具很多时，每次请求都携带全部 MCP 工具的完整定义，token 与费用明显上升<br>・工具数量越多，模型选错工具（把相似工具混淆、或用不存在于已加载集合的参数）的几率越高<br>・工具表不再“只增不重排”，工具一旦增减，服务端缓存的前缀即失效<br>如果只是少数工具经常用到，设 `resident_servers` 把它们常驻，比关闭整个披露更划算。
+
+::: warning 缓存代价
+在回退档（非原生延迟加载的传输线）下，已加载的工具以追加方式进入工具列表末尾。加载新工具会延长请求，但不会重排已有条目；若关闭披露，每次工具集变化都可能重写整张工具表，之前的缓存前缀随之失效。
+
+::: tip Kimi 传输线的行为（K3 及以上）
+Kimi 会话（`type = "kimi"`）使用官方的动态加载机制，与其他 OpenAI 兼容线不同：<br>・**首回合强制检索**：会话的第一个请求会携带 `tool_choice: "required"`，模型被强制先调用一次 `select_tools`（或直接调用常驻工具）才能作答；仅首个回合，重试不重复强制<br>・**已加载工具随会话保留**：加载后的工具定义以声明消息的形式跟随对话历史保留（对模型始终可见），不占用顶层工具表<br>・K2 系列不支持该机制（服务端报错），请使用 K3 及以上型号
+
+::: tip 原生延迟加载档（Anthropic / OpenAI Responses）
+在 `enabled = true` 时，下列传输线会使用服务商原生的延迟加载（未加载 MCP 工具的完整定义随请求发送，由服务商检索展开，与回退档「仅已加载工具进顶层 tools」不同）：<br>・**适用条件**：`type = "anthropic"` 或 `type = "openai_responses"`，且模型声明支持服务商侧工具检索（`[models.<alias>].capabilities` 含 `provider_tool_search`，或 v1 目录/手写的 `dynamically_loaded_tools`；models.dev v2 导入会写入 `provider_tool_search`）<br>・**OpenAI Responses**：请求携带 `tool_search` 与带 `defer_loading` 的工具行<br>・**Anthropic**：请求携带 BM25 检索工具与带 `defer_loading` 的工具行<br>・**执行门控不变**：模型经服务商看到 schema 后，引擎仍要求通过 `select_tools` 加载后才能实际调用 MCP 工具（与回退档拦截一致）<br>・**不属于本档**：`type = "kimi"` 的 Chat Completions 线走上文 Kimi 声明机制；`type = "google-genai"` 走回退档（Gemini 原生档未接线）；其余 OpenAI 兼容线走回退档
 
 ## `experimental`
 

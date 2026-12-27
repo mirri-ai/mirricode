@@ -138,11 +138,19 @@ const SERVER_EVENT_CAPACITY: usize = 256;
 /// from the client resolves to this agent without any aliasing layer.
 const DEFAULT_MAIN_AGENT_ID: &str = "main";
 
+/// models.dev v1 directory (legacy flat model rows). Override via
+/// [`EmbeddedServer::with_models_dev_url`] when pinning the old upstream.
+#[allow(dead_code)] // Legacy upstream; override target when pinning v1 in tests/handlers.
+pub(super) const MODELS_DEV_V1_URL: &str = "https://models.dev/api.json";
 /// The models.dev directory endpoint the
-/// `providerDiscovery.refreshProviderModels` pull fetches (the TS upstream
-/// constant `MODELS_DEV_URL`; tests inject a wiremock URL through
-/// [`EmbeddedServer::with_models_dev_url`]).
-const MODELS_DEV_URL: &str = "https://models.dev/api.json";
+/// `providerDiscovery.refreshProviderModels` pull fetches (v2 experimental;
+/// per-model `api.*.capabilities.tools.search`). Tests inject a wiremock URL
+/// through [`EmbeddedServer::with_models_dev_url`]. Import accepts v1 and v2
+/// model shapes from either upstream.
+const MODELS_DEV_URL: &str = "https://models.dev/experimental/v2.0/api.json";
+/// Alias for the default upstream ([`MODELS_DEV_URL`]).
+#[allow(dead_code)] // Alias for default upstream; referenced when wiring refresh handlers.
+pub(super) const MODELS_DEV_V2_URL: &str = MODELS_DEV_URL;
 
 /// Build the flag registry with the engine's own gate flags registered and
 /// the config's `[experimental]` section seeded as the config layer.
@@ -624,6 +632,9 @@ pub struct SessionUsageView {
     /// Absent before any call or for history predating the field.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub first_call: Option<SessionFirstCallView>,
+    /// Tool-definition proxy bytes for the active tool table (US6.6).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_context_bytes: Option<u64>,
 }
 
 impl From<&mirri_core::TokenUsage> for SessionUsageView {
@@ -634,6 +645,7 @@ impl From<&mirri_core::TokenUsage> for SessionUsageView {
             cache_read_tokens: usage.cache_read_tokens,
             cache_creation_tokens: usage.cache_creation_tokens,
             first_call: None,
+            tool_context_bytes: None,
         }
     }
 }
@@ -906,6 +918,7 @@ impl SessionViewSource {
             model: extras.model,
             usage: SessionUsageView {
                 first_call: extras.first_call.as_ref().map(SessionFirstCallView::from),
+                tool_context_bytes: extras.tool_context_bytes,
                 ..SessionUsageView::from(extras.usage)
             },
             message_count: extras.message_count,
@@ -1612,7 +1625,8 @@ pub struct EmbeddedServer {
     /// [`Self::with_shell_foreground_timeout`]).
     shell_foreground_timeout: std::time::Duration,
     /// The models.dev upstream the `providerDiscovery` refresh pulls,
-    /// `api.json` by default. `None` disables the remote fetch entirely
+    /// models.dev v2 experimental `api.json` by default ([`MODELS_DEV_URL`]).
+    /// `None` disables the remote fetch entirely
     /// (the hermetic test seam — the answer is the honest empty success)
     /// so no test or embedded host hits the real network by accident.
     models_dev_url: Option<String>,
@@ -5264,6 +5278,28 @@ impl EmbeddedServer {
             // cron / subagent hosts) set their own identity (or none,
             // defaulting to "main" at the emit sites).
             turn_flow.set_agent_id(Some(agent_id.to_string()));
+            // The compaction boundary resets the disclosure load state on the
+            // agent's own registry (US6.3④). The registry is resolved per turn
+            // (an agent may be replaced across a resume), so the flow captures
+            // a resolver rather than one handle — see
+            // `TurnFlow::set_tools_resolver`.
+            let registry = Arc::clone(&self.registry);
+            let sid = session_id.to_string();
+            let aid = agent_id.to_string();
+            turn_flow.set_tools_resolver(move || {
+                // The lookup is a synchronous registry walk (an agent map
+                // under a lock, no real IO), so a `block_on` at the boundary
+                // is safe here — and this closure runs outside any turn-held
+                // guard (the compaction boundary, not the step).
+                let agent = futures::executor::block_on(async {
+                    session_routing::resolve_session_via(&registry, &sid)
+                        .await
+                        .ok()?
+                        .get_agent(&mirri_core::AgentId::new(&aid))
+                        .await
+                })?;
+                Some(Arc::downgrade(&agent.tool_manager()))
+            });
             let tracker = turn_flow.activity_tracker();
             self.activity_trackers
                 .lock()

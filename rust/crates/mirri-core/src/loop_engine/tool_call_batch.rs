@@ -105,6 +105,10 @@ pub struct ExecuteToolCallsInputs<'a> {
     pub hooks: &'a dyn LoopHooks,
     pub dispatch: &'a mut (dyn FnMut(&DispatchedToolCall<'_>) + Send),
     pub wait_registry: Option<&'a std::sync::Arc<crate::turn_flow::WaitRegistry>>,
+    /// The registry the TURN runs on, when it is not the agent-wide one: bound
+    /// onto every call so a turn-scoped tool (`select_tools`) writes the view
+    /// the turn actually resolves against.
+    pub turn_registry: Option<crate::turn_flow::TurnToolHandles>,
 }
 
 /// Execute a batch of tool calls from the LLM response.
@@ -121,7 +125,7 @@ pub struct ExecuteToolCallsInputs<'a> {
 /// [`run_tool_batch`] internally groups results by category (blocked,
 /// synthetic, ready) which may differ from the original provider order.
 pub async fn execute_tool_calls(inputs: ExecuteToolCallsInputs<'_>) -> Vec<(String, ToolResult)> {
-    let ExecuteToolCallsInputs { tool_calls, tools, validators, turn_id, step, cancel, live_callback, hooks, dispatch, wait_registry } = inputs;
+    let ExecuteToolCallsInputs { tool_calls, tools, validators, turn_id, step, cancel, live_callback, hooks, dispatch, wait_registry, turn_registry } = inputs;
     let triples: Vec<(String, String, String)> = tool_calls
         .iter()
         .map(|tc| (tc.name.clone(), tc.args.to_string(), tc.id.clone()))
@@ -138,6 +142,7 @@ pub async fn execute_tool_calls(inputs: ExecuteToolCallsInputs<'_>) -> Vec<(Stri
         hooks,
         dispatch: Some(dispatch),
         wait_registry,
+        turn_registry,
     })
     .await;
 
@@ -398,6 +403,7 @@ mod tests {
         hooks: &hooks,
         dispatch: &mut |_| {},
         wait_registry: None,
+        turn_registry: None,
     })
         .await;
 

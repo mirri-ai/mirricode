@@ -3,7 +3,23 @@
 import { computed, nextTick, onMounted, onUnmounted, provide, ref, watch, type ComponentPublicInstance } from 'vue';
 import { useI18n } from 'vue-i18n';
 import type { ActivationBadges, ApprovalBlock, ChatTurn, ConversationStatus, FilePreviewRequest, PermissionMode, QueuedPromptView, SearchFilesResult, TaskItem, TodoView, ToolCall, ToolMedia, TurnAttachment, UIQuestion, WorkspaceView } from '../../types';
-import type { AppGoal, AppModel, AppSessionUsage, AppSkill, AppTask, AppWarning, PromptReference, QuestionResponse, ThinkingLevel, TurnUsage } from '../../api/types';
+import type {
+  AppGoal,
+  AppModel,
+  AppModelAlias,
+  AppProvider,
+  AppSessionUsage,
+  AppSkill,
+  AppTask,
+  AppWarning,
+  PromptReference,
+  QuestionResponse,
+  ThinkingLevel,
+  TurnUsage,
+} from '../../api/types';
+import { shouldShowNativeToolSearchFallbackBanner } from '../../lib/nativeToolSearchNotice';
+import { useNativeToolSearchBannerDismiss } from '../../composables/useNativeToolSearchBannerDismiss';
+import NativeToolSearchBanner from './NativeToolSearchBanner.vue';
 import type { PromptAttachment } from '../../composables/useMirriWebClient';
 import ChatPane from './ChatPane.vue';
 import ChatHeader from './ChatHeader.vue';
@@ -18,6 +34,7 @@ import IconButton from '../ui/IconButton.vue';
 import Spinner from '../ui/Spinner.vue';
 import { pickGreeting } from './greetings';
 import { resolveModelDisplayName } from '../../lib/modelDisplayName';
+import { subagentDockGroups } from '../../lib/subagentDockGroups';
 import { safeRemove, STORAGE_KEYS } from '../../lib/storage';
 import { isDesktop, isMacosDesktop } from '../../lib/desktopFlag';
 import { forkAnchorOf } from '../chatTurnRendering';
@@ -101,6 +118,10 @@ const props = withDefaults(defineProps<{
   loadOlderMessages?: (sessionId: string) => Promise<void>;
   /** Available models for the quick-switch dropdown in the composer toolbar. */
   models?: AppModel[];
+  /** Full config model aliases (`[models.<id>]`) for banner / capability flags. */
+  configModels?: Record<string, AppModelAlias>;
+  /** Provider list for wire-type resolution. */
+  providers?: AppProvider[];
   /** Starred model ids shown at the top of the composer's quick-switch dropdown. */
   starredIds?: string[];
   /** Session skills shown in the composer `/` menu. */
@@ -145,6 +166,19 @@ const props = withDefaults(defineProps<{
    *  (routed away from the corner toast stack by channel). */
   turnFailure?: AppWarning[];
 }>(), { appTasks: () => [] });
+
+const { isDismissed: nativeToolSearchBannerDismissed, dismiss: dismissNativeToolSearchBanner } =
+  useNativeToolSearchBannerDismiss();
+
+const showNativeToolSearchBanner = computed(() => {
+  if (!props.sessionId || nativeToolSearchBannerDismissed(props.sessionId)) return false;
+  return shouldShowNativeToolSearchFallbackBanner({
+    modelId: props.status.modelId || props.status.model,
+    models: props.models,
+    configModels: props.configModels,
+    providers: props.providers,
+  });
+});
 
 /** Parse the daemon's durable per-turn key (`turn-<n>`, the usage fold's
  * wire-id key over completed turns) into the numeric turn id
@@ -295,14 +329,22 @@ function focusGoal(): void {
 }
 
 const bashTasks = computed(() => props.tasks.filter((t) => t.kind !== 'subagent'));
-// The dock lists only BACKGROUND subagents. Foreground subagents render inline
-// in the message flow as the `Agent` tool card, so showing them here too would
-// duplicate them (and foreground ones can't be cancelled from the dock anyway).
+// The dock lists every subagent — background and foreground alike (ADR-015 ④:
+// the list is the full candidate set, the same scope as the delegation card's
+// detail entry, so "the card can open it, the list must carry it"). A
+// foreground subagent also renders inline as the `Agent` tool card; the card
+// is an entry, the dock is the session's full roster, not a duplicate registry.
 const subagentTasks = computed(() =>
-  props.tasks.filter((t) => t.kind === 'subagent' && t.runInBackground),
+  props.tasks.filter((t) => t.kind === 'subagent'),
 );
 const bashRunning = computed(() => bashTasks.value.filter((t) => t.state === 'run').length);
 const subagentRunning = computed(() => subagentTasks.value.filter((t) => t.state === 'run').length);
+// The dock's batch-grouped list (ADR-015 ④). Derived from the raw task rows, not
+// from `tasks`: the display projection has already dropped each member's
+// narrative, which the activity line needs. The background predicate inside
+// `subagentDockGroups` is the same one `subagentTasks` uses, so the pill count
+// and the grouped list can never disagree.
+const subagentGroups = computed(() => subagentDockGroups(props.appTasks));
 
 // Let DelegationCard cards know whether their spawning tool-call has a matching
 // live or background subagent task, so the "Open detail" button can be hidden
@@ -500,17 +542,26 @@ const approvalBusy = computed<boolean>(() => {
   return !!props.pendingApprovalActions?.[a.approvalId];
 });
 
+/** The on-demand strip's height when rendered (0 when nothing is open). The
+ *  "new messages" pill anchors above the whole bottom stack — dock + strip
+ *  — so the pill never overlaps either (the strip is a sibling between the
+ *  host and the dock, ADR-015 ①). */
+const stripHeight = ref(0);
+const bottomStackHeight = computed(() => dockHeight.value + stripHeight.value);
+const chatDockStyle = computed(() => ({
+  '--panes-scrollbar-width': `${panesScrollbarWidth.value}px`,
+}));
+
 // ---------------------------------------------------------------------------
 // Auto-scroll: "following" state machine + "new messages" pill
 // ---------------------------------------------------------------------------
 
-const panesRef = ref<HTMLElement | null>(null);
 const dockRef = ref<HTMLElement | null>(null);
+const stripRef = ref<HTMLElement | null>(null);
 const panesScrollbarWidth = ref(0);
 const dockHeight = ref(0);
-const chatDockStyle = computed(() => ({
-  '--panes-scrollbar-width': `${panesScrollbarWidth.value}px`,
-}));
+const panesRef = ref<HTMLElement | null>(null);
+
 type ComposerHandle = {
   loadForEdit: (value: string) => boolean | void;
   loadAttachmentsForEdit: (atts: { fileId?: string; kind: 'image' | 'video' | 'file'; url: string; name?: string }[]) => void;
@@ -520,7 +571,8 @@ type ComposerHandle = {
     invalid: Array<{ path: string; reason: string }>,
     payload: { text: string; attachments: PromptAttachment[]; references?: PromptReference[] },
   ) => void;
-};type RefArg = Element | (ComponentPublicInstance & Partial<ComposerHandle>) | null;
+};
+type RefArg = Element | (ComponentPublicInstance & Partial<ComposerHandle>) | null;
 
 function toHtmlEl(el: RefArg): HTMLElement | null {
   if (el instanceof HTMLElement) return el;
@@ -532,6 +584,13 @@ function updatePanesScrollbarWidth(): void {
   const el = panesRef.value;
   panesScrollbarWidth.value = el ? Math.max(0, el.offsetWidth - el.clientWidth) : 0;
   dockHeight.value = dockRef.value?.offsetHeight ?? 0;
+  stripHeight.value = stripRef.value?.offsetHeight ?? 0;
+}
+
+/** Function-ref for the strip: SurfaceTabs is an SFC, so the ref receives
+ *  its component instance — `toHtmlEl` unwraps `$el`. */
+function bindStripEl(el: Element | ComponentPublicInstance | null): void {
+  stripRef.value = toHtmlEl(el as RefArg);
 }
 
 function bindChatPane(el: RefArg): void {
@@ -566,9 +625,10 @@ function bindChatDock(el: RefArg): void {
   ensureDockObserved();
 }
 
-// Silence noUnusedLocals: both are used as :ref callbacks in the template.
+// Silence noUnusedLocals: used as :ref callbacks in the template.
 void bindChatPane;
 void bindChatDock;
+void bindStripEl;
 
 const following = ref(true);
 const showPill = ref(false);
@@ -1399,8 +1459,9 @@ const {
   activeId: activeSurfaceId,
   tabItems: surfaceTabItems,
   activate: activateSurface,
+  open: openSurface,
   close: closeSurface,
-  maybeAutoActivate,
+  hasCandidate: hasSurfaceCandidate,
 } = useConversationSurfaces(surfaceTasks, surfaceSessionId);
 
 const surfaceData = useAgentSurfaceData(surfaceTasks, surfaceSessionId);
@@ -1454,24 +1515,32 @@ function focusApprovalFromSurface(): void {
   void nextTick(() => focusApproval());
 }
 
-/** Called by the host right after the user issues a command, for the one case
- *  where a new surface should take focus (ADR-013 ⑦). `mainIdle` is read here
- *  so the host does not have to know this pane's props. */
+/** Reserved for US2.8's auto-focus clause (ADR-013 ⑦ / ADR-015 ①):
+ *  "a command that directly produces a batch, issued while main is idle,
+ *  switches straight to that batch's surface". Currently UNWIRED — no caller
+ *  exists (registered gap, agent-supervision-context.md §14 / ROADMAP);
+ *  the guarded open semantics here are the intended shape for when it is.
+ *  `mainIdle` is read inside so the host does not have to know this pane's
+ *  props; the gate stays here and the composable only ever opens on request
+ *  (ADR-015 ①). */
 function focusSurfaceIfMainIsIdle(batchId: string): void {
-  maybeAutoActivate(batchId, !props.turnActive && !props.working);
+  if (props.turnActive || props.working) return;
+  openSurface(batchId);
 }
 
 function selectSurfaceMember(surfaceId: string, memberId: string): void {
   surfaceData.selectMember(surfaceId, memberId);
 }
 
-/** Whether a batch currently has a surface to show. The host's entry wiring
- *  checks this before routing a click: a delegation whose task is gone (a
- *  foreground subagent after a refresh) has no surface, and activating a key
- *  that does not exist would strand the host on the main surface (the active
- *  id silently falls back) while the click looked like it did something. */
+/** Whether a batch exists in the data (not whether its tab is open). The
+ *  host's entry wiring checks this before routing a click: a delegation whose
+ *  task is gone (a foreground subagent after a refresh) has no surface, so the
+ *  request is dropped instead of faked. A closed batch MUST still resolve —
+ *  otherwise the open entry is swallowed (ADR-015 ②). Note this is the caller's
+ *  check, not the safety net: `openSurface` guards itself too, since an id with
+ *  no candidate would focus a surface nobody can see. */
 function hasSurface(surfaceId: string): boolean {
-  return agentSurfaces.value.some((s) => s.id === surfaceId);
+  return hasSurfaceCandidate(surfaceId);
 }
 
 // One expose list: a second `defineExpose` would replace this one and silently
@@ -1482,6 +1551,7 @@ defineExpose({
   focusApproval,
   showStaleFileReferenceDialog,
   activateSurface,
+  openSurface,
   closeSurface,
   selectSurfaceMember,
   hasSurface,
@@ -1490,7 +1560,11 @@ defineExpose({
 </script>
 
 <template>
-  <section class="con" :class="{ mobile }">
+  <section
+    class="con"
+    :class="{ mobile }"
+    :style="chatDockStyle"
+  >
     <!-- Empty-state header: when there is no session (new chat), ChatHeader is
          hidden because it has no session context. But the sidebar collapse
          buttons still need to be reachable — especially "show sidebar" when
@@ -1554,6 +1628,12 @@ defineExpose({
       @archive-session="(id) => emit('archiveSession', id)"
     />
 
+    <NativeToolSearchBanner
+      v-if="sessionId"
+      :visible="showNativeToolSearchBanner"
+      @dismiss="dismissNativeToolSearchBanner(sessionId)"
+    />
+
     <!-- Conversation outline: right edge rail of vertical bars (one per user
          query); hover to expand a labeled panel. -->
     <ConversationToc
@@ -1564,19 +1644,6 @@ defineExpose({
       :session-loading="sessionLoading"
       :occluded="tocOccludedByTable"
       @select="scrollToTurn"
-    />
-
-    <!-- Surface tab strip (ADR-013 ⑧, revised by SDR-012/ADR-014): the strip
-         appears only when a delegation batch is visible, and the pinned main
-         tab leads it — one click back to the conversation from any surface.
-         With no delegation the strip does not render at all (zero extra
-         chrome, unchanged). -->
-    <SurfaceTabs
-      v-if="surfaceTabItems.length > 0"
-      :items="surfaceTabItems"
-      :active-id="activeSurfaceId"
-      @activate="activateSurface"
-      @close="closeSurface"
     />
 
     <SurfaceHost :active-id="activeSurfaceId" :mounted-ids="mountedSurfaceIds">
@@ -1726,74 +1793,8 @@ defineExpose({
               </template>
             </div>
           </div>
-          <ChatDock
-            v-if="!(turns.length === 0 && !sessionLoading)"
-            :ref="bindChatDock"
-            :style="chatDockStyle"
-            :workspace-names="workspaceNameById"
-            :session-id="sessionId"
-            :usage="sessionUsage"
-            :turn-failure="turnFailure ?? []"
-            :running="running"
-            :starting="starting"
-            :queued="queued"
-            :search-files="searchFiles"
-            :upload-image="uploadImage"
-            :status="status"
-            :supports-file-references="supportsFileReferences"
-            :thinking="thinking"
-            :plan-mode="planMode"
-            :swarm-mode="swarmMode"
-            :collaboration-mode="collaborationMode"
-            :collaboration-supported="collaborationSupported"
-            :goal-mode="goalMode"
-            :activation-badges="activationBadges"
-            :models="models"
-            :starred-ids="starredIds"
-            :skills="skills"
-            :goal="goal"
-            :goal-expand-signal="goalExpandSignal"
-            :dock-panel="dockPanel"
-            :bash-tasks="bashTasks"
-            :subagent-tasks="subagentTasks"
-            :bash-running="bashRunning"
-            :subagent-running="subagentRunning"
-            :todo-done-count="todoDoneCount"
-            :has-dock-work="hasDockWork"
-            :todos="todos"
-            :pending-question="pendingQuestion"
-            :question-busy-kind="questionBusyKind"
-            :pending-approval="pendingApproval"
-            :approval-busy="approvalBusy"
-            :mobile="mobile"
-            @dismiss-turn-failure="(index: number) => emit('dismissTurnFailure', index)"
-            @toggle-dock-panel="toggleDockPanel($event)"
-            @close-dock-panel="closeDockPanel()"
-            @open-surface="(id: string, mid?: string) => emit('openSurface', id, mid)"
-            @answer="handleQuestionAnswer"
-            @dismiss="emit('dismiss', $event)"
-            @approval="handleApproval"
-            @cancel-task="emit('cancelTask', $event)"
-            @control-goal="emit('controlGoal', $event)"
-            @submit="handleComposerSubmit"
-            @steer="emit('steer', $event)"
-            @command="emit('command', $event)"
-            @interrupt="handleInterrupt"
-            @set-permission="emit('setPermission', $event)"
-            @set-thinking="emit('setThinking', $event)"
-            @toggle-plan="emit('togglePlan')"
-            @toggle-swarm="emit('toggleSwarm')"
-            @toggle-collaboration="emit('toggleCollaboration')"
-            @toggle-goal="emit('toggleGoal')"
-              @open-btw="emit('command', '/btw')"
-              @create-goal="emit('createGoal', $event)"
-              @focus-goal="focusGoal"
-              @compact="emit('compact')"
-              @pick-model="emit('pickModel')"
-              @select-model="emit('selectModel', $event)"
-              @open-file="emit('openFile', $event)"
-          />
         </div>
+
       </template>
 
       <template #agent="{ surfaceId, visible }">
@@ -1821,12 +1822,106 @@ defineExpose({
       </template>
     </SurfaceHost>
 
-    <!-- "New messages" pill — only visible when scrolled up and new content arrives. -->
+    <!-- Surface tab strip (ADR-013 ⑧, revised by ADR-015 ①): the strip is the
+         top edge of the bottom operation area, at COLUMN level — below the
+         surface host, above the dock — so it stays visible while an agent
+         surface is active (US2.8 first acceptance: switching tabs must work
+         from the batch's workbench; SDR-012: the way home must not disappear
+         when the user is away). It renders only when at least one batch tab
+         is OPEN because the opened set is a whitelist; a batch merely
+         existing never grows the strip. -->
+    <SurfaceTabs
+      v-if="surfaceTabItems.length > 0"
+      :ref="bindStripEl"
+      :items="surfaceTabItems"
+      :active-id="activeSurfaceId"
+      @activate="activateSurface"
+      @close="closeSurface"
+    />
+
+    <!-- The main conversation's dock (composer, pills, panels). Hoisted to
+         column level and gated on `main` being the active surface: an agent
+         surface fills the whole column instead, and the strip above remains
+         the way back (SDR-012). Empty-session render condition preserved. -->
+    <div v-show="activeSurfaceId === MAIN_SURFACE_ID" class="dock-wrap">
+      <ChatDock
+        v-if="!(turns.length === 0 && !sessionLoading)"
+        :ref="bindChatDock"
+        :workspace-names="workspaceNameById"
+        :session-id="sessionId"
+        :usage="sessionUsage"
+        :turn-failure="turnFailure ?? []"
+        :running="running"
+        :starting="starting"
+        :queued="queued"
+        :search-files="searchFiles"
+        :upload-image="uploadImage"
+        :status="status"
+        :supports-file-references="supportsFileReferences"
+        :thinking="thinking"
+        :plan-mode="planMode"
+        :swarm-mode="swarmMode"
+        :collaboration-mode="collaborationMode"
+        :collaboration-supported="collaborationSupported"
+        :goal-mode="goalMode"
+        :activation-badges="activationBadges"
+        :models="models"
+        :starred-ids="starredIds"
+        :skills="skills"
+        :goal="goal"
+        :goal-expand-signal="goalExpandSignal"
+        :dock-panel="dockPanel"
+        :bash-tasks="bashTasks"
+        :subagent-tasks="subagentTasks"
+        :subagent-groups="subagentGroups"
+        :bash-running="bashRunning"
+        :subagent-running="subagentRunning"
+        :todo-done-count="todoDoneCount"
+        :has-dock-work="hasDockWork"
+        :todos="todos"
+        :pending-question="pendingQuestion"
+        :question-busy-kind="questionBusyKind"
+        :pending-approval="pendingApproval"
+        :approval-busy="approvalBusy"
+        :mobile="mobile"
+        @dismiss-turn-failure="(index: number) => emit('dismissTurnFailure', index)"
+        @toggle-dock-panel="toggleDockPanel($event)"
+        @close-dock-panel="closeDockPanel()"
+        @open-surface="(id: string, mid?: string) => emit('openSurface', id, mid)"
+        @answer="handleQuestionAnswer"
+        @dismiss="emit('dismiss', $event)"
+        @approval="handleApproval"
+        @cancel-task="emit('cancelTask', $event)"
+        @control-goal="emit('controlGoal', $event)"
+        @submit="handleComposerSubmit"
+        @steer="emit('steer', $event)"
+        @command="emit('command', $event)"
+        @interrupt="handleInterrupt"
+        @set-permission="emit('setPermission', $event)"
+        @set-thinking="emit('setThinking', $event)"
+        @toggle-plan="emit('togglePlan')"
+        @toggle-swarm="emit('toggleSwarm')"
+        @toggle-collaboration="emit('toggleCollaboration')"
+        @toggle-goal="emit('toggleGoal')"
+          @open-btw="emit('command', '/btw')"
+          @create-goal="emit('createGoal', $event)"
+          @focus-goal="focusGoal"
+          @compact="emit('compact')"
+          @pick-model="emit('pickModel')"
+          @select-model="emit('selectModel', $event)"
+          @open-file="emit('openFile', $event)"
+      />
+    </div>
+
+    <!-- "New messages" pill — only visible when scrolled up and new content
+         arrives. Anchors above the whole bottom operation area: the dock plus
+         the on-demand strip (a sibling between the transcript and the dock),
+         so the pill never overlaps either. -->
     <Transition name="pill">
       <button
         v-if="showPill"
         class="newmsg-pill"
-        :style="{ bottom: `${dockHeight + 12}px` }"
+        :style="{ bottom: `${bottomStackHeight + 12}px` }"
         :aria-label="t('conversation.jumpToLatestAria')"
         @click="scrollToBottom(true)"
       >
@@ -1920,6 +2015,41 @@ defineExpose({
   height: 100%;
   min-height: 0;
   position: relative;
+}
+/* The hoisted dock wrapper (ADR-015 ①): holds the main surface's dock at
+   column level, below the on-demand strip. `v-show` gates it on main being
+   active so an agent surface fills the whole column instead. Column rhythm
+   is the ChatDock's own (it centers itself and reads --panes-scrollbar-
+   width from the .con root); the wrapper only stacks. */
+.dock-wrap {
+  flex: none;
+  min-height: 0;
+}
+/* The on-demand strip at column level (ADR-015 ①): it is the top edge of the
+   bottom operation area — the separator on its top is where the conversation
+   ends and the operation area begins. Inline padding + safe-area inset match
+   the workbar's gutter (--dock-inline-* on .chat-dock), so the tabs and the
+   pills below share one left edge; the read column keeps it coaxial with the
+   dock (--panes-scrollbar-width is inherited from the .con root). The 38px
+   height and the background are the strip's own. */
+.con :deep(.surface-tabs) {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: calc(var(--read-max) + var(--panes-scrollbar-width, 0px));
+  margin-left: auto;
+  margin-right: auto;
+  padding-left: var(--strip-inline);
+  padding-right: calc(var(--strip-inline) + var(--panes-scrollbar-width, 0px));
+  border-top: 1px solid var(--color-line);
+  border-bottom: none;
+  --strip-inline: 16px;
+}
+.con.mobile :deep(.surface-tabs) {
+  max-width: none;
+  --strip-inline-left: max(12px, var(--safe-left));
+  --strip-inline-right: max(12px, var(--safe-right));
+  padding-left: var(--strip-inline-left);
+  padding-right: calc(var(--strip-inline-right) + var(--panes-scrollbar-width, 0px));
 }
 .chat-scroll {
   flex: 1;

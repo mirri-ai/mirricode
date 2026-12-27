@@ -347,6 +347,9 @@ pub struct SessionUsageView {
     /// Absent before any call or for history predating the field.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub first_call: Option<SessionFirstCallView>,
+    /// Tool-definition proxy bytes for the active tool table (US6.6).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_context_bytes: Option<u64>,
 }
 
 impl From<&mirri_core::TokenUsage> for SessionUsageView {
@@ -357,6 +360,7 @@ impl From<&mirri_core::TokenUsage> for SessionUsageView {
             cache_read_tokens: usage.cache_read_tokens,
             cache_creation_tokens: usage.cache_creation_tokens,
             first_call: None,
+            tool_context_bytes: None,
         }
     }
 }
@@ -490,6 +494,7 @@ async fn session_view(
         model: extras.model,
         usage: SessionUsageView {
             first_call: extras.first_call.as_ref().map(SessionFirstCallView::from),
+            tool_context_bytes: extras.tool_context_bytes,
             ..SessionUsageView::from(extras.usage)
         },
         message_count: extras.message_count,
@@ -1597,7 +1602,7 @@ fn project_content_parts(parts: &[ContentPart]) -> Vec<Value> {
 fn project_content_part(part: &ContentPart) -> Value {
     match part {
         ContentPart::Text { text } => json!({ "type": "text", "text": text }),
-        ContentPart::Think { text } => json!({ "type": "thinking", "thinking": text }),
+        ContentPart::Think { text, .. } => json!({ "type": "thinking", "thinking": text }),
         ContentPart::ImageUrl { image_url, .. } => json!({
             "type": "image",
             "source": protocol_image_source(&image_url.url),
@@ -2625,6 +2630,7 @@ impl RpcHandler for SnapshotSessionHandler {
                 last_turn_reason,
                 usage: SessionUsageView {
                     first_call: extras.first_call.as_ref().map(SessionFirstCallView::from),
+                    tool_context_bytes: extras.tool_context_bytes,
                     ..SessionUsageView::from(extras.usage)
                 },
                 last_used_at: session.metadata().await.last_used_at,
@@ -4774,10 +4780,18 @@ impl RpcHandler for RestoreSessionHandler {
             ..mirri_core::AgentScopeConfig::default()
         };
         let session = owner_manager
-            .resume_session_with_limits(
+            .resume_session_with_scope(
                 &SessionId::new(&params.session_id),
                 base_config,
                 replay_limits,
+                // The tier the restored session runs under — the same
+                // [`session_scope_config_from`] mapping a fresh create gets,
+                // read from the live config snapshot at restore time. A bare
+                // `SessionScopeConfig::default()` here would silently re-enable
+                // progressive disclosure (and drop `resident_servers`) for a
+                // user who had turned it off. Without a wired snapshot the
+                // default stands, the historical behavior.
+                owner_manager.resume_scope_config().unwrap_or_default(),
             )
             .await
             .map_err(RpcError::from)?;
@@ -5168,6 +5182,25 @@ mod tests {
     };
     use mirri_persistence::AppendLogStore;
     use mirri_proto::rpc::{BackendAvailability, RpcBackend};
+
+    #[test]
+    fn should_render_thinking_without_any_credential_keys_when_part_carries_credentials() {
+        // Given a persisted thinking block carrying a vendor replay credential
+        let part = ContentPart::Think {
+            text: "t".into(),
+            credentials: Some(mirri_core::message::ThinkCredentials {
+                source_model: "claude-sonnet-4-5".into(),
+                kind: mirri_core::message::ThinkCredentialKind::Signature("s".into()),
+            }),
+        };
+
+        // When the part is rendered for the wire
+        let rendered = project_content_part(&part);
+
+        // Then the projection emits the thinking text and nothing else — a
+        // credential is replay machinery, never UI-visible (V12)
+        assert_eq!(rendered, serde_json::json!({ "type": "thinking", "thinking": "t" }));
+    }
 
     #[test]
     fn should_include_error_id_in_message_and_data_when_internal_error_built() {
@@ -6425,6 +6458,7 @@ mod tests {
             name: None,
             content: vec![ContentPart::Think {
                 text: "reasoning".to_string(),
+                credentials: None,
             }],
             tool_calls: Vec::new(),
             tool_call_id: None,
@@ -9507,6 +9541,127 @@ mod tests {
         assert_eq!(
             value["session"]["id"],
             json!("session-snapshotted-after-restore")
+        );
+    }
+
+    // =======================================================================
+    // session.restore — the resumed session runs under the live config tier
+    // =======================================================================
+
+    /// The owned test of I1 (Task 5 fix round 1).
+    ///
+    /// Given a persisted session and a manager whose wired server-config
+    /// snapshot turns progressive disclosure off,
+    /// When `session.restore` replays the session through the transport
+    /// handler's real routing,
+    /// Then the restored main agent runs with disclosure off — the same tier
+    /// a fresh create would get. The regression this pins: the handler used
+    /// to hand `resume_session_with_limits` a bare `SessionScopeConfig::default()`
+    /// (disclosure on, no resident servers), so a user who had turned
+    /// disclosure off had it silently re-enabled on restore, resident servers
+    /// included.
+    #[tokio::test]
+    async fn should_restore_under_the_config_tier_when_the_config_turns_disclosure_off() {
+        // Given a persisted session written by a manager that shares the live
+        // config snapshot (`enabled = false`)
+        let tmp = tempfile::tempdir().expect("tempdir must be creatable");
+        let server_config = Arc::new(std::sync::RwLock::new(
+            ServerConfig::from_toml(
+                "[progressive-disclosure]\nenabled = false\nresident_servers = [\"jira\"]\n",
+            )
+            .expect("the section loads"),
+        ));
+        let manager = {
+            let workspace = Arc::new(WorkspaceScope::new(
+                WorkspaceId::new("test-ws"),
+                tmp.path().to_path_buf(),
+                WorkspaceScopeConfig::default(),
+            ));
+            Arc::new(
+                SessionManager::new(workspace).with_server_config(Arc::clone(&server_config)),
+            )
+        };
+        let now = Utc::now();
+        let session = manager
+            .create_session(
+                SessionMetadata {
+                    title: "Restored Under Tier".to_string(),
+                    is_custom_title: false,
+                    created_at: now,
+                    updated_at: now,
+                    tags: Default::default(),
+                    archived: false,
+                    work_dir: None,
+                    last_prompt: None,
+                    forked_from: None,
+                    cache_root_id: None,
+                    custom: None,
+                    last_used_at: None,
+                    halted: false,
+                }, {
+                    // Built from the snapshot and dropped before the await: the
+                    // config guard must not outlive this scope.
+                    let guard = server_config.read().unwrap_or_else(|e| e.into_inner());
+                    mirri_core::session_scope_config_from(&guard)
+                },
+            )
+            .await
+            .expect("session must be creatable");
+        let session_id = session.id().clone();
+        // A minimal resumable log: the metadata envelope plus the model
+        // record a real create writes (the resume chain needs a resolvable
+        // model from the wire log or the base config).
+        let wire_log_path = manager.persistence().wire_log_path(&session_id);
+        tokio::fs::create_dir_all(wire_log_path.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(
+            &wire_log_path,
+            concat!(
+                "{\"type\":\"metadata\"}\n",
+                "{\"type\":\"config.update\",\"modelAlias\":\"restore-tier-model\"}\n",
+            ),
+        )
+        .await
+        .unwrap();
+        manager
+            .close_session(&session_id, mirri_core::session::CloseReason::Exit)
+            .await
+            .expect("close resolves");
+        assert!(manager.get_session(&session_id).await.is_none());
+
+        // When the persisted session is restored through the transport handler
+        let handler = RestoreSessionHandler::new(
+            Arc::clone(&manager),
+            Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            Arc::new(SessionEventChannelRegistry::new(16)),
+            "test-epoch".to_string().into(),
+            noop_engine(),
+        );
+        handler
+            .handle(json!({ "sessionId": session_id.as_str() }))
+            .await
+            .expect("restore resolves");
+
+        // Then the restored agent runs with the config's tier, not the default
+        let restored = manager
+            .get_session(&session_id)
+            .await
+            .expect("the session is live after restore");
+        let agent = restored
+            .get_agent(&AgentId::new("main"))
+            .await
+            .expect("the main agent is restored");
+        let tools = agent.tool_manager();
+        let tools_guard = tools.read();
+        assert!(
+            !tools_guard.disclosure_enabled(),
+            "a session restored under `enabled = false` must not come back disclosed"
+        );
+        // Resident servers ride the same tier: the restore must not lose them.
+        assert_eq!(
+            tools_guard.resident_servers(),
+            ["jira".to_string()].as_slice()
         );
     }
 

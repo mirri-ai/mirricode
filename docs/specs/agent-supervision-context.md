@@ -240,3 +240,30 @@ ADR-011 落地后的真实环境复现（假 provider 5 回合 4 工具会话 + 
 | 媒体入口 / 分离后台任务 / 再进一层委托 | 绑定 | 未绑定 |
 | 推理块的展开回调与耗时 | 绑定 | 未绑定 |
 | `Markdown` 的文件引用回调 | 绑定 | 未绑定 |
+
+## 14. 常驻顶部标签条的结构性问题（2026-12-22 快照）
+
+> 本节为 SDR-013/ADR-015 的动机证据。快照时点：ADR-013/014 已落地，按需化未开始。
+
+### 14.1 标签条随批次数线性变长
+
+- 标签条渲染在会话区标题栏下方，横向铺开、溢出时横向滚动（`apps/mirri-web/src/components/chat/SurfaceTabs.vue:176-193` 容器 `overflow-x: auto`，`:194-213` 单标签 `max-width: 200px`，无溢出菜单——注释明确否决过 "+N" 菜单）。
+- 可见集派生为"候选集 − 关闭集"（`apps/mirri-web/src/lib/agentSurfaces.ts:104-109`；关闭集写入在 `apps/mirri-web/src/composables/useConversationSurfaces.ts:148-152`，复活/清理在 `:90-97`），即每个批次出现即得标签。
+- 多批次会话（如多轮蜂群）中标签数随批次累积，标签条过长而不可用（用户报告，2026-12-22）。
+
+### 14.2 关闭后无法主动重开
+
+- 关闭集只在三类状态迁移时被撤销（成员等待用户、批次终态、重新运行：`apps/mirri-web/src/lib/agentSurfaces.ts:125-145` revivedSurfaceIds；接入点 `useConversationSurfaces.ts:90-97`）。
+- 任务坞成员行与委托卡片的打开请求经 `resolveSurfaceKey` 解析后直接 `activateSurface`（`apps/mirri-web/src/App.vue:1023-1034`），被关闭集吞掉后标签不出现——点开变成"切回主会话"的无反馈行为。
+
+### 14.3 任务坞子代理列表现状（平铺、不分批次）
+
+- 列表为后台子代理成员平铺（`apps/mirri-web/src/components/chat/ConversationPane.vue:301-303` 过滤 `kind === 'subagent' && runInBackground`；渲染 `apps/mirri-web/src/components/chat/TasksPane.vue:82-134`），成员多时分不清属于哪次委托。
+- 已完成任务行保留在会话任务存储中不消失（`apps/mirri-web/src/composables/client/useTaskPoller.ts:288-293` terminalHistory 保留逻辑），"列全部批次"有数据基础。
+- 批次分组的可复用派生已有：`agentSurfaceCandidates`（按 parentToolCallId 分桶，`agentSurfaces.ts:73-100`）与 `buildSwarmGroups`（`apps/mirri-web/src/composables/swarmGroups.ts:77-80`）。
+- dock 浮层现有高度封顶口径：`max-height: min(360px, 50vh)`，列表主体内滚、无条数截断（`apps/mirri-web/src/components/chat/ChatDock.vue:401-405`）。
+
+### 14.4 自动聚焦链从未接线（2026-12-22 终审登记）
+
+- US2.8 第 4 句承诺「主会话空闲时命令直接产生批次 → 直接切到该批次表面」，但实现链路从未通电：`focusSurfaceIfMainIsIdle`（`apps/mirri-web/src/components/chat/ConversationPane.vue`，defineExpose 内）自引入起全库零调用方（`git log -S` 确认 App.vue 历史上从未调用过），其内部的 `maybeAutoActivate` 门控也仅被它调用。
+- 本节为 Phase 9 交付后终审登记的已知差距：白名单路由/打开集/批次键数据链均已就绪（Task 5 e2e 验证），缺的只是「命令发身后批次 spawn 时，若主会话空闲则调用该函数」的判别与接线；判别需要引擎侧信号（纯前端 turnActive/working 时序判别有竞态风险），接线时须同步守住 US2.8 第 4 句后半承诺（其余情况不新增标签、不改变当前表面，ADR-013 ⑦ 焦点纪律）。

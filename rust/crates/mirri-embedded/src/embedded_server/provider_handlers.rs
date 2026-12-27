@@ -419,7 +419,8 @@ impl EmbeddedServer {
         let aliases: Vec<(String, Value)> = models
             .iter()
             .filter_map(|(model_id, raw)| {
-                super::models_dev_import::models_dev_alias_record(raw).map(|record| {
+                super::models_dev_import::models_dev_alias_record_with_wire(raw, Some(wire))
+                    .map(|record| {
                     let mut alias = serde_json::Map::new();
                     alias.insert("provider".to_string(), json!(target_id));
                     alias.insert("model".to_string(), json!(model_id));
@@ -437,7 +438,13 @@ impl EmbeddedServer {
                         alias.insert("support_efforts".to_string(), json!(support_efforts));
                     }
                     if let Some(thinking_off) = record.thinking_off {
-                        alias.insert("thinkingOff".to_string(), json!(thinking_off));
+                        // The raw-document spelling contract: keys written
+                        // through `set_raw_section_entry` must be snake_case
+                        // (raw_toml.rs). The camelCase spelling was accepted on
+                        // READ as a serde alias, but persisted next to a later
+                        // struct-path `thinking_off` it failed every subsequent
+                        // load with serde's duplicate-field rejection.
+                        alias.insert("thinking_off".to_string(), json!(thinking_off));
                     }
                     (format!("{target_id}/{model_id}"), Value::Object(alias))
                 })
@@ -841,7 +848,7 @@ fn catalog_provider_entry(
             .and_then(|env| env.first())
             .and_then(Value::as_str)
             .map(str::to_string),
-        models: catalog_model_entries(entry.get("models")),
+        models: catalog_model_entries(entry.get("models"), models_dev_wire_type(entry)),
     }
 }
 
@@ -849,14 +856,18 @@ fn catalog_provider_entry(
 /// derivation with the import face (ADR-004) — the browse set is exactly
 /// what an import would write. `context_length` is the directory's
 /// `limit.context`; `capabilities`/`reasoning` are the derived facts.
-fn catalog_model_entries(models: Option<&Value>) -> Vec<CatalogModelEntry> {
+fn catalog_model_entries(
+    models: Option<&Value>,
+    catalog_wire: Option<&'static str>,
+) -> Vec<CatalogModelEntry> {
     let Some(models) = models.and_then(Value::as_object) else {
         return Vec::new();
     };
     models
         .iter()
         .filter_map(|(model_id, raw)| {
-            let record = super::models_dev_import::models_dev_alias_record(raw)?;
+            let record =
+                super::models_dev_import::models_dev_alias_record_with_wire(raw, catalog_wire)?;
             let reasoning = record.capabilities.iter().any(|cap| cap == "thinking");
             Some(CatalogModelEntry {
                 id: model_id.clone(),

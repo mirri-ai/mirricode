@@ -635,7 +635,10 @@ mod tests {
             // When a session is created through the engine's RPC surface
             let result = engine
                 .bridge
-                .call_method("session.create", json!({ "title": "home-dir test" }))
+                .call_method(
+                    "session.create",
+                    json!({ "title": "home-dir test", "modelId": "contract-e2e-model" }),
+                )
                 .await
                 .expect("session.create resolves");
             assert!(result.get("id").is_some(), "session view carries an id");
@@ -666,7 +669,7 @@ mod tests {
             // When a session is created through the engine's RPC surface
             let result = engine
                 .bridge
-                .call_method("session.create", json!({}))
+                .call_method("session.create", json!({ "modelId": "contract-e2e-model" }))
                 .await
                 .expect("session.create resolves");
             assert!(result.get("id").is_some(), "session view carries an id");

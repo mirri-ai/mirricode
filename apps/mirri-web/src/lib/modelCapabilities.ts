@@ -21,6 +21,7 @@ const CAPABILITY_LABEL_KEYS: Record<string, string> = {
   thinking: 'settings.models.capability.thinking',
   tool_use: 'settings.models.capability.toolUse',
   dynamically_loaded_tools: 'settings.models.capability.dynamicTools',
+  provider_tool_search: 'settings.models.capability.providerToolSearch',
 };
 
 /** The i18n message key labelling `cap`, or the generic fallback key for

@@ -13,6 +13,7 @@ pub mod path_access;
 pub mod process;
 pub mod pty;
 pub mod search;
+pub mod search_domain;
 pub mod shell;
 pub mod sync_fs;
 pub mod win;
@@ -33,5 +34,8 @@ pub use pty::{DynPtyFuture, LocalPty, PtyConfig, PtyEvent, PtyProvider, PtySessi
 pub use search::{
     ContentSearch, DynContentSearch, DynSearchFuture, MAX_OUTPUT_BYTES_NOTICE, RipgrepSearch,
     SearchMatch, SearchParams, SearchResult,
+};
+pub use search_domain::{
+    DRILL_DOWN_BUDGET, MAX_DISCOVERY_DEPTH, SearchDomainResolver, SearchDomainSet,
 };
 pub use sync_fs::{LocalSyncFs, SyncFs};

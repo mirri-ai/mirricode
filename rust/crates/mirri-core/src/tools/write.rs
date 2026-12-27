@@ -1,7 +1,10 @@
 //! `WriteTool` — write (or overwrite) a file's contents.
 //!
 //! Uses the [`FileSystem`](mirri_os::fs::FileSystem) abstraction, which creates parent directories as
-//! needed. The file is written as UTF-8 text.
+//! needed. The file is written as UTF-8 text. An optional `revision` (from
+//! `<<<read_meta>>>`) turns the write into a compare-and-swap on the existing
+//! file's bytes; successful writes append a `<<<write_meta>>>` footer carrying
+//! the new revision.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -76,7 +79,9 @@ impl Tool for WriteTool {
     fn description(&self) -> &str {
         "Write text content to a file, creating parent directories as needed. \
          By default overwrites the file if it already exists; set mode to 'append' \
-         to add to the end instead. Returns the number of bytes written."
+         to add to the end instead. When modifying an existing file, pass 'revision' \
+         from <<<read_meta>>> to prevent stale overwrites ('revision': \"any\" skips CAS). \
+         Returns bytes written and <<<write_meta>>>."
     }
 
     fn parameters(&self) -> &serde_json::Value {
@@ -98,6 +103,10 @@ impl Tool for WriteTool {
                         "enum": ["overwrite", "append"],
                         "default": "overwrite",
                         "description": "Write mode: 'overwrite' replaces the file contents (default), 'append' adds to the end of the file, creating it if it does not exist."
+                    },
+                    "revision": {
+                        "type": "string",
+                        "description": "Optional sha256 hex from <<<read_meta>>> items[].revision for CAS on existing files. Omit when creating a new file; use \"any\" to skip CAS (unsafe)."
                     }
                 },
                 "required": ["path", "content"],
@@ -122,6 +131,11 @@ impl Tool for WriteTool {
             Ok(mode) => mode,
             Err(message) => return Ok(tool_execution_error(message)),
         };
+
+        let expected_revision = input
+            .get("revision")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
 
         // Classify against the workspace sandbox before any I/O (issue
         // 15D, plan 2026-10-10-sandbox-path-permission D1) — including
@@ -165,7 +179,9 @@ impl Tool for WriteTool {
 
         Ok(ToolExecution::Runnable {
             plan,
-            execute: Box::new(move |_ctx| Box::pin(write_file(fs, path, content, mode))),
+            execute: Box::new(move |_ctx| {
+                Box::pin(write_file(fs, path, content, mode, expected_revision))
+            }),
         })
     }
 }
@@ -175,11 +191,12 @@ async fn write_file(
     path: String,
     content: String,
     mode: WriteMode,
+    expected_revision: Option<String>,
 ) -> ToolResult {
     // Serialize same-path mutations process-wide so a Write can never
     // interleave with a concurrent Edit's read/write pair (or another
-    // Write). Blind overwrite is Write's contract, so there is no
-    // pre-write content verification here — only mutual exclusion.
+    // Write). Blind overwrite (no `revision`) is Write's contract — only
+    // mutual exclusion; the CAS read below is opt-in.
     let file_path = Path::new(&path);
     let _guard = match crate::tools::file_mutation_guard::FileMutationGuard::acquire(file_path)
         .await
@@ -188,9 +205,60 @@ async fn write_file(
         Err(message) => return ToolResult::error(format!("Write failed for '{path}': {message}")),
     };
 
+    // The CAS read runs under the guard, immediately before the mutation.
+    // The residual TOCTOU window to the write is nanoseconds wide and
+    // inherent to optimistic checking — the same tradeoff Edit makes (see
+    // file_mutation_guard.rs "Known residual gaps"); no verify_unchanged
+    // re-read here because the CAS comparison IS that re-read.
+    let mut pre_existing_bytes: Option<Vec<u8>> = None;
+    if let Some(expected) = expected_revision.as_deref()
+        && expected != "any"
+    {
+        match fs.exists(file_path).await {
+            Ok(false) => {
+                return ToolResult::error(format!(
+                    "revision_mismatch: Write failed for '{path}' (revision {expected}, \
+                     file does not exist). Omit 'revision' to create a new file."
+                ));
+            }
+            Ok(true) => {}
+            Err(error) => {
+                return ToolResult::error(format!("Write failed for '{path}': {error}"));
+            }
+        }
+        let existing = match fs.read_bytes(file_path).await {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                return ToolResult::error(format!("Write failed for '{path}': {error}"));
+            }
+        };
+        let current_revision = crate::tools::file_revision::content_revision_hex(&existing);
+        if expected != current_revision {
+            return ToolResult::error(format!(
+                "revision_mismatch: Write failed for '{path}' (revision {expected}, \
+                 current {current_revision}). Re-Read and copy revision from <<<read_meta>>>."
+            ));
+        }
+        pre_existing_bytes = Some(existing);
+    }
+
     match mode {
         WriteMode::Overwrite => match fs.write_text(file_path, &content).await {
-            Ok(()) => ToolResult::success(format!("Wrote {} bytes to {}", content.len(), path)),
+            Ok(()) => {
+                let new_revision =
+                    crate::tools::file_revision::content_revision_hex(content.as_bytes());
+                let mut text = format!("Wrote {} bytes to {}", content.len(), path);
+                crate::tools::file_io_meta::append_write_meta_capped(
+                    &mut text,
+                    &crate::tools::file_io_meta::write_success_meta(
+                        &path,
+                        Some(&new_revision),
+                        content.len(),
+                    ),
+                    crate::tool_result_truncation::MAX_BYTES,
+                );
+                ToolResult::success(text)
+            }
             Err(error) => ToolResult::error(format!("Write failed for '{path}': {error}")),
         },
         WriteMode::Append => {
@@ -210,7 +278,30 @@ async fn write_file(
             // after cannot lose the appended data.
             match fs.append(file_path, &content).await {
                 Ok(()) => {
-                    ToolResult::success(format!("Appended {} bytes to {}", content.len(), path))
+                    // The post-append revision hashes the whole file. With a
+                    // successful CAS read we already hold the pre-append
+                    // bytes, so the combined revision is exact; otherwise
+                    // re-read (failure → `null`: unknown, re-Read before the
+                    // next mutation).
+                    let new_revision = if let Some(mut bytes) = pre_existing_bytes {
+                        bytes.extend_from_slice(content.as_bytes());
+                        Some(crate::tools::file_revision::content_revision_hex(&bytes))
+                    } else {
+                        fs.read_bytes(file_path).await.ok().map(|bytes| {
+                            crate::tools::file_revision::content_revision_hex(&bytes)
+                        })
+                    };
+                    let mut text = format!("Appended {} bytes to {}", content.len(), path);
+                    crate::tools::file_io_meta::append_write_meta_capped(
+                        &mut text,
+                        &crate::tools::file_io_meta::write_success_meta(
+                            &path,
+                            new_revision.as_deref(),
+                            content.len(),
+                        ),
+                        crate::tool_result_truncation::MAX_BYTES,
+                    );
+                    ToolResult::success(text)
                 }
                 Err(error) => ToolResult::error(format!("Append failed for '{path}': {error}")),
             }
@@ -245,6 +336,7 @@ mod tests {
             path.to_string_lossy().into_owned(),
             "hello\n".to_string(),
             WriteMode::Overwrite,
+            None,
         )
         .await;
         assert!(!result.is_error);
@@ -266,6 +358,7 @@ mod tests {
             path.to_string_lossy().into_owned(),
             "deep\n".to_string(),
             WriteMode::Overwrite,
+            None,
         )
         .await;
         assert!(!result.is_error);
@@ -282,6 +375,7 @@ mod tests {
             path.to_string_lossy().into_owned(),
             "new content\n".to_string(),
             WriteMode::Overwrite,
+            None,
         )
         .await;
         assert!(!result.is_error);
@@ -328,6 +422,7 @@ mod tests {
             cancel: Default::default(),
             progress: crate::tool::ToolProgressHandle::default(),
             turn_origin: Default::default(),
+            turn_scope: None,
         })
         .await;
         assert!(!result.is_error);
@@ -420,6 +515,7 @@ mod tests {
             cancel: Default::default(),
             progress: crate::tool::ToolProgressHandle::default(),
             turn_origin: Default::default(),
+            turn_scope: None,
         })
         .await;
         assert!(!result.is_error);
@@ -452,6 +548,7 @@ mod tests {
             cancel: Default::default(),
             progress: crate::tool::ToolProgressHandle::default(),
             turn_origin: Default::default(),
+            turn_scope: None,
         })
         .await;
         assert!(!result.is_error);
@@ -486,6 +583,7 @@ mod tests {
             cancel: Default::default(),
             progress: crate::tool::ToolProgressHandle::default(),
             turn_origin: Default::default(),
+            turn_scope: None,
         })
         .await;
 
@@ -528,6 +626,7 @@ mod tests {
             cancel: Default::default(),
             progress: crate::tool::ToolProgressHandle::default(),
             turn_origin: Default::default(),
+            turn_scope: None,
         })
         .await;
 
@@ -570,6 +669,7 @@ mod tests {
             cancel: Default::default(),
             progress: crate::tool::ToolProgressHandle::default(),
             turn_origin: Default::default(),
+            turn_scope: None,
         })
         .await;
 
@@ -585,7 +685,176 @@ mod tests {
             "file must be created with the appended content"
         );
     }
-    // -------------------------------------------------------------------------
+
+    // ---------------------------------------------------------------------
+    // revision CAS + <<<write_meta>>> (F-7)
+    // ---------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn should_reject_overwrite_when_expected_revision_does_not_match() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("cas.txt");
+        std::fs::write(&path, "v1\n").unwrap();
+
+        let result = write_file(
+            local_fs(),
+            path.to_string_lossy().into_owned(),
+            "v2\n".to_string(),
+            WriteMode::Overwrite,
+            Some("0000000000000000".to_string()),
+        )
+        .await;
+
+        assert!(result.is_error);
+        let text = output_text(&result);
+        assert!(text.contains("revision_mismatch"), "was: {text}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "v1\n");
+    }
+
+    #[tokio::test]
+    async fn should_reject_write_when_revision_provided_but_file_does_not_exist() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("missing.txt");
+
+        let result = write_file(
+            local_fs(),
+            path.to_string_lossy().into_owned(),
+            "v1\n".to_string(),
+            WriteMode::Overwrite,
+            Some("deadbeef".to_string()),
+        )
+        .await;
+
+        assert!(result.is_error);
+        let text = output_text(&result);
+        assert!(text.contains("revision_mismatch"), "was: {text}");
+        assert!(text.contains("does not exist"), "was: {text}");
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn should_succeed_and_emit_write_meta_when_revision_matches() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("match.txt");
+        std::fs::write(&path, "v1\n").unwrap();
+        let rev_v1 = crate::tools::file_revision::content_revision_hex(b"v1\n");
+        let rev_v2 = crate::tools::file_revision::content_revision_hex(b"v2\n");
+
+        let result = write_file(
+            local_fs(),
+            path.to_string_lossy().into_owned(),
+            "v2\n".to_string(),
+            WriteMode::Overwrite,
+            Some(rev_v1),
+        )
+        .await;
+
+        assert!(!result.is_error);
+        let text = output_text(&result);
+        assert!(text.contains(crate::tools::file_io_meta::WRITE_META_START));
+        assert!(text.contains(&rev_v2));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "v2\n");
+    }
+
+    #[tokio::test]
+    async fn should_skip_cas_when_revision_is_any() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("any.txt");
+        std::fs::write(&path, "v1\n").unwrap();
+
+        let result = write_file(
+            local_fs(),
+            path.to_string_lossy().into_owned(),
+            "v2\n".to_string(),
+            WriteMode::Overwrite,
+            Some("any".to_string()),
+        )
+        .await;
+
+        assert!(!result.is_error);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "v2\n");
+    }
+
+    #[tokio::test]
+    async fn should_reject_append_when_expected_revision_does_not_match() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("append_cas.txt");
+        std::fs::write(&path, "line1\n").unwrap();
+
+        let result = write_file(
+            local_fs(),
+            path.to_string_lossy().into_owned(),
+            "line2\n".to_string(),
+            WriteMode::Append,
+            Some("wrong_rev".to_string()),
+        )
+        .await;
+
+        assert!(result.is_error);
+        assert!(output_text(&result).contains("revision_mismatch"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "line1\n");
+    }
+
+    #[tokio::test]
+    async fn should_reject_a_stale_write_when_revision_flows_through_the_tool_entrypoint() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("entry.txt");
+        std::fs::write(&path, "v1\n").unwrap();
+
+        let tool = WriteTool::new(None, local_fs());
+        let execution = tool
+            .resolve_execution(serde_json::json!({
+                "path": path.to_string_lossy(),
+                "content": "v2\n",
+                "revision": "0000000000000000"
+            }))
+            .expect("resolve");
+
+        let ToolExecution::Runnable { execute, .. } = execution else {
+            panic!("expected a runnable execution");
+        };
+        let result = execute(crate::tool::ExecutableToolContext {
+            approval_metadata: None,
+            wait_registry: None,
+            turn_id: "test".to_string(),
+            tool_call_id: "call-1".to_string(),
+            cancel: Default::default(),
+            progress: crate::tool::ToolProgressHandle::default(),
+            turn_origin: Default::default(),
+            turn_scope: None,
+        })
+        .await;
+
+        assert!(result.is_error);
+        assert!(output_text(&result).contains("revision_mismatch"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "v1\n");
+    }
+
+    #[tokio::test]
+    async fn should_emit_write_meta_when_no_revision_is_requested() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("fresh.txt");
+
+        let result = write_file(
+            local_fs(),
+            path.to_string_lossy().into_owned(),
+            "hello\n".to_string(),
+            WriteMode::Overwrite,
+            None,
+        )
+        .await;
+
+        assert!(!result.is_error);
+        let text = output_text(&result);
+        assert!(
+            text.contains(crate::tools::file_io_meta::WRITE_META_START),
+            "was: {text}"
+        );
+        assert!(text.contains("Wrote 6 bytes"), "was: {text}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "hello\n");
+    }
+
+    // ---------------------------------------------------------------------
     // T-13a-1: injected filesystem provider (zero-IO injection)
     // -------------------------------------------------------------------------
 
@@ -658,6 +927,7 @@ mod tests {
             cancel: Default::default(),
             progress: crate::tool::ToolProgressHandle::default(),
             turn_origin: Default::default(),
+            turn_scope: None,
         })
         .await;
 
@@ -768,6 +1038,7 @@ mod tests {
                 "shared.log".to_string(),
                 "tail\n".to_string(),
                 WriteMode::Append,
+                None,
             ),
         );
         assert!(!edit_result.is_error, "edit failed: {}", {

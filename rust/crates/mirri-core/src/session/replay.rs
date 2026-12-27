@@ -34,7 +34,9 @@ use tracing::{debug, warn};
 use crate::blob::AgentBlobService;
 use crate::context::ContextMessage;
 use crate::context_memory::{ContextMemory, LoopEvent};
-use crate::message::{ContentPart, Message, Role, ToolCall, ToolCallFunction, WithSkillsEntry};
+use crate::message::{
+    ContentPart, Message, Role, ThinkCredentials, ToolCall, ToolCallFunction, WithSkillsEntry,
+};
 use crate::origin::PromptOrigin;
 use crate::tool::ToolOutput;
 
@@ -370,6 +372,27 @@ pub(crate) fn parse_loop_event(raw: &serde_json::Value) -> Option<LoopEvent> {
             .and_then(serde_json::Value::as_u64)
     };
 
+    // The replay credential a thinking block carries (thinking-replay
+    // architecture §2.4). A legacy record written before credentials simply
+    // lacks the key — `None`, never an error, and not worth a log line. A
+    // `credentials` object that is present but does not parse is a
+    // DIFFERENT case: the block silently loses its replay credential (a
+    // signature / encrypted reasoning the provider will ask for again), so
+    // it is surfaced rather than swallowed.
+    let credentials_of = |part: &serde_json::Value| -> Option<ThinkCredentials> {
+        let value = part.get("credentials")?;
+        match serde_json::from_value(value.clone()) {
+            Ok(credentials) => Some(credentials),
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    "dropping an unparseable thinking-replay credential on replay"
+                );
+                None
+            }
+        }
+    };
+
     match event_type {
         "step.begin" => Some(LoopEvent::StepBegin {
             step_id: step_id_value()?,
@@ -387,6 +410,7 @@ pub(crate) fn parse_loop_event(raw: &serde_json::Value) -> Option<LoopEvent> {
                 Some(LoopEvent::ThinkPart {
                     step_id: step_id_value()?,
                     text,
+                    credentials: credentials_of(part),
                 })
             } else {
                 Some(LoopEvent::ContentPart {
@@ -395,10 +419,14 @@ pub(crate) fn parse_loop_event(raw: &serde_json::Value) -> Option<LoopEvent> {
                 })
             }
         }
-        "think.part" => Some(LoopEvent::ThinkPart {
-            step_id: step_id_value()?,
-            text: text_part(object.get("part")?)?,
-        }),
+        "think.part" => {
+            let part = object.get("part")?;
+            Some(LoopEvent::ThinkPart {
+                step_id: step_id_value()?,
+                text: text_part(part)?,
+                credentials: credentials_of(part),
+            })
+        }
         "tool.call" => {
             let tool_call_id = object
                 .get("callId")
@@ -566,7 +594,7 @@ fn object_text(value: &serde_json::Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::message::ImageUrlData;
+    use crate::message::{ImageUrlData, ThinkCredentialKind, ThinkCredentials};
     use serde_json::json;
 
     #[test]
@@ -807,10 +835,12 @@ mod tests {
         let think_part = LoopEvent::ThinkPart {
             step_id: "s1".to_string(),
             text: "hmm".to_string(),
+            credentials: None,
         };
         assert!(matches!(
             parse_loop_event(&think_part.to_wire_value()).expect("think.part round-trips"),
-            LoopEvent::ThinkPart { step_id, text } if step_id == "s1" && text == "hmm"
+            LoopEvent::ThinkPart { step_id, text, credentials }
+                if step_id == "s1" && text == "hmm" && credentials.is_none()
         ));
 
         let tool_call = LoopEvent::ToolCall {
@@ -917,6 +947,140 @@ mod tests {
     }
 
     #[test]
+    fn should_roundtrip_think_part_credentials_when_converting_to_wire_and_parsing() {
+        // Given a think part carrying a vendor signature credential
+        let event = LoopEvent::ThinkPart {
+            step_id: "s1".into(),
+            text: "hmm".into(),
+            credentials: Some(ThinkCredentials {
+                source_model: "claude-sonnet-4-5".into(),
+                kind: ThinkCredentialKind::Signature("sig-abc".into()),
+            }),
+        };
+
+        // When it serialises to wire and parses back
+        let wire = event.to_wire_value();
+        let parsed = parse_loop_event(&wire).expect("wire value parses back");
+
+        // Then the credential rides the round-trip unchanged
+        assert_eq!(parsed, event);
+    }
+
+    #[test]
+    fn should_parse_the_credential_field_when_think_part_wire_json_carries_it() {
+        // Given a think.part wire record whose part carries a credential
+        let raw = serde_json::json!({
+            "type": "think.part", "uuid": "s1",
+            "part": { "type": "think", "text": "hmm",
+                "credentials": { "sourceModel": "claude-sonnet-4-5", "kind": { "signature": "sig-abc" } } }
+        });
+
+        // When it parses
+        match parse_loop_event(&raw).expect("parses") {
+            // Then the text and the credential both land
+            LoopEvent::ThinkPart {
+                text, credentials, ..
+            } => {
+                assert_eq!(text, "hmm");
+                let creds = credentials.expect("credentials carried");
+                assert_eq!(creds.source_model, "claude-sonnet-4-5");
+                assert_eq!(creds.kind, ThinkCredentialKind::Signature("sig-abc".into()));
+            }
+            other => panic!("expected ThinkPart, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn should_parse_the_credential_field_when_content_part_think_wire_json_carries_it() {
+        // Given the `content.part` spelling of a think part (the TS kernel's
+        // shape) carrying a credential
+        let raw = serde_json::json!({
+            "type": "content.part", "uuid": "s1",
+            "part": { "type": "think", "text": "hmm",
+                "credentials": { "sourceModel": "gemini-2.5-pro", "kind": { "thoughtSignature": "ts-1" } } }
+        });
+
+        // When it parses
+        match parse_loop_event(&raw).expect("parses") {
+            // Then the credential lands on the think event, not a text part
+            LoopEvent::ThinkPart {
+                text, credentials, ..
+            } => {
+                assert_eq!(text, "hmm");
+                let creds = credentials.expect("credentials carried");
+                assert_eq!(creds.source_model, "gemini-2.5-pro");
+                assert_eq!(
+                    creds.kind,
+                    ThinkCredentialKind::ThoughtSignature("ts-1".into())
+                );
+            }
+            other => panic!("expected ThinkPart, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn should_parse_legacy_think_part_without_credentials_as_none() {
+        // Given a legacy think.part wire record written before credentials
+        let raw = serde_json::json!({
+            "type": "think.part", "uuid": "s1",
+            "part": { "type": "think", "text": "hmm" }
+        });
+
+        // When it parses
+        match parse_loop_event(&raw).expect("parses") {
+            // Then the missing credential field degrades to None
+            LoopEvent::ThinkPart { credentials, .. } => assert!(credentials.is_none()),
+            other => panic!("expected ThinkPart, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn should_still_parse_the_think_part_as_credential_less_when_its_credentials_do_not_parse() {
+        // Given a think.part whose text is readable but whose `credentials`
+        // object does not match the credential schema (a hand-edited or
+        // forward-written log)
+        let raw = serde_json::json!({
+            "type": "think.part", "uuid": "s1",
+            "part": { "type": "think", "text": "hmm",
+                "credentials": { "sourceModel": 42, "kind": "not-a-kind" } }
+        });
+
+        // When it parses
+        // Then the thinking text survives and only the credential degrades —
+        // a malformed credential must not cost the block its text
+        match parse_loop_event(&raw).expect("the event still parses") {
+            LoopEvent::ThinkPart {
+                text, credentials, ..
+            } => {
+                assert_eq!(text, "hmm");
+                assert!(credentials.is_none());
+            }
+            other => panic!("expected ThinkPart, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn should_omit_the_credentials_key_when_think_part_has_none() {
+        // Given a think part without a credential
+        let event = LoopEvent::ThinkPart {
+            step_id: "s1".into(),
+            text: "hmm".into(),
+            credentials: None,
+        };
+
+        // When it serialises to wire
+        let wire = event.to_wire_value();
+
+        // Then the shape stays byte-identical to the pre-credentials wire
+        // (no `credentials` key at all — legacy logs stay comparable)
+        assert_eq!(
+            wire,
+            json!({"type": "think.part", "uuid": "s1",
+                   "part": {"type": "think", "text": "hmm"}})
+        );
+    }
+
+    #[test]
     fn should_replay_cached_step_end_with_same_formula_when_restoring_from_wire() {
         // Given a wire-recorded turn whose step.end usage carries non-zero
         // cache buckets (the shape every cache-enabled provider reports)
@@ -997,8 +1161,89 @@ mod tests {
     }
 
     #[test]
-    fn should_drop_vacuous_step_when_log_ends_before_anything_was_delivered() {
-        // Given a wire log whose only step event is a bare step.begin —
+    fn should_restore_the_same_think_blocks_when_replaying_credential_bearing_events() {
+        // Given the wire events a live turn records for two thinking blocks —
+        // one with text and a signature, one credential-only (redacted)
+        let step_events = [
+            LoopEvent::StepBegin {
+                step_id: "s1".into(),
+                entry_seq: None,
+            },
+            LoopEvent::ThinkPart {
+                step_id: "s1".into(),
+                text: "think-1".into(),
+                credentials: Some(ThinkCredentials {
+                    source_model: "claude-sonnet-4-5".into(),
+                    kind: ThinkCredentialKind::Signature("sig-1".into()),
+                }),
+            },
+            LoopEvent::ThinkPart {
+                step_id: "s1".into(),
+                text: String::new(),
+                credentials: Some(ThinkCredentials {
+                    source_model: "claude-sonnet-4-5".into(),
+                    kind: ThinkCredentialKind::RedactedData("redacted-1".into()),
+                }),
+            },
+            LoopEvent::ContentPart {
+                step_id: "s1".into(),
+                text: "answer".into(),
+            },
+            LoopEvent::StepEnd {
+                step_id: "s1".into(),
+                input_tokens: 10,
+                output_tokens: 5,
+                cache_read_tokens: 0,
+                cache_creation_tokens: 0,
+            },
+        ];
+        let wire_values: Vec<serde_json::Value> =
+            step_events.iter().map(LoopEvent::to_wire_value).collect();
+
+        // And the same events folded live into the running session's memory,
+        // behind the same user message the wire log carries
+        let user_message = json!({"role": "user", "content": [{"type": "text", "text": "hello"}]});
+        let mut live = ContextMemory::new();
+        live.append_message(parse_context_message(&user_message, None).expect("user message parses"));
+        for event in &step_events {
+            live.append_loop_event(event.clone());
+        }
+
+        // When the memory is restored from that wire log
+        let mut state = AgentState::new();
+        state.conversation.messages.push(user_message);
+        for value in &wire_values {
+            state.conversation.loop_events.push(value.clone());
+        }
+        let replayed = reconstruct_context_memory(&state);
+
+        // Then both thinking blocks come back with their own credentials —
+        // the credential-only block survives and keeps its identity, so the
+        // wire replay equivalence invariant holds for thinking-replay
+        let live_assistant = &live.history()[1].message;
+        let replayed_assistant = &replayed.history()[1].message;
+        assert_eq!(replayed_assistant.content, live_assistant.content);
+        let think_parts: Vec<&ContentPart> = replayed_assistant
+            .content
+            .iter()
+            .filter(|p| matches!(p, ContentPart::Think { .. }))
+            .collect();
+        assert_eq!(think_parts.len(), 2, "both blocks survive the replay");
+        assert!(matches!(
+            think_parts[0],
+            ContentPart::Think { text, credentials: Some(c) }
+                if text == "think-1" && c.kind == ThinkCredentialKind::Signature("sig-1".into())
+        ));
+        assert!(matches!(
+            think_parts[1],
+            ContentPart::Think { text, credentials: Some(c) }
+                if text.is_empty()
+                    && c.kind == ThinkCredentialKind::RedactedData("redacted-1".into())
+        ));
+    }
+
+    #[test]
+    fn should_drop_vacuous_step_when_log_ends_before_anything_was_delivered() {        // Given a wire log whose only step event is a bare step.begin —
         // nothing sendable was recorded before the process died
         let mut state = AgentState::new();
         state.conversation.messages.push(json!({

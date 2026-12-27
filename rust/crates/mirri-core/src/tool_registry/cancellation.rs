@@ -101,7 +101,18 @@ fn confession(text: &str) -> ToolResult {
 /// executed. Within that, the classification is registry origin plus one
 /// engine fact about the local-process tool, never tool semantics.
 pub fn cancellation_class_for(name: &str, tools: &ToolManager) -> CancellationClass {
-    match tools.execution_origin(name) {
+    cancellation_class_for_origin(name, tools.execution_origin(name))
+}
+
+/// The kill-mode class for a call whose origin the caller has already
+/// resolved — the form the execution pipeline uses, so the class is derived
+/// from the SAME resolution (and therefore the same turn's table view) that
+/// produced the tool handle the call runs.
+pub fn cancellation_class_for_origin(
+    name: &str,
+    origin: Option<ExecutionOrigin>,
+) -> CancellationClass {
+    match origin {
         // The builtin Bash tool runs a local process; the engine force-
         // terminates it. (Until a process-level termination record exists,
         // the tool name is the engine's own operation record of "this call

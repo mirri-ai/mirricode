@@ -329,8 +329,20 @@ async fn glob_files(
             }
 
             let output = lines.join("\n");
-            let note = truncated
-                .then(|| format!("Glob results truncated at {n} of {after_filter} matches"));
+            // Truncation note, or — when the rendered result is empty — the
+            // skipped-paths note: the search covered every domain it resolved,
+            // yet ignored directories inside its own scope were never looked
+            // into, so an empty result means "not here" rather than "does not
+            // exist". Empty is the rendered set, not the raw total: the note
+            // explains the search's scope, not the filter's effect, so the
+            // filter-drained shape carries it too (architecture §2.4
+            // coexistence table).
+            let note = if n == 0 {
+                crate::tools::skipped_ignored_paths_note(&result.skipped_ignored_paths, true)
+            } else {
+                truncated
+                    .then(|| format!("Glob results truncated at {n} of {after_filter} matches"))
+            };
             ToolResult {
                 output: ToolOutput::text(output),
                 is_error: false,
@@ -521,6 +533,7 @@ mod tests {
                     truncated: false,
                     // Fixture doubles are small; nothing is ever skipped.
                     total_matched: self.0.len(),
+                    skipped_ignored_paths: Vec::new(),
                 })
             })
         }
@@ -556,6 +569,7 @@ mod tests {
             cancel: Default::default(),
             progress: crate::tool::ToolProgressHandle::default(),
             turn_origin: Default::default(),
+            turn_scope: None,
         })
         .await;
 
@@ -597,6 +611,7 @@ mod tests {
             cancel: Default::default(),
             progress: crate::tool::ToolProgressHandle::default(),
             turn_origin: Default::default(),
+            turn_scope: None,
         })
         .await;
 
@@ -660,6 +675,7 @@ mod tests {
             cancel: Default::default(),
             progress: crate::tool::ToolProgressHandle::default(),
             turn_origin: Default::default(),
+            turn_scope: None,
         })
         .await;
         assert!(!result.is_error, "glob failed: {}", output_text(&result));
@@ -733,6 +749,7 @@ mod tests {
             cancel: Default::default(),
             progress: crate::tool::ToolProgressHandle::default(),
             turn_origin: Default::default(),
+            turn_scope: None,
         })
         .await;
 
@@ -800,6 +817,7 @@ mod tests {
             cancel: Default::default(),
             progress: crate::tool::ToolProgressHandle::default(),
             turn_origin: Default::default(),
+            turn_scope: None,
         })
         .await
     }
@@ -961,5 +979,202 @@ mod tests {
         assert_eq!(props["filter"]["type"], "string");
         assert_eq!(props["limit"]["type"], "integer");
         assert_eq!(props["limit"]["default"], 200);
+    }
+
+    // -------------------------------------------------------------------------
+    // Empty-result note (requirements N2.1-N2.4, architecture §2.4)
+    // -------------------------------------------------------------------------
+
+    /// Build the aggregate workspace the empty-result note tests share.
+    ///
+    /// `agg/` is ignored and holds both a repository (`agg/product-a`, a search
+    /// domain) and a plain directory (`agg/infra`, no domain); `target/` is
+    /// ignored and holds files only, so the whole directory is one skipped
+    /// path. `target/` and `agg/infra` are therefore the two directories the
+    /// search never looks into.
+    fn aggregate_workspace() -> tempfile::TempDir {
+        let workspace = tempfile::tempdir().expect("temp workspace");
+        let root = workspace.path();
+        std::fs::create_dir_all(root.join(".git")).expect("main .git");
+        std::fs::write(root.join(".gitignore"), "/target/\n/agg/\n").expect(".gitignore");
+        std::fs::create_dir_all(root.join("target")).expect("target dir");
+        std::fs::write(root.join("target/x.txt"), "build output\n").expect("target file");
+        std::fs::create_dir_all(root.join("agg/infra")).expect("agg/infra");
+        std::fs::write(root.join("agg/infra/config.yaml"), "a: 1\n").expect("infra file");
+        std::fs::create_dir_all(root.join("agg/product-a/.git")).expect("nested .git");
+        std::fs::write(root.join("agg/product-a/README.md"), "# product a\n").expect("readme");
+        workspace
+    }
+
+    /// Given a workspace whose ignored directories were skipped and a pattern
+    /// that matches nothing, When Glob renders, Then the body keeps the plain
+    /// "No matches found" line and the note channel names the skipped
+    /// directories with the action that reaches them (N2.1/N2.2).
+    #[tokio::test]
+    async fn should_append_note_when_glob_returns_empty_and_ignored_paths_were_skipped() {
+        let workspace = aggregate_workspace();
+
+        let result = run_glob_files("*.rs", Some(workspace.path().to_path_buf()), false).await;
+
+        assert!(!result.is_error, "glob failed: {}", output_text(&result));
+        assert_eq!(
+            output_text(&result),
+            "No matches found",
+            "the note rides the note channel, never the machine-parseable body"
+        );
+        let note = result
+            .note
+            .expect("empty result with skipped paths must note it");
+        assert!(
+            note.starts_with("Note: 2 ignored path(s) were skipped"),
+            "note was: {note:?}"
+        );
+        assert!(note.contains("agg/infra/"), "note was: {note:?}");
+        assert!(note.contains("target/"), "note was: {note:?}");
+        assert!(
+            note.contains("Pass one of them as `path`"),
+            "note was: {note:?}"
+        );
+    }
+
+    /// Given a workspace whose ignored directories were skipped and a filter
+    /// that drains every match, When Glob renders, Then the body keeps the
+    /// count-header empty shape and the note still follows it — the note
+    /// explains the search's scope, not the filter's effect, so it fires on
+    /// every empty shape (architecture §2.4 coexistence table).
+    #[tokio::test]
+    async fn should_append_note_when_glob_returns_empty_after_the_filter_drains_every_match() {
+        let workspace = aggregate_workspace();
+
+        // `**/*.md` matches the nested repository's README, so the result is
+        // non-empty before filtering; `!readme` then drops it.
+        let result = glob_files(
+            local_glob(),
+            "**/*.md".to_string(),
+            Some(workspace.path().to_path_buf()),
+            false,
+            Some("!readme".to_string()),
+            0,
+        )
+        .await;
+
+        assert!(!result.is_error, "glob failed: {}", output_text(&result));
+        assert_eq!(
+            output_text(&result),
+            "0 matches (of 1 matching before filtering, 0 after filter) — most recent first",
+            "the filter-drained empty shape renders its count header"
+        );
+        let note = result
+            .note
+            .expect("a filter-drained empty result must still note the skipped paths");
+        assert!(
+            note.starts_with("Note: 2 ignored path(s) were skipped"),
+            "note was: {note:?}"
+        );
+        assert!(note.contains("agg/infra/"), "note was: {note:?}");
+        assert!(note.contains("target/"), "note was: {note:?}");
+        assert!(
+            note.contains("Pass one of them as `path`"),
+            "note was: {note:?}"
+        );
+    }
+
+    /// Given a secret inside a nested repository domain, When a pattern that
+    /// would match it runs, Then neither the rendered paths nor the reported
+    /// count disclose it — sensitive filtering reaches the new domains
+    /// (requirement N1.4/V3).
+    #[tokio::test]
+    async fn should_filter_sensitive_files_inside_nested_repos() {
+        let workspace = aggregate_workspace();
+        let root = workspace.path();
+        std::fs::write(root.join("agg/product-a/.env"), "SECRET=1\n").expect("secret");
+
+        let result = run_glob_files("**/*", Some(root.to_path_buf()), false).await;
+
+        assert!(!result.is_error, "glob failed: {}", output_text(&result));
+        let text = output_text(&result);
+        assert!(
+            !text.contains(".env"),
+            "the secret must stay filtered: {text}"
+        );
+        // The domain's non-sensitive file is collected, and the count matches
+        // the rendered set: `.gitignore` plus the nested repo's README.
+        assert!(
+            text.contains("agg/product-a/README.md"),
+            "the nested repository is searched: {text}"
+        );
+        assert!(
+            text.contains("2 matches — most recent first"),
+            "the total must not count the secret: {text}"
+        );
+        assert!(
+            !(result.note.unwrap_or_default()).contains("ignored path(s)"),
+            "a non-empty result gets no skipped-paths note"
+        );
+    }
+
+    /// Given the same workspace but a pattern that matches inside a searched
+    /// domain, When Glob renders, Then no skipped-paths note appears — a search
+    /// that answered does not explain itself (N2.4).
+    #[tokio::test]
+    async fn should_not_append_note_when_glob_has_matches() {
+        let workspace = aggregate_workspace();
+
+        let result = run_glob_files("**/*.md", Some(workspace.path().to_path_buf()), false).await;
+
+        assert!(!result.is_error, "glob failed: {}", output_text(&result));
+        assert!(
+            output_text(&result).contains("agg/product-a/README.md"),
+            "the nested repository's file must be found: {}",
+            output_text(&result)
+        );
+        assert_eq!(
+            result.note, None,
+            "no truncation and no empty result means no note"
+        );
+    }
+
+    /// Given a single-repository workspace whose only skipped directory holds
+    /// no repository, When the pattern matches nothing, Then the note still
+    /// appears — an ignored build directory is a blind spot in the same way
+    /// (architecture §2.4, single-repo note wording).
+    #[tokio::test]
+    async fn should_append_note_when_a_single_repo_workspace_returns_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(root.join(".gitignore"), "/target/\n").unwrap();
+        std::fs::create_dir_all(root.join("target")).unwrap();
+        std::fs::write(root.join("target/x.txt"), "build output\n").unwrap();
+        std::fs::write(root.join("a.txt"), "source\n").unwrap();
+
+        let result = run_glob_files("*.rs", Some(root.to_path_buf()), false).await;
+
+        assert!(!result.is_error, "glob failed: {}", output_text(&result));
+        let note = result.note.expect("the skipped build directory is named");
+        assert!(
+            note.starts_with("Note: 1 ignored path(s) were skipped"),
+            "note was: {note:?}"
+        );
+        assert!(note.contains("target/"), "note was: {note:?}");
+    }
+
+    /// Given `include_ignored`, When the pattern matches nothing, Then no note
+    /// appears: every ignore source is off, so nothing in the scope was
+    /// skipped for the note to explain.
+    #[tokio::test]
+    async fn should_not_append_note_when_ignored_files_are_included() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(root.join(".gitignore"), "/target/\n").unwrap();
+        std::fs::create_dir_all(root.join("target")).unwrap();
+        std::fs::write(root.join("target/x.txt"), "build output\n").unwrap();
+
+        let result = run_glob_files("*.rs", Some(root.to_path_buf()), true).await;
+
+        assert!(!result.is_error, "glob failed: {}", output_text(&result));
+        assert_eq!(output_text(&result), "No matches found");
+        assert_eq!(result.note, None, "include_ignored skips nothing");
     }
 }

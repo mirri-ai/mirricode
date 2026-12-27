@@ -94,6 +94,10 @@ pub struct UsageStatus {
     /// sessions whose history predates the field, or before any call.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub first_call: Option<TokenUsage>,
+    /// Latest tool-table proxy size (architecture §7 bytes) from the last
+    /// published `llm.tools_snapshot`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_context_bytes: Option<u64>,
 }
 
 // ---------------------------------------------------------------------------
@@ -155,6 +159,8 @@ pub struct AgentUsageService {
     /// (SDR-004). Seeded from persisted state on resume, or captured on
     /// the first recorded call of a fresh session.
     first_call: Option<TokenUsage>,
+    /// Latest tool-context proxy bytes (see [`UsageStatus::tool_context_bytes`]).
+    tool_context_bytes: Option<u64>,
     /// Listeners notified after each [`Self::record`] call.
     listeners: Vec<UsageListener>,
 }
@@ -204,6 +210,11 @@ impl AgentUsageService {
         }
     }
 
+    /// Record the latest tool-table proxy byte count (US6.6 / `llm.tools_snapshot`).
+    pub fn set_tool_context_bytes(&mut self, bytes: u64) {
+        self.tool_context_bytes = Some(bytes);
+    }
+
     /// Return a read-only snapshot of the current usage state.
     pub fn status(&self) -> UsageStatus {
         UsageStatus {
@@ -211,6 +222,7 @@ impl AgentUsageService {
             total: self.total.clone(),
             current_turn: self.current_turn.clone(),
             first_call: self.first_call.clone(),
+            tool_context_bytes: self.tool_context_bytes,
         }
     }
 
@@ -410,6 +422,13 @@ mod tests {
         assert_eq!(status.by_model["claude-sonnet"].input_tokens, 100);
         assert_eq!(status.by_model["gpt-4"].input_tokens, 200);
         assert_eq!(status.total.input_tokens, 300);
+    }
+
+    #[test]
+    fn should_report_tool_context_bytes_when_set() {
+        let mut service = AgentUsageService::new();
+        service.set_tool_context_bytes(42_000);
+        assert_eq!(service.status().tool_context_bytes, Some(42_000));
     }
 
     #[test]

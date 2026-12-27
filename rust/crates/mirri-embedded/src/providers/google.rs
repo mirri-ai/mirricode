@@ -25,7 +25,7 @@ use std::sync::Arc;
 
 use mirri_core::error::{EngineError, EngineResult};
 use mirri_core::llm::{Llm, LlmChatParams, LlmEventStream, ModelCapability, ProviderErrorInfo};
-use mirri_core::message::{ContentPart, Message, Role};
+use mirri_core::message::{ContentPart, Message, Role, ThinkCredentialKind};
 use mirri_core::profile::ThinkingEffort;
 use mirri_core::tool::ToolDefinition;
 use mirri_kosong::GoogleGenAIProvider;
@@ -114,6 +114,12 @@ impl GoogleLlm {
     /// (multimodal spec US3.1: catalog resolution merges into the intrinsic
     /// set (OR); unresolved capabilities default to unsupported, ADR-003
     /// revision).
+    ///
+    /// `dynamically_loaded_tools` is deliberately **not** merged: Gemini has
+    /// no native deferred-tool anchor, so the engine must not apply the native
+    /// FULL projection (unloaded tools sent with the request) to it — the
+    /// fallback tier's top-level `loop_tools()` view is what this line gets
+    /// (ADR-10 §7).
     pub fn with_media_capability(mut self, resolved: ModelCapability) -> Self {
         self.capability.image_in |= resolved.image_in;
         self.capability.video_in |= resolved.video_in;
@@ -139,7 +145,7 @@ impl GoogleLlm {
 
         request.insert(
             "contents".to_string(),
-            Value::Array(convert_messages(&params.messages)?),
+            Value::Array(convert_messages(&params.messages, &self.model)?),
         );
 
         let declarations = convert_tools_to_genai(&params.tools);
@@ -203,6 +209,7 @@ impl Llm for GoogleLlm {
         Ok(spawn_provider_chat(
             Arc::clone(&self.provider),
             request,
+            self.model.clone(),
             params.cancel,
         ))
     }
@@ -215,7 +222,11 @@ impl Llm for GoogleLlm {
 /// messages that follow, and packs them — ordered by the tool calls — into
 /// one `user` turn of `functionResponse` parts. Consecutive user turns are
 /// merged (Gemini requires strictly alternating roles).
-fn convert_messages(messages: &[Message]) -> EngineResult<Vec<Value>> {
+///
+/// `model` is the model this adapter serves — the cross-model isolation key
+/// (thinking-replay C.2): a `thoughtSignature` minted by another model is not
+/// replayed onto the turn's `functionCall` part (B.3).
+fn convert_messages(messages: &[Message], model: &str) -> EngineResult<Vec<Value>> {
     let mut contents: Vec<Value> = Vec::new();
     let mut tool_name_by_id: HashMap<String, String> = HashMap::new();
 
@@ -254,7 +265,36 @@ fn convert_messages(messages: &[Message]) -> EngineResult<Vec<Value>> {
                 // The model turn carries its tool calls as complete
                 // `functionCall` parts (args parsed into a JSON object).
                 let mut parts = content_parts(message);
-                for call in &message.tool_calls {
+                // A tool turn replays the turn's captured `thoughtSignature`
+                // (thinking-replay B.3): Gemini signs the *first* `functionCall`
+                // part of the turn, so the signature rides there and nowhere
+                // else. A credential minted by another model is dropped — the
+                // cross-model isolation key (C.2). Turns without tool calls do
+                // not replay a signature (the existing best-practice call:
+                // `content_parts` keeps skipping Think parts).
+                let usable_signature = message.content.iter().find_map(|part| match part {
+                    ContentPart::Think {
+                        credentials: Some(credential),
+                        ..
+                    } => match (&credential.kind, credential.source_model == model) {
+                        (ThinkCredentialKind::ThoughtSignature(signature), true) => {
+                            Some(signature.as_str())
+                        }
+                        (ThinkCredentialKind::ThoughtSignature(_), false) => {
+                            tracing::debug!(
+                                target: "mirri::llm",
+                                reason = "source-model mismatch",
+                                source_model = credential.source_model.as_str(),
+                                serving_model = model,
+                                "dropping thoughtSignature minted by another model",
+                            );
+                            None
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                });
+                for (index, call) in message.tool_calls.iter().enumerate() {
                     let args: Value =
                         serde_json::from_str(&call.function.arguments).map_err(|_| {
                             EngineError::RequestInvalid(format!(
@@ -268,9 +308,15 @@ fn convert_messages(messages: &[Message]) -> EngineResult<Vec<Value>> {
                             call.function.name
                         )));
                     }
-                    parts.push(json!({
+                    let mut part = json!({
                         "functionCall": { "name": &call.function.name, "args": args }
-                    }));
+                    });
+                    if index == 0
+                        && let Some(signature) = usable_signature
+                    {
+                        part["thoughtSignature"] = Value::String(signature.to_string());
+                    }
+                    parts.push(part);
                 }
                 contents.push(json!({ "role": "model", "parts": parts }));
 
@@ -518,6 +564,12 @@ fn push_user_content(contents: &mut Vec<Value>, parts: Vec<Value>) {
 
 /// Translate [`ToolDefinition`]s into GenAI function declarations, skipping
 /// deferred (progressive-disclosure) tools.
+///
+/// Gemini `generateContent` stays on the ADR-10 **fallback tier**: the adapter
+/// never advertises `dynamically_loaded_tools`, so the engine serves the
+/// `loop_tools()` view and unloaded MCP schemas are omitted here (see
+/// ADR-10-R4). Native deferred/search lives on the separate Interactions API
+/// preview surface, which Mirri does not wire today.
 fn convert_tools_to_genai(tools: &[ToolDefinition]) -> Vec<Value> {
     tools
         .iter()
@@ -536,7 +588,10 @@ fn convert_tools_to_genai(tools: &[ToolDefinition]) -> Vec<Value> {
 mod tests {
     use futures::StreamExt;
     use mirri_core::llm::ProviderErrorInfo;
-    use mirri_core::message::{ImageUrlData, ToolCall, ToolCallFunction};
+    use mirri_core::loop_engine::shared::{CollectedStream, ThinkBlock, collect_stream_events};
+    use mirri_core::message::{
+        ImageUrlData, ThinkCredentialKind, ThinkCredentials, ToolCall, ToolCallFunction,
+    };
     use mirri_core::{CancelToken, LlmEvent};
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::*};
 
@@ -549,6 +604,7 @@ mod tests {
             cancel: CancelToken::new(),
             request_log_fields: None,
             cache_root_id: None,
+            tool_choice: None,
         }
     }
 
@@ -560,6 +616,139 @@ mod tests {
             "You are a test assistant.",
             thinking_effort,
         )
+    }
+
+    /// An assistant turn carrying `content` and the given tool calls.
+    fn assistant_with_calls(content: Vec<ContentPart>, calls: Vec<(&str, &str)>) -> Message {
+        Message {
+            role: Role::Assistant,
+            name: None,
+            content,
+            tool_calls: calls
+                .into_iter()
+                .map(|(id, name)| ToolCall {
+                    id: id.to_string(),
+                    call_type: "function".to_string(),
+                    function: ToolCallFunction {
+                        name: name.to_string(),
+                        arguments: "{}".to_string(),
+                    },
+                })
+                .collect(),
+            tool_call_id: None,
+            partial: false,
+        }
+    }
+
+    /// A thinking part whose credential came from `source_model`.
+    fn think_with_credential(
+        text: &str,
+        source_model: &str,
+        kind: ThinkCredentialKind,
+    ) -> ContentPart {
+        ContentPart::Think {
+            text: text.to_string(),
+            credentials: Some(ThinkCredentials {
+                source_model: source_model.to_string(),
+                kind,
+            }),
+        }
+    }
+
+    /// The single `model` turn's parts from a built request.
+    fn model_parts(llm: &GoogleLlm, params: &LlmChatParams) -> Vec<Value> {
+        let request = llm.build_request(params).expect("request builds");
+        request["contents"]
+            .as_array()
+            .expect("contents array")
+            .iter()
+            .find(|content| content["role"] == "model")
+            .and_then(|content| content["parts"].as_array())
+            .expect("model parts")
+            .clone()
+    }
+
+    #[test]
+    fn should_attach_the_thought_signature_to_the_function_call_part_when_history_has_one() {
+        // Given a history whose assistant turn streamed a signed thought and
+        // then called two tools (a parallel tool turn)
+        let llm = test_llm(None);
+        let params = chat_params_with(
+            vec![
+                Message::user("read both files"),
+                assistant_with_calls(
+                    vec![
+                        think_with_credential(
+                            "reason",
+                            llm.model_name(),
+                            ThinkCredentialKind::ThoughtSignature("ts-1".into()),
+                        ),
+                        ContentPart::Text {
+                            text: "Let me read them.".to_string(),
+                        },
+                    ],
+                    vec![("call_1", "Read"), ("call_2", "Read")],
+                ),
+                Message::tool_result("call_1", "a"),
+                Message::tool_result("call_2", "b"),
+            ],
+            Vec::new(),
+        );
+
+        // When the request is built
+        let parts = model_parts(&llm, &params);
+
+        // Then the signature rides the first functionCall part (Gemini's
+        // contract position), the second call carries none, and the think
+        // text itself is not replayed as a part
+        assert_eq!(parts.len(), 3, "text + two functionCall parts: {parts:?}");
+        assert_eq!(parts[0], json!({ "text": "Let me read them." }));
+        assert_eq!(
+            parts[1]["functionCall"],
+            json!({ "name": "Read", "args": {} })
+        );
+        assert_eq!(parts[1]["thoughtSignature"], "ts-1");
+        assert_eq!(
+            parts[2]["functionCall"],
+            json!({ "name": "Read", "args": {} })
+        );
+        assert!(
+            parts[2].get("thoughtSignature").is_none(),
+            "only the first functionCall admits a signature: {parts:?}"
+        );
+    }
+
+    #[test]
+    fn should_not_attach_a_thought_signature_when_it_came_from_another_model() {
+        // Given a signature minted by a different model (a mid-session model
+        // switch) — Gemini rejects a signature it did not issue
+        let llm = test_llm(None);
+        let params = chat_params_with(
+            vec![
+                Message::user("read"),
+                assistant_with_calls(
+                    vec![think_with_credential(
+                        "t",
+                        "another-model",
+                        ThinkCredentialKind::ThoughtSignature("ts-foreign".into()),
+                    )],
+                    vec![("call_1", "Read")],
+                ),
+                Message::tool_result("call_1", "a"),
+            ],
+            Vec::new(),
+        );
+
+        // When the request is built
+        let request = llm.build_request(&params).expect("request builds");
+
+        // Then no thoughtSignature key appears anywhere in the body
+        assert!(
+            !serde_json::to_string(&request)
+                .expect("serializes")
+                .contains("thoughtSignature"),
+            "foreign signature leaked: {request}"
+        );
     }
 
     #[test]
@@ -887,8 +1076,8 @@ mod tests {
 
     #[tokio::test]
     async fn should_stream_text_thought_tool_call_and_usage_when_google_returns_sse_response() {
-        // Given a mock Google GenAI endpoint streaming a thought part, a
-        // text part, a function call, the STOP finish reason, and usage
+        // Given a mock Google GenAI endpoint streaming a signed thought part,
+        // a text part, a function call, the STOP finish reason, and usage
         // metadata (the realistic final-chunk ordering)
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -897,7 +1086,7 @@ mod tests {
                 ResponseTemplate::new(200)
                     .insert_header("content-type", "text/event-stream")
                     .set_body_string(
-                        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Thinking...\",\"thought\":true}]}}]}\n\n\
+                        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Thinking...\",\"thought\":true,\"thoughtSignature\":\"ts-1\"}]}}],\"modelVersion\":\"gemini-test\"}\n\n\
                          data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hello\"}]}}]}\n\n\
                          data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"Read\",\"args\":{\"path\":\"/tmp\"}}}]}}]}\n\n\
                          data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\" world\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":12,\"cachedContentTokenCount\":2,\"candidatesTokenCount\":7}}\n\n",
@@ -921,36 +1110,243 @@ mod tests {
             .expect("chat starts");
         let events = drain(&mut stream).await;
 
-        // Then thought and text deltas stream, the accumulated parts flush
-        // at the tool call and again at Done (text first, think second — the
-        // shared pump's block-level ordering), the complete tool call
-        // precedes the mapped stop reason, and the usage accounts for
-        // cached tokens
+        // Then the thought delta streams and its block closes with the
+        // signature credential; the accumulated parts flush at the tool call
+        // and again at Done (text first, think second — the shared pump's
+        // block-level ordering), the complete tool call precedes the mapped
+        // stop reason, and the usage accounts for cached tokens
         let tags: Vec<String> = events.iter().map(event_tag).collect();
+        assert_eq!(
+            tags[..5],
+            [
+                "think_delta:Thinking...",
+                "think_credential:gemini-test:ThoughtSignature(\"ts-1\")",
+                "think_part:Thinking...",
+                "text_delta:Hello",
+                "text_part:Hello",
+            ]
+        );
         // The tool call carries a synthesized id (a process-global counter —
         // the exact number is not deterministic under parallel tests), so its
         // tag is asserted by prefix.
-        assert_eq!(
-            tags[..4],
-            [
-                "think_delta:Thinking...",
-                "text_delta:Hello",
-                "text_part:Hello",
-                "think_part:Thinking...",
-            ]
-        );
         assert!(
-            tags[4].starts_with("tool_call:Read:{\"path\":\"/tmp\"}:Read_"),
+            tags[5].starts_with("tool_call:Read:{\"path\":\"/tmp\"}:Read_"),
             "got: {}",
-            tags[4]
+            tags[5]
         );
         assert_eq!(
-            tags[5..],
+            tags[6..],
             [
                 "text_delta: world",
                 "text_part: world",
                 "done:completed",
                 "usage:10:7:2:0",
+            ]
+        );
+    }
+
+    /// The credential a collected stream still holds unpaired at EOF, as a
+    /// comparable tag.
+    fn unpaired_credential_tag(collected: &CollectedStream) -> Option<String> {
+        collected
+            .pending_credential
+            .as_ref()
+            .map(|credentials| format!("{}:{:?}", credentials.source_model, credentials.kind))
+    }
+
+    #[tokio::test]
+    async fn should_close_a_signed_thought_block_before_the_function_call_when_the_call_part_carries_no_thinking(
+    ) {
+        // Given a mock Google endpoint whose thinking arrives in a THOUGHT
+        // part with the signature, and whose functionCall arrives in a
+        // SEPARATE part with no thinking at all — the real Gemini shape, so
+        // the block boundary (`ThinkBlockEnd`) lands before the tool call
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1beta/models/gemini-test:generateContentStream"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(
+                        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Deliberating\",\"thought\":true,\"thoughtSignature\":\"ts-block\"}]}}],\"modelVersion\":\"gemini-test\"}\n\n\
+                         data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"Read\",\"args\":{\"path\":\"/tmp\"}}}]}}],\"modelVersion\":\"gemini-test\"}\n\n\
+                         data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}\n\n",
+                    ),
+            )
+            .mount(&server)
+            .await;
+
+        let llm = GoogleLlm::new(
+            "test-api-key",
+            format!("{}/v1beta", server.uri()),
+            "gemini-test",
+            "",
+            None,
+        );
+
+        // When the chat stream is consumed to EOF
+        let mut stream = llm
+            .chat(chat_params_with(vec![Message::user("read")], vec![]))
+            .expect("chat starts");
+        let events = drain(&mut stream).await;
+
+        // Then the credential is followed by the block's ThinkPart BEFORE the
+        // tool call — the block closes at its own boundary, not after it
+        let tags: Vec<String> = events.iter().map(event_tag).collect();
+        let credential_at = tags
+            .iter()
+            .position(|tag| tag.starts_with("think_credential:"))
+            .unwrap_or_else(|| panic!("no credential event: {tags:?}"));
+        let part_at = tags
+            .iter()
+            .position(|tag| tag == "think_part:Deliberating")
+            .unwrap_or_else(|| panic!("no think part: {tags:?}"));
+        let tool_at = tags
+            .iter()
+            .position(|tag| tag.starts_with("tool_call:Read:"))
+            .unwrap_or_else(|| panic!("no tool call: {tags:?}"));
+        assert!(
+            credential_at < part_at && part_at < tool_at,
+            "credential → block part → tool call order broken: {tags:?}"
+        );
+
+        // And collecting the same event stream pairs the credential with the
+        // thinking block, leaving nothing to fold at step end
+        let collected = collect_stream_events(Box::pin(futures::stream::iter(events)), None).await;
+        assert_eq!(
+            collected.think_blocks,
+            vec![ThinkBlock {
+                text: "Deliberating".into(),
+                credentials: Some(ThinkCredentials {
+                    source_model: "gemini-test".into(),
+                    kind: ThinkCredentialKind::ThoughtSignature("ts-block".into()),
+                }),
+            }],
+            "the credential must ride its own closed block"
+        );
+        assert_eq!(
+            unpaired_credential_tag(&collected),
+            None,
+            "no credential may leak past the tool call"
+        );
+    }
+
+    #[tokio::test]
+    async fn should_close_a_credential_only_block_when_the_signed_thought_part_has_no_text() {
+        // Given a thinking part with a signature but NO text — Google's
+        // signature-only block — followed by a text answer
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1beta/models/gemini-test:generateContentStream"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(
+                        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"thought\":true,\"thoughtSignature\":\"ts-empty\"}]}}],\"modelVersion\":\"gemini-test\"}\n\n\
+                         data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"answer\"}]},\"finishReason\":\"STOP\"}]}\n\n",
+                    ),
+            )
+            .mount(&server)
+            .await;
+
+        let llm = GoogleLlm::new(
+            "test-api-key",
+            format!("{}/v1beta", server.uri()),
+            "gemini-test",
+            "",
+            None,
+        );
+
+        // When the chat stream is consumed to EOF
+        let mut stream = llm
+            .chat(chat_params_with(vec![Message::user("hi")], vec![]))
+            .expect("chat starts");
+        let events = drain(&mut stream).await;
+
+        // Then the block whose text is empty still closes INSIDE its own
+        // segment: an empty ThinkPart follows the credential before the
+        // answer text
+        let tags: Vec<String> = events.iter().map(event_tag).collect();
+        let credential_at = tags
+            .iter()
+            .position(|tag| tag.starts_with("think_credential:"))
+            .unwrap_or_else(|| panic!("no credential event: {tags:?}"));
+        let empty_part_at = tags
+            .iter()
+            .position(|tag| tag == "think_part:")
+            .unwrap_or_else(|| panic!("no empty think part: {tags:?}"));
+        let answer_at = tags
+            .iter()
+            .position(|tag| tag == "text_part:answer")
+            .unwrap_or_else(|| panic!("no answer part: {tags:?}"));
+        assert!(
+            credential_at < empty_part_at && empty_part_at < answer_at,
+            "the credential-only block must close where it was opened: {tags:?}"
+        );
+
+        // And the collection keeps the credential-only block with its
+        // credential — nothing left over for the step-end fold to append
+        let collected = collect_stream_events(Box::pin(futures::stream::iter(events)), None).await;
+        assert_eq!(collected.think_blocks.len(), 1);
+        assert_eq!(collected.think_blocks[0].text, "");
+        assert!(
+            collected.think_blocks[0].credentials.is_some(),
+            "the credential-only block keeps its credential"
+        );
+        assert_eq!(unpaired_credential_tag(&collected), None);
+    }
+
+    #[tokio::test]
+    async fn should_keep_closed_and_unclosed_thinking_blocks_separate_when_the_stream_ends_without_a_stop_event(
+    ) {
+        // Given a signed thought block that closes at its own boundary,
+        // followed by a second block whose deltas arrive but never close
+        // (no second thought part, no finishReason — a truncated stream)
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1beta/models/gemini-test:generateContentStream"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(
+                        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"first block\",\"thought\":true,\"thoughtSignature\":\"ts-first\"}]}}],\"modelVersion\":\"gemini-test\"}\n\n\
+                         data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"second block\",\"thought\":true}]}}],\"modelVersion\":\"gemini-test\"}\n\n",
+                    ),
+            )
+            .mount(&server)
+            .await;
+
+        let llm = GoogleLlm::new(
+            "test-api-key",
+            format!("{}/v1beta", server.uri()),
+            "gemini-test",
+            "",
+            None,
+        );
+
+        // When the chat stream ends without a terminal event
+        let mut stream = llm
+            .chat(chat_params_with(vec![Message::user("hi")], vec![]))
+            .expect("chat starts");
+        let events = drain(&mut stream).await;
+
+        // Then the trailing flush emits the unclosed block's text, never
+        // re-emitting or gluing it onto the closed block's text
+        let collected = collect_stream_events(Box::pin(futures::stream::iter(events)), None).await;
+        assert_eq!(
+            collected.think_blocks,
+            vec![
+                ThinkBlock {
+                    text: "first block".into(),
+                    credentials: Some(ThinkCredentials {
+                        source_model: "gemini-test".into(),
+                        kind: ThinkCredentialKind::ThoughtSignature("ts-first".into()),
+                    }),
+                },
+                ThinkBlock {
+                    text: "second block".into(),
+                    credentials: None,
+                },
             ]
         );
     }
@@ -1021,6 +1417,10 @@ mod tests {
             }
             LlmEvent::TextPart { text } => format!("text_part:{text}"),
             LlmEvent::ThinkPart { text } => format!("think_part:{text}"),
+            LlmEvent::ThinkCredential { credentials } => format!(
+                "think_credential:{}:{:?}",
+                credentials.source_model, credentials.kind
+            ),
             LlmEvent::Usage {
                 input_tokens,
                 output_tokens,
@@ -1058,5 +1458,22 @@ mod tests {
         assert!(llm.is_retryable_error(&ProviderErrorInfo::from_message(
             "429 Too Many Requests: slow down"
         )));
+    }
+
+    #[test]
+    fn should_keep_dynamically_loaded_tools_false_when_catalog_declares_it() {
+        // Given the Gemini adapter and a catalog-resolved capability
+        // declaring the native deferred tool tier
+        let llm = GoogleLlm::new("k", "https://example.test", "gemini-x", "sys", None);
+
+        // When the resolved capability is merged in
+        let llm = llm.with_media_capability(ModelCapability {
+            dynamically_loaded_tools: true,
+            ..Default::default()
+        });
+
+        // Then the bit stays dropped: this line has no native deferred-tool
+        // anchor, so the engine must not project deferred tools onto it
+        assert!(!llm.capability().dynamically_loaded_tools);
     }
 }

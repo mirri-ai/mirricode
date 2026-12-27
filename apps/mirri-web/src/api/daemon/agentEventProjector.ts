@@ -186,6 +186,8 @@ export interface SessionState {
   // snapshot-seeded session keeps its seeded baseline instead, or stays
   // honestly null when the snapshot carried none.
   firstCall: UsageBuckets | null;
+  /** Latest tool-table proxy bytes (US6.6), from agent.status.updated. */
+  toolContextBytes: number | undefined;
 
   // True once seedUsage applied a REST snapshot's accumulators. The SDR-004
   // capture gate keyed on this instead of a zero-totals heuristic: a fresh
@@ -254,6 +256,7 @@ function createSessionState(): SessionState {
     turnCount: 0,
     model: '',
     firstCall: null,
+    toolContextBytes: undefined,
     usageSeeded: false,
     messages: [],
     subagentMeta: new Map(),
@@ -1032,6 +1035,7 @@ function buildUsageSnapshot(state: SessionState): AppSessionUsage {
     contextLimit: state.contextLimit,
     turnCount: state.turnCount,
     firstCall: state.firstCall ?? undefined,
+    toolContextBytes: state.toolContextBytes,
   };
 }
 
@@ -1129,6 +1133,7 @@ export function createAgentProjector(): AgentProjector {
     s.totalCacheCreate = usage.cacheCreationTokens;
     s.turnCount = usage.turnCount;
     s.firstCall = usage.firstCall ? { ...usage.firstCall } : null;
+    s.toolContextBytes = usage.toolContextBytes;
     // Seed-protected: live capture must never overwrite the snapshot's
     // baseline (or its honest absence).
     s.usageSeeded = true;
@@ -1656,6 +1661,12 @@ export function createAgentProjector(): AgentProjector {
         if (p?.model) s.model = p.model;
         if (p?.contextTokens !== undefined) s.contextTokens = p.contextTokens;
         if (p?.maxContextTokens !== undefined) s.contextLimit = p.maxContextTokens;
+        const usagePayload = p?.usage as Record<string, unknown> | undefined;
+        const toolContextBytes =
+          usagePayload?.['toolContextBytes'] ?? usagePayload?.['tool_context_bytes'];
+        if (typeof toolContextBytes === 'number' && Number.isFinite(toolContextBytes)) {
+          s.toolContextBytes = toolContextBytes;
+        }
 
         out.push({
           type: 'sessionUsageUpdated',

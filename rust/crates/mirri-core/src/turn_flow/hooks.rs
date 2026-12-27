@@ -67,6 +67,7 @@ use crate::turn_flow::dedup::ToolCallDeduplicator;
 use crate::turn_flow::injection::InjectionManager;
 use crate::turn_flow::steering::{BufferedSteer, SteerBuffer};
 use crate::turn_flow::wait_registry::{WaitKind, WaitSubject};
+use crate::turn_flow::ToolHandleSource;
 use mirri_proto::WireOp;
 
 /// Configuration shared with the hooks (cloned from `TurnFlowConfig`).
@@ -557,6 +558,14 @@ pub struct TurnFlowHooks {
     /// closed — what an auto-mode command run's bypass marker is completed
     /// with before the telemetry event fires (P-006 M1).
     command_fence_roots: Option<usize>,
+    /// The agent's tool registry, when the flow can reach one — the
+    /// compaction boundary resets the disclosure load state through it
+    /// (US6.3④; see `TurnFlow::release_compaction_reset_if_applied`).
+    tools: Option<ToolHandleSource>,
+    /// The TURN's registry, when the host declared one. A mid-turn
+    /// compaction must clear the view the model is still reading — that is
+    /// this one, not the agent's (which holds only earlier turns' loads).
+    turn_registry: Option<crate::turn_flow::TurnToolHandles>,
 }
 
 /// Parameter object for `new` — one argument instead of 16.
@@ -582,6 +591,12 @@ pub struct TurnFlowHooksParts {
     /// once per turn; the finalize hook uses it to complete an auto-mode
     /// command run's bypass marker before emitting the telemetry event.
     pub command_fence_roots: Option<usize>,
+    /// The agent's tool registry, when the flow can reach one: the auto
+    /// compaction this hook runs is a compaction boundary, so an applied
+    /// round resets the disclosure load state (US6.3④).
+    pub tools: Option<ToolHandleSource>,
+    /// The turn's own registry (see the struct field of the same name).
+    pub turn_registry: Option<crate::turn_flow::TurnToolHandles>,
 }
 
 impl TurnFlowHooks {
@@ -591,7 +606,7 @@ impl TurnFlowHooks {
     /// The `permission_manager` and `goal_manager` are optional — when
     /// `None`, the corresponding hooks use trait defaults.
     pub fn new(inputs: TurnFlowHooksParts) -> Self {
-        let TurnFlowHooksParts { memory, compaction, steer_buffer, deduper, injection, config, llm, permission_manager, goal_manager, telemetry, reverse_rpc_callback, tool_result_truncator, task_manager, event_bus, activity, wait_registry, command_fence_roots } = inputs;
+        let TurnFlowHooksParts { memory, compaction, steer_buffer, deduper, injection, config, llm, permission_manager, goal_manager, telemetry, reverse_rpc_callback, tool_result_truncator, task_manager, event_bus, activity, wait_registry, command_fence_roots, tools, turn_registry } = inputs;
         Self {
             memory,
             compaction,
@@ -619,6 +634,8 @@ impl TurnFlowHooks {
             activity,
             stop_hook_continuation_used: Arc::new(AtomicBool::new(false)),
             command_fence_roots,
+            tools,
+            turn_registry,
         }
     }
 }
@@ -658,6 +675,8 @@ impl LoopHooks for TurnFlowHooks {
         let activity = Arc::clone(&self.activity);
         let step = _ctx.step;
         let wire_turn_id = self.config.wire_turn_id.clone();
+        let tools = self.tools.clone();
+        let turn_tools = self.turn_registry.clone();
         // The flow's agent identity for the compaction lifecycle emits,
         // normalized the same way `TurnFlow::agent_id_or_main` does
         // (None ≡ "main": an unattributed flow is by definition the
@@ -831,6 +850,32 @@ impl LoopHooks for TurnFlowHooks {
                             let mut mem = memory.lock().unwrap_or_else(|e| e.into_inner());
                             comp.apply_compaction_result(&mut mem, compaction_result)
                         };
+                        // The boundary reset (US6.3④): the conversation the loaded
+                        // tools were reasoned from is gone, so the load state goes
+                        // with it (applied rounds only).
+                        if applied_result.applied {
+                            // Both registries: the turn's own view (where this
+                            // turn's loads live — the model must stop seeing
+                            // them on the steps after the compaction) and the
+                            // agent's (where earlier turns' loads live). The
+                            // rule is stated once in
+                            // `TurnFlow::release_compaction_reset_if_applied`;
+                            // this site mirrors it because the flow cannot be
+                            // borrowed mid-step. Keep them in step.
+                            if let Some(turn_tools) = turn_tools.as_ref() {
+                                turn_tools.write().reset_disclosure_loads();
+                            }
+                            if let Some(tools) =
+                                tools.as_ref().and_then(ToolHandleSource::upgrade)
+                            {
+                                let same = turn_tools
+                                    .as_ref()
+                                    .is_some_and(|turn| Arc::ptr_eq(turn, &tools));
+                                if !same {
+                                    tools.write().reset_disclosure_loads();
+                                }
+                            }
+                        }
 
                         // Persist the applied compaction (TS parity:
                         // `contextMemoryService.applyCompaction` dispatches
@@ -2696,6 +2741,23 @@ fn extract_file_accesses(tool_name: &str, args: &serde_json::Value) -> Vec<ToolA
         "Write" | "Edit" => AccessOperation::Write,
         _ => return Vec::new(),
     };
+    // Read's canonical shape is `reads[]` (a single file is a one-element
+    // array); Write/Edit keep the top-level `path`. Extract from whichever
+    // the args carry — a missed shape here silently disarms the sensitive /
+    // git-control gates downstream (they consume `accesses`).
+    if let Some(reads) = args.get("reads").and_then(|v| v.as_array()) {
+        let mut accesses = Vec::with_capacity(reads.len());
+        for entry in reads {
+            if let Some(path_str) = entry.get("path").and_then(|v| v.as_str()) {
+                accesses.push(ToolAccess {
+                    kind: AccessKind::File,
+                    path: Some(path_str.to_string()),
+                    operation: operation.clone(),
+                });
+            }
+        }
+        return accesses;
+    }
     if let Some(path_str) = args.get("path").and_then(|v| v.as_str()) {
         vec![ToolAccess {
             kind: AccessKind::File,
@@ -2879,6 +2941,8 @@ mod tests {
             activity: Arc::new(ActivityTracker::new(compaction)),
             wait_registry: None,
             command_fence_roots: roots_len,
+            tools: None,
+            turn_registry: None,
         });
         (hooks, sink)
     }
@@ -3050,6 +3114,86 @@ mod tests {
         assert_eq!(accesses[0].operation, AccessOperation::Read);
     }
 
+    /// Given a Read tool call in the canonical `reads[]` shape, when
+    /// accesses are extracted, then every entry yields one Read access —
+    /// the sensitive/git gates downstream consume `accesses`, so a missed
+    /// entry would silently skip the ask for that file.
+    #[test]
+    fn should_extract_one_read_access_per_reads_entry_in_the_batch_shape() {
+        let args = serde_json::json!({
+            "reads": [
+                { "path": "src/a.rs" },
+                { "path": "src/b.rs" }
+            ]
+        });
+        let accesses = extract_file_accesses("Read", &args);
+        assert_eq!(accesses.len(), 2, "both entries must produce accesses");
+        assert!(accesses.iter().all(|a| a.operation == AccessOperation::Read));
+        assert_eq!(accesses[0].path.as_deref(), Some("src/a.rs"));
+        assert_eq!(accesses[1].path.as_deref(), Some("src/b.rs"));
+    }
+
+    /// Given a Read tool call in the canonical `reads[]` shape whose entry
+    /// targets a sensitive file, when the full policy chain evaluates the
+    /// extracted accesses, then the sensitive gate asks — without the
+    /// reads[] extraction the accesses list would be empty and the chain
+    /// would fall through to default-approve (the silent-bypass regression
+    /// the batch shape introduced).
+    #[test]
+    fn should_trigger_sensitive_file_access_policy_when_a_reads_entry_targets_env_file() {
+        let manager = PermissionManager::new(PermissionMode::Manual, Vec::new());
+
+        let args = serde_json::json!({ "reads": [{ "path": ".env" }] });
+        let accesses = extract_file_accesses("Read", &args);
+        assert_eq!(
+            accesses.len(),
+            1,
+            "the batch entry must produce one access, got {accesses:?}"
+        );
+
+        let cancel = CancelToken::new();
+        let display = ToolInputDisplay::FileIo {
+            path: ".env".into(),
+            operation: "read".into(),
+        };
+        let ctx = PermissionPolicyContext {
+            tool_name: "Read",
+            tool_call_id: "call-1",
+            args: &args,
+            approval_rule: "",
+            display: &display,
+            accesses: &accesses,
+            mode: PermissionMode::Manual,
+            rules: &[],
+            session_approvals: &HashSet::new(),
+            cancel: &cancel,
+            net_class: None,
+            turn_origin: Default::default(),
+            command_text: None,
+        };
+
+        let result = manager.evaluate(&ctx);
+        assert!(
+            matches!(result, PermissionPolicyResult::Ask { .. }),
+            "expected Ask for a batch read of .env, got {result:?}"
+        );
+    }
+
+    /// Given an Edit tool call in the canonical `changes[]` shape, when
+    /// accesses are extracted, then the top-level `path` still yields one
+    /// Write access — the canonical shape keeps `path` at the top level.
+    #[test]
+    fn should_extract_write_access_when_edit_uses_the_changes_shape() {
+        let args = serde_json::json!({
+            "path": "src/lib.rs",
+            "changes": [{ "old": "a", "new": "b" }]
+        });
+        let accesses = extract_file_accesses("Edit", &args);
+        assert_eq!(accesses.len(), 1);
+        assert_eq!(accesses[0].operation, AccessOperation::Write);
+        assert_eq!(accesses[0].path.as_deref(), Some("src/lib.rs"));
+    }
+
     // ------------------------------------------------------------------
     // unattended ask-deny (stage-1 batch-1, S6 / ADR-002)
     // ------------------------------------------------------------------
@@ -3177,6 +3321,8 @@ mod tests {
         activity: Arc::new(ActivityTracker::new(compaction)),
         wait_registry: None,
         command_fence_roots: None,
+        tools: None,
+        turn_registry: None,
     });
 
         // When a FetchURL call targets a private-network address (the IP
@@ -3248,6 +3394,8 @@ mod tests {
         activity: Arc::new(ActivityTracker::new(compaction)),
         wait_registry: None,
         command_fence_roots: None,
+        tools: None,
+        turn_registry: None,
     });
         let args = serde_json::json!({});
         let display = ToolInputDisplay::Generic {
@@ -3341,6 +3489,8 @@ mod tests {
         activity: Arc::new(ActivityTracker::new(compaction)),
         wait_registry: None,
         command_fence_roots: None,
+        tools: None,
+        turn_registry: None,
     });
         let args = serde_json::json!({ "command": "ls" });
         let display = ToolInputDisplay::Generic {
@@ -3430,6 +3580,8 @@ mod tests {
         activity: Arc::new(ActivityTracker::new(compaction)),
         wait_registry: None,
         command_fence_roots: None,
+        tools: None,
+        turn_registry: None,
     });
         let args = serde_json::json!({ "command": "ls" });
         let display = ToolInputDisplay::Generic {
@@ -3536,6 +3688,8 @@ mod tests {
         activity: Arc::new(ActivityTracker::new(compaction)),
         wait_registry: None,
         command_fence_roots: None,
+        tools: None,
+        turn_registry: None,
     });
         let args = serde_json::json!({ "command": "npm publish" });
         let display = ToolInputDisplay::Generic {
@@ -3651,6 +3805,8 @@ mod tests {
         activity: Arc::new(ActivityTracker::new(compaction)),
         wait_registry: None,
         command_fence_roots: None,
+        tools: None,
+        turn_registry: None,
     });
         let args = serde_json::json!({ "cron": "0 9 * * *", "prompt": "p" });
         let display = ToolInputDisplay::Generic {
@@ -3756,6 +3912,8 @@ mod tests {
         activity: Arc::clone(&activity),
         wait_registry: Some(Arc::clone(&wait_registry)),
         command_fence_roots: None,
+        tools: None,
+        turn_registry: None,
     });
         let args = serde_json::json!({ "command": "npm publish" });
         let display = ToolInputDisplay::Generic {
@@ -3935,6 +4093,8 @@ mod tests {
         activity: Arc::new(ActivityTracker::new(compaction)),
         wait_registry: None,
         command_fence_roots: None,
+        tools: None,
+        turn_registry: None,
     })
     }
 
@@ -4135,6 +4295,8 @@ mod tests {
         activity: Arc::new(crate::turn_flow::activity::ActivityTracker::new(Arc::new( std::sync::Mutex::new(crate::compaction::FullCompaction::new( crate::compaction::CompactionStrategy::default(), )), ))),
         wait_registry: None,
         command_fence_roots: None,
+        tools: None,
+        turn_registry: None,
     });
         let args = serde_json::json!({ "command": "ls" });
         let display = ToolInputDisplay::Generic {
@@ -4529,6 +4691,8 @@ mod tests {
             activity: Arc::new(ActivityTracker::new(compaction)),
             wait_registry: None,
             command_fence_roots: None,
+            tools: None,
+            turn_registry: None,
         });
         (hooks, pm)
     }
@@ -4936,6 +5100,7 @@ mod tests {
                 wait_registry: None,
                 approval_metadata: None,
                 turn_origin: Default::default(),
+                turn_scope: None,
             })
             .await;
             let mut result = result;

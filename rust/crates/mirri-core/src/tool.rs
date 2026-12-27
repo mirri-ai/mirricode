@@ -346,6 +346,36 @@ pub struct ExecutableToolContext {
     /// cron-fired turn inherits the Cron lineage (the defense line must
     /// not be bypassable by delegation). `Interactive` default.
     pub turn_origin: crate::permission::TurnOriginContext,
+    /// The registry of the turn this call runs inside, for tools whose job is
+    /// to change the turn's own view — `select_tools` is the one today.
+    /// Captured per call at prepare time (never on the shared tool object),
+    /// so concurrent calls of one tool cannot overwrite each other's turn.
+    /// `None` for calls outside a turn; such a tool falls back to the
+    /// agent-wide handle it was registered with.
+    pub turn_scope: Option<Arc<dyn TurnScope>>,
+}
+
+/// The registry a turn is running on — the handle a turn-scoped tool must
+/// write instead of the agent-wide one ([`ExecutableToolContext::turn_scope`]).
+///
+/// A turn resolves tool calls against the registry IT runs on, and that is a
+/// snapshot the host took, not the agent-wide handle a tool was registered
+/// with. A tool that loads new tools into that view — `select_tools` — must
+/// therefore write the very registry the turn resolves against; writing the
+/// agent-wide one instead would report success while the turn keeps refusing
+/// the tool it just loaded.
+pub trait TurnScope: Send + Sync + 'static {
+    /// The turn's registry handle.
+    fn tools(&self) -> &Arc<parking_lot::RwLock<crate::tool_registry::ToolManager>>;
+}
+
+/// The engine's [`TurnScope`]: the turn's own registry handle.
+pub struct TurnRegistry(pub Arc<parking_lot::RwLock<crate::tool_registry::ToolManager>>);
+
+impl TurnScope for TurnRegistry {
+    fn tools(&self) -> &Arc<parking_lot::RwLock<crate::tool_registry::ToolManager>> {
+        &self.0
+    }
 }
 
 /// One incremental update emitted by a running tool call, surfaced live to
@@ -755,6 +785,7 @@ mod tests {
                     cancel: CancelToken::new(),
                     progress: ToolProgressHandle::default(),
                     turn_origin: Default::default(),
+                    turn_scope: None,
                 };
                 let result = execute(ctx).await;
                 assert!(!result.is_error);
@@ -791,6 +822,7 @@ mod tests {
                     tool_call_id: "tc1".to_string(),
                     cancel: CancelToken::new(),
                     progress: ToolProgressHandle::default(),
+                    turn_scope: None,
                 };
                 let result = execute(ctx).await;
                 assert!(result.is_error);
@@ -839,6 +871,7 @@ mod tests {
                     tool_call_id: "tc1".to_string(),
                     cancel: CancelToken::new(),
                     progress: ToolProgressHandle::default(),
+                    turn_scope: None,
                 };
                 let result = execute(ctx).await;
                 // Then the call fails fast with an error result naming the tool
@@ -885,6 +918,7 @@ mod tests {
                     tool_call_id: "tc1".to_string(),
                     cancel: CancelToken::new(),
                     progress: ToolProgressHandle::default(),
+                    turn_scope: None,
                 };
                 execute(ctx).await
             }

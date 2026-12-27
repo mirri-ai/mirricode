@@ -16,6 +16,10 @@ use mirri_os::SyncFs;
 use uuid::Uuid;
 
 use crate::tool::{ToolOutput, ToolResult};
+use crate::tools::file_io_meta::{
+    split_edit_meta_suffix, split_read_meta_suffix, split_write_meta_suffix,
+    truncate_utf8_prefix,
+};
 
 /// Maximum UTF-8 **bytes** of tool output text allowed inline in model context.
 ///
@@ -109,6 +113,20 @@ impl ToolResultTruncator {
             ToolOutput::Parts(_) => return result,
         };
 
+        // Preserve trailing <<<read_meta>>> / <<<edit_meta>>> blocks: trim body only
+        // so continuation fields (revision, pending_from_index) survive hook truncation.
+        let (mut body, meta_suffix) = peel_machine_meta_tail(&text);
+        if let Some(ref suffix) = meta_suffix {
+            if body.len() + suffix.len() <= MAX_BYTES {
+                return result;
+            }
+            let max_body = MAX_BYTES.saturating_sub(suffix.len());
+            truncate_utf8_prefix(&mut body, max_body);
+            result.output = ToolOutput::Text(format!("{body}{suffix}"));
+            result.truncated = true;
+            return result;
+        }
+
         // Size is the only exemption. A producer's `truncated` flag is a
         // description of what it did, not a permission slip: an over-budget
         // result must be paged down regardless of how the producer labelled
@@ -155,6 +173,18 @@ impl ToolResultTruncator {
         result.truncated = true;
         result
     }
+}
+
+fn peel_machine_meta_tail(text: &str) -> (String, Option<String>) {
+    let (body, read_meta) = split_read_meta_suffix(text);
+    if read_meta.is_some() {
+        return (body, read_meta);
+    }
+    let (body, edit_meta) = split_edit_meta_suffix(text);
+    if edit_meta.is_some() {
+        return (body, edit_meta);
+    }
+    split_write_meta_suffix(text)
 }
 
 /// Render the truncated preview string shown to the model.
@@ -298,6 +328,59 @@ mod tests {
         assert!(!truncated.truncated);
         match &truncated.output {
             ToolOutput::Text(t) => assert_eq!(t.len(), MAX_BYTES),
+            ToolOutput::Parts(_) => panic!("expected text output"),
+        }
+    }
+
+    #[test]
+    fn should_preserve_read_meta_tail_when_body_plus_meta_exceeds_max_bytes() {
+        use crate::tools::file_io_meta::{append_read_meta, read_batch_meta, READ_META_START};
+
+        let dir = tempfile::tempdir().unwrap();
+        let truncator = ToolResultTruncator::new(dir.path());
+        let mut text = "x".repeat(MAX_BYTES);
+        let meta = read_batch_meta(vec![], false, Some(0));
+        append_read_meta(&mut text, &meta);
+        assert!(text.len() > MAX_BYTES);
+
+        let truncated = truncator.truncate_for_model("Read", "call_meta", text_result(&text));
+
+        assert!(truncated.truncated);
+        match &truncated.output {
+            ToolOutput::Text(out) => {
+                assert!(out.len() <= MAX_BYTES);
+                assert!(out.contains(READ_META_START));
+                assert!(out.contains("pending_from_index"));
+                assert!(!out.contains("Tool output exceeded"));
+            }
+            ToolOutput::Parts(_) => panic!("expected text output"),
+        }
+    }
+
+    #[test]
+    fn should_preserve_write_meta_tail_when_body_plus_meta_exceeds_max_bytes() {
+        use crate::tools::file_io_meta::{
+            append_write_meta, write_success_meta, WRITE_META_START,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let truncator = ToolResultTruncator::new(dir.path());
+        let mut text = "x".repeat(MAX_BYTES);
+        let meta = write_success_meta("/tmp/a.txt", Some("abc123"), 6);
+        append_write_meta(&mut text, &meta);
+        assert!(text.len() > MAX_BYTES);
+
+        let truncated =
+            truncator.truncate_for_model("Write", "call_write_meta", text_result(&text));
+
+        assert!(truncated.truncated);
+        match &truncated.output {
+            ToolOutput::Text(out) => {
+                assert!(out.len() <= MAX_BYTES);
+                assert!(out.contains(WRITE_META_START));
+                assert!(out.contains("bytes_written"));
+                assert!(!out.contains("Tool output exceeded"));
+            }
             ToolOutput::Parts(_) => panic!("expected text output"),
         }
     }

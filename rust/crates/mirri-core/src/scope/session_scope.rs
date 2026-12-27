@@ -1746,6 +1746,12 @@ impl SessionScope {
         // truth for every agent's fence decisions — a subagent cannot run
         // under a different fence than its session.
         config.command_fence_config = self.config.command_fence_config.clone();
+        // SDR-011: the session's `[progressive-disclosure]` tier is the source
+        // of truth for every agent's tool table — a subagent discloses exactly
+        // as its session does (the disclosure switch and the resident tier are
+        // one policy, never split across parent and child).
+        config.progressive_disclosure_config =
+            Arc::clone(&self.config.progressive_disclosure_config);
         // Stamp the session's reverse-RPC slot onto every agent (the late
         // subscribe fix): the `AskUserQuestion` tool resolves the slot's
         // CURRENT callback per call, so an agent created before any client
@@ -1958,6 +1964,7 @@ impl SessionScope {
         workspace_paths: self.workspace_paths(),
         wire_recorder: self.wire_recorder(),
         command_fence_config: self.config.command_fence_config.clone(),
+        progressive_disclosure_config: Arc::clone(&self.config.progressive_disclosure_config),
     }));
         agent.set_base_system_prompt(base_prompt);
         agents.insert(id, Arc::clone(&agent));
@@ -2110,18 +2117,19 @@ impl SessionScope {
                 // SDR-004: the cold-start baseline is the main agent's
                 // first LLM call — subagent usage sums into the totals
                 // (SDR-002) but never moves the first-call baseline.
-                let first_call = agent
+                let usage_status = agent
                     .usage_service()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .status()
-                    .first_call;
+                    .status();
+                let first_call = usage_status.first_call;
                 SessionRuntimeExtras {
                     model,
                     usage,
                     first_call,
                     message_count: memory.history().len(),
                     context_tokens: memory.token_count_with_pending(),
+                    tool_context_bytes: usage_status.tool_context_bytes,
                 }
             }
             None => SessionRuntimeExtras {
@@ -2154,6 +2162,8 @@ pub struct SessionRuntimeExtras {
     /// totals sum every agent (SDR-002), but the session's first LLM call
     /// is the main agent's.
     pub first_call: Option<crate::usage::TokenUsage>,
+    /// Latest tool-table proxy bytes from the main agent (US6.6).
+    pub tool_context_bytes: Option<u64>,
 }
 
 /// The AGENTS.md suffix appended to a session agent's system prompt.

@@ -101,6 +101,14 @@ export function buildStatsGroups(u: AppSessionUsage): StatsGroup[] {
   if (u.outputTokens > 0) {
     groups.push(outputGroup());
   }
+  if (u.toolContextBytes !== undefined && u.toolContextBytes > 0) {
+    groups.push({
+      key: 'toolContext',
+      text: i18n.global.t('status.usageToolContext', {
+        n: formatExactTokens(u.toolContextBytes),
+      }),
+    });
+  }
   return groups;
 }
 

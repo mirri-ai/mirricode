@@ -55,38 +55,6 @@ pub fn http_client_with_timeouts(
         .build()
 }
 
-#[cfg(test)]
-mod join_url_tests {
-    use super::join_url;
-
-    #[test]
-    fn should_append_the_path_verbatim_when_the_base_has_no_trailing_slash() {
-        assert_eq!(
-            join_url("https://api.moonshot.ai/v1", "/files"),
-            "https://api.moonshot.ai/v1/files"
-        );
-    }
-
-    #[test]
-    fn should_trim_trailing_slashes_from_the_base_before_appending_the_path() {
-        assert_eq!(
-            join_url("https://api.moonshot.ai/v1/", "/files"),
-            "https://api.moonshot.ai/v1/files"
-        );
-    }
-
-    #[test]
-    fn should_not_inject_a_version_segment_when_the_base_has_none() {
-        // A provider whose endpoints carry no version prefix (e.g. GitHub
-        // Copilot's /chat/completions) must keep the bare path — the engine
-        // never guesses a version segment the user did not configure.
-        assert_eq!(
-            join_url("https://api.githubcopilot.com", "/chat/completions"),
-            "https://api.githubcopilot.com/chat/completions"
-        );
-    }
-}
-
 /// Events emitted by a streaming LLM provider.
 ///
 /// These are the logical, normalized events produced by parsing the provider's
@@ -161,6 +129,31 @@ pub enum StreamEvent {
         call_id: Option<String>,
         tool_name: Option<String>,
     },
+
+    /// A thinking block's replay credential, captured when the block
+    /// closes (signature / encrypted content / thought signature / redacted
+    /// data — thinking-replay architecture §3). Dispatchers emit it BEFORE
+    /// the block's ThinkBlockEnd so the pump forwards credential-then-part.
+    ThinkCredential {
+        kind: ThinkCredentialWireKind,
+        source_model: String,
+    },
+
+    /// A thinking block boundary (thinking/redacted block closed). The pump
+    /// flushes its think buffer as one ThinkPart per BlockEnd — consecutive
+    /// thinking blocks must not merge (ADR-006).
+    ThinkBlockEnd,
+}
+
+/// The kosong-side credential payload shapes (transport layer — no
+/// mirri-core dependency). The pump (mirri-embedded) converts these into
+/// core's `ThinkCredentials`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ThinkCredentialWireKind {
+    Signature(String),
+    EncryptedContent(String),
+    RedactedData(String),
+    ThoughtSignature(String),
 }
 
 /// A streaming chat provider sends a chat request and returns a concrete
@@ -178,4 +171,36 @@ pub trait ChatProvider: Send + Sync {
     /// format; the provider is responsible for authentication headers,
     /// endpoint routing, and error handling for non-success HTTP statuses.
     fn chat(&self, request: Value) -> impl std::future::Future<Output = Result<SseStream>> + Send;
+}
+
+#[cfg(test)]
+mod join_url_tests {
+    use super::join_url;
+
+    #[test]
+    fn should_append_the_path_verbatim_when_the_base_has_no_trailing_slash() {
+        assert_eq!(
+            join_url("https://api.moonshot.ai/v1", "/files"),
+            "https://api.moonshot.ai/v1/files"
+        );
+    }
+
+    #[test]
+    fn should_trim_trailing_slashes_from_the_base_before_appending_the_path() {
+        assert_eq!(
+            join_url("https://api.moonshot.ai/v1/", "/files"),
+            "https://api.moonshot.ai/v1/files"
+        );
+    }
+
+    #[test]
+    fn should_not_inject_a_version_segment_when_the_base_has_none() {
+        // A provider whose endpoints carry no version prefix (e.g. GitHub
+        // Copilot's /chat/completions) must keep the bare path — the engine
+        // never guesses a version segment the user did not configure.
+        assert_eq!(
+            join_url("https://api.githubcopilot.com", "/chat/completions"),
+            "https://api.githubcopilot.com/chat/completions"
+        );
+    }
 }

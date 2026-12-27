@@ -13,7 +13,9 @@ use std::sync::Arc;
 use base64::Engine as _;
 use mirri_core::error::EngineResult;
 use mirri_core::llm::{Llm, LlmChatParams, LlmEventStream, ModelCapability, ProviderErrorInfo};
-use mirri_core::message::{ContentPart, ImageUrlData, Message, Role, ToolCall};
+use mirri_core::message::{
+    ContentPart, ImageUrlData, Message, Role, ThinkCredentialKind, ToolCall,
+};
 use mirri_core::profile::ThinkingEffort;
 use mirri_core::tool::ToolDefinition;
 use mirri_kosong::AnthropicProvider;
@@ -143,10 +145,15 @@ impl AnthropicLlm {
     /// (multimodal spec US3.1: catalog resolution merges into the intrinsic
     /// set (OR); unresolved capabilities default to unsupported, ADR-003
     /// revision).
+    ///
+    /// The same OR carries `dynamically_loaded_tools`: Anthropic is a native
+    /// disclosure line (ADR-10 §7), so the catalog-declared tier rides the
+    /// merge and the engine's native tool projection keys off it.
     pub fn with_media_capability(mut self, resolved: ModelCapability) -> Self {
         self.capability.image_in |= resolved.image_in;
         self.capability.video_in |= resolved.video_in;
         self.capability.audio_in |= resolved.audio_in;
+        self.capability.dynamically_loaded_tools |= resolved.dynamically_loaded_tools;
         self
     }
 
@@ -236,7 +243,7 @@ impl AnthropicLlm {
         // injected reminders) and when a steer follows a tool result; the
         // shared helper applies the asymmetric merge rule.
         let mut messages = merge_consecutive_user_messages(
-            convert_messages_to_anthropic(params)?,
+            convert_messages_to_anthropic(params, &self.model)?,
             is_user_turn,
             is_tool_result_only,
             merge_user_turns,
@@ -245,8 +252,13 @@ impl AnthropicLlm {
         request.insert("messages".to_string(), Value::Array(messages));
 
         let mut tools = convert_tools_to_anthropic(&params.tools);
-        if let Some(last_tool) = tools.last_mut() {
-            set_cache_control(last_tool);
+        inject_anthropic_tool_search_if_deferred(&mut tools);
+        if let Some(last_non_deferred) = tools
+            .iter_mut()
+            .rev()
+            .find(|tool| tool.get("defer_loading") != Some(&json!(true)))
+        {
+            set_cache_control(last_non_deferred);
         }
         if !tools.is_empty() {
             request.insert("tools".to_string(), Value::Array(tools));
@@ -315,6 +327,7 @@ impl Llm for AnthropicLlm {
         Ok(spawn_provider_chat(
             Arc::clone(&self.provider),
             request,
+            self.model.clone(),
             params.cancel,
         ))
     }
@@ -469,7 +482,10 @@ fn inject_cache_control_on_last_block(messages: &mut [Value]) {
 ///   "tool_result", ... }] }`.
 /// - `partial` messages (interrupted mid-stream) are dropped — their
 ///   truncated content would corrupt the user/assistant alternation.
-fn convert_messages_to_anthropic(params: &LlmChatParams) -> EngineResult<Vec<Value>> {
+///
+/// `model` is the serving model, threaded through so assistant thinking
+/// blocks can apply the cross-model credential isolation.
+fn convert_messages_to_anthropic(params: &LlmChatParams, model: &str) -> EngineResult<Vec<Value>> {
     let mut messages = Vec::new();
     for message in &params.messages {
         if message.partial {
@@ -488,7 +504,7 @@ fn convert_messages_to_anthropic(params: &LlmChatParams) -> EngineResult<Vec<Val
                 }
             }
             Role::Assistant => {
-                let blocks = anthropic_assistant_blocks(message);
+                let blocks = anthropic_assistant_blocks(message, model);
                 if blocks.is_empty() {
                     continue;
                 }
@@ -634,16 +650,61 @@ fn anthropic_user_blocks(content: &[ContentPart]) -> Vec<Value> {
 }
 
 /// Map an assistant-message content part / tool call to Anthropic content
-/// blocks: `text`, `thinking`, and `tool_use` blocks in that order.
-fn anthropic_assistant_blocks(message: &Message) -> Vec<Value> {
+/// blocks: `thinking`/`text` then `tool_use` blocks, in message order.
+///
+/// Thinking blocks are replayed with their captured credential
+/// (thinking-replay B.1/B.2): a signature rides the `thinking` block, a
+/// redacted payload becomes Anthropic's native `redacted_thinking` block.
+/// `model` is the model this adapter serves — the cross-model isolation key
+/// (C.2): a credential minted by another model is dropped, and the block
+/// degrades to plain thinking text. A signed block with no text cannot be
+/// replayed (Anthropic requires text on a signed block) and is dropped
+/// entirely.
+fn anthropic_assistant_blocks(message: &Message, model: &str) -> Vec<Value> {
     let mut blocks = Vec::new();
-    for part in &message.content {
+    for (index, part) in message.content.iter().enumerate() {
         match part {
             ContentPart::Text { text } => {
                 blocks.push(json!({ "type": "text", "text": text }));
             }
-            ContentPart::Think { text } => {
-                blocks.push(json!({ "type": "thinking", "thinking": text }));
+            ContentPart::Think { text, credentials } => {
+                let usable = credentials
+                    .as_ref()
+                    .filter(|credential| credential.source_model == model);
+                if credentials.is_some() && usable.is_none() {
+                    tracing::debug!(
+                        target: "mirri::llm",
+                        block_index = index,
+                        source_model = credentials
+                            .as_ref()
+                            .map(|credential| credential.source_model.as_str())
+                            .unwrap_or_default(),
+                        serving_model = model,
+                        "dropping thinking credential minted by another model",
+                    );
+                }
+                match usable.map(|credential| &credential.kind) {
+                    Some(ThinkCredentialKind::RedactedData(data)) => {
+                        blocks.push(json!({ "type": "redacted_thinking", "data": data }));
+                    }
+                    Some(ThinkCredentialKind::Signature(signature)) if !text.is_empty() => {
+                        blocks.push(json!({
+                            "type": "thinking",
+                            "thinking": text,
+                            "signature": signature,
+                        }));
+                    }
+                    Some(ThinkCredentialKind::Signature(_)) => {
+                        tracing::debug!(
+                            target: "mirri::llm",
+                            block_index = index,
+                            "dropping signed thinking block with no text: a signature without text cannot be replayed",
+                        );
+                    }
+                    _ => {
+                        blocks.push(json!({ "type": "thinking", "thinking": text }));
+                    }
+                }
             }
             _ => { /* images/audio/video are not valid assistant input */ }
         }
@@ -720,18 +781,46 @@ fn parse_arguments(arguments: &str) -> Value {
         .unwrap_or_else(|| Value::Object(Map::new()))
 }
 
-/// Translate [`ToolDefinition`]s into Anthropic `tools` entries, skipping
-/// deferred (progressive-disclosure) tools.
+/// Hosted BM25 tool search entry paired with `defer_loading` function tools
+/// (Anthropic progressive disclosure; parity with Vercel AI SDK
+/// `toolSearchBm25_20251119`).
+fn anthropic_bm25_tool_search_entry() -> Value {
+    json!({
+        "type": "tool_search_tool_bm25_20251119",
+        "name": "tool_search_tool_bm25",
+    })
+}
+
+/// When any function tool is deferred, Anthropic requires a tool-search tool
+/// in the same `tools` array. Insert at the front so cache breakpoints on
+/// function definitions stay stable at the tail.
+fn inject_anthropic_tool_search_if_deferred(tools: &mut Vec<Value>) {
+    let has_deferred = tools
+        .iter()
+        .any(|tool| tool.get("defer_loading") == Some(&json!(true)));
+    if has_deferred {
+        tools.insert(0, anthropic_bm25_tool_search_entry());
+    }
+}
+
+/// Translate [`ToolDefinition`]s into Anthropic `tools` entries, retaining
+/// deferred rows with `defer_loading: true` for native progressive disclosure.
 fn convert_tools_to_anthropic(tools: &[ToolDefinition]) -> Vec<Value> {
     tools
         .iter()
-        .filter(|tool| !tool.deferred)
         .map(|tool| {
-            json!({
+            let mut entry = json!({
                 "name": &tool.name,
                 "description": &tool.description,
                 "input_schema": &tool.parameters,
-            })
+            });
+            if tool.deferred {
+                entry
+                    .as_object_mut()
+                    .expect("tool entry is an object")
+                    .insert("defer_loading".to_string(), json!(true));
+            }
+            entry
         })
         .collect()
 }
@@ -740,11 +829,54 @@ fn convert_tools_to_anthropic(tools: &[ToolDefinition]) -> Vec<Value> {
 mod tests {
     use futures::StreamExt;
     use mirri_core::llm::ProviderErrorInfo;
-    use mirri_core::message::{ImageUrlData, ToolCallFunction};
+    use mirri_core::loop_engine::shared::{ThinkBlock, collect_stream_events};
+    use mirri_core::message::{
+        ImageUrlData, ThinkCredentialKind, ThinkCredentials, ToolCallFunction,
+    };
     use mirri_core::{CancelToken, LlmEvent};
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::*};
 
     use super::*;
+
+    /// An assistant message carrying the given content parts and no calls.
+    fn assistant_message(content: Vec<ContentPart>) -> Message {
+        Message {
+            role: Role::Assistant,
+            name: None,
+            content,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            partial: false,
+        }
+    }
+
+    /// A thinking part whose credential came from `source_model`.
+    fn think_with_credential(
+        text: &str,
+        source_model: &str,
+        kind: ThinkCredentialKind,
+    ) -> ContentPart {
+        ContentPart::Think {
+            text: text.to_string(),
+            credentials: Some(ThinkCredentials {
+                source_model: source_model.to_string(),
+                kind,
+            }),
+        }
+    }
+
+    /// The single assistant turn's content blocks from a built request
+    /// (`messages[1]` — the conversation starts with one user turn).
+    fn assistant_blocks(llm: &AnthropicLlm, params: &LlmChatParams) -> Vec<Value> {
+        let request = llm.build_request(params).expect("request builds");
+        let messages = request["messages"].as_array().expect("messages array");
+        messages
+            .iter()
+            .find(|message| message["role"] == "assistant")
+            .and_then(|message| message["content"].as_array())
+            .expect("assistant content blocks")
+            .clone()
+    }
 
     /// An [`LlmChatParams`] carrying one user message, for request-building
     /// tests that only care about the top-level shape.
@@ -755,6 +887,7 @@ mod tests {
             cancel: CancelToken::new(),
             request_log_fields: None,
             cache_root_id: None,
+            tool_choice: None,
         }
     }
 
@@ -850,6 +983,76 @@ mod tests {
     }
 
     #[test]
+    fn should_map_deferred_tools_to_defer_loading_and_pin_cache_control_on_the_last_non_deferred_tool()
+     {
+        let llm = test_llm();
+        let params = chat_params_with(
+            vec![Message::user("hi")],
+            vec![
+                ToolDefinition {
+                    name: "Echo".to_string(),
+                    description: "Echo".to_string(),
+                    parameters: json!({"type": "object"}),
+                    deferred: false,
+                },
+                ToolDefinition {
+                    name: "Read".to_string(),
+                    description: "Read a file".to_string(),
+                    parameters: json!({"type": "object"}),
+                    deferred: true,
+                },
+            ],
+        );
+
+        let request = llm.build_request(&params).expect("request builds");
+        let tools = request["tools"].as_array().expect("tools array");
+        assert_eq!(tools.len(), 3, "bm25 search plus two function tools");
+        assert_eq!(tools[0]["type"], "tool_search_tool_bm25_20251119");
+        assert_eq!(tools[0]["name"], "tool_search_tool_bm25");
+        assert_eq!(tools[1]["name"], "Echo");
+        assert!(tools[1].get("defer_loading").is_none());
+        assert_eq!(
+            tools[1]["cache_control"],
+            json!({"type": "ephemeral"}),
+            "cache_control lands on the last non-deferred tool, not the deferred tail"
+        );
+        assert_eq!(tools[2]["name"], "Read");
+        assert_eq!(tools[2]["defer_loading"], json!(true));
+        assert!(tools[2].get("cache_control").is_none());
+    }
+
+    #[test]
+    fn should_append_bm25_tool_search_when_any_function_tool_is_deferred() {
+        let llm = test_llm();
+        let params = chat_params_with(
+            vec![Message::user("hi")],
+            vec![
+                ToolDefinition {
+                    name: "Echo".to_string(),
+                    description: "Echo".to_string(),
+                    parameters: json!({"type": "object"}),
+                    deferred: false,
+                },
+                ToolDefinition {
+                    name: "Read".to_string(),
+                    description: "Read".to_string(),
+                    parameters: json!({"type": "object"}),
+                    deferred: true,
+                },
+            ],
+        );
+
+        let request = llm.build_request(&params).expect("request builds");
+        let tools = request["tools"].as_array().expect("tools array");
+        assert_eq!(tools.len(), 3);
+        assert_eq!(tools[0]["type"], "tool_search_tool_bm25_20251119");
+        assert!(
+            tools[0].get("cache_control").is_none(),
+            "search tool must not carry cache_control"
+        );
+    }
+
+    #[test]
     fn should_inject_cache_root_id_as_metadata_user_id_when_params_carry_cache_root() {
         // Given an Anthropic-backed LLM and params whose cache root id
         // (the fork-chain prompt-cache lineage) is set
@@ -907,6 +1110,7 @@ mod tests {
                     name: None,
                     content: vec![ContentPart::Think {
                         text: "pondering".to_string(),
+                        credentials: None,
                     }],
                     tool_calls: Vec::new(),
                     tool_call_id: None,
@@ -1296,11 +1500,181 @@ mod tests {
             json!([{ "type": "text", "text": "file contents" }])
         );
 
-        // And only the non-deferred tool is advertised
+        // And deferred tools ride the wire with defer_loading plus bm25 search
         let tools = request["tools"].as_array().expect("tools array");
-        assert_eq!(tools.len(), 1);
-        assert_eq!(tools[0]["name"], "Read");
-        assert_eq!(tools[0]["input_schema"], json!({"type": "object"}));
+        assert_eq!(tools.len(), 3);
+        assert_eq!(tools[0]["type"], "tool_search_tool_bm25_20251119");
+        assert_eq!(tools[1]["name"], "Read");
+        assert_eq!(tools[1]["input_schema"], json!({"type": "object"}));
+        assert_eq!(tools[2]["name"], "Secret");
+        assert_eq!(tools[2]["defer_loading"], json!(true));
+    }
+
+    // --- thinking-replay: signature / redacted backfill (B.1 / B.2) ----
+
+    #[test]
+    fn should_replay_the_signature_when_history_thinking_block_carries_credentials() {
+        // Given an assistant turn whose thinking block was produced by the
+        // very model this adapter serves, with its signature attached
+        let llm = test_llm();
+        let params = chat_params_with(
+            vec![
+                Message::user("why?"),
+                assistant_message(vec![
+                    think_with_credential(
+                        "t",
+                        llm.model_name(),
+                        ThinkCredentialKind::Signature("sig-1".into()),
+                    ),
+                    ContentPart::Text {
+                        text: "answer".to_string(),
+                    },
+                ]),
+            ],
+            Vec::new(),
+        );
+
+        // When the request is built
+        let blocks = assistant_blocks(&llm, &params);
+
+        // Then the thinking block is replayed verbatim, signature included,
+        // and nothing else pollutes it
+        assert_eq!(
+            blocks[0],
+            json!({ "type": "thinking", "thinking": "t", "signature": "sig-1" })
+        );
+        // (the trailing text block is the conversation's last cacheable block,
+        // so it additionally carries the injected breakpoint)
+        assert_eq!(blocks[1]["type"], "text");
+        assert_eq!(blocks[1]["text"], "answer");
+        assert_eq!(blocks.len(), 2);
+    }
+
+    #[test]
+    fn should_replay_redacted_thinking_as_its_native_block_when_history_carries_redacted_data() {
+        // Given a redacted thinking block (its text is empty by contract —
+        // the redacted payload *is* the block) from the serving model
+        let llm = test_llm();
+        let params = chat_params_with(
+            vec![
+                Message::user("why?"),
+                assistant_message(vec![think_with_credential(
+                    "",
+                    llm.model_name(),
+                    ThinkCredentialKind::RedactedData("rd-1".into()),
+                )]),
+            ],
+            Vec::new(),
+        );
+
+        // When the request is built
+        let blocks = assistant_blocks(&llm, &params);
+
+        // Then it comes back as Anthropic's native redacted_thinking block,
+        // not as an ordinary thinking block
+        assert_eq!(
+            blocks,
+            vec![json!({ "type": "redacted_thinking", "data": "rd-1" })]
+        );
+    }
+
+    #[test]
+    fn should_drop_the_signature_but_keep_the_thinking_text_when_credentials_come_from_another_model()
+     {
+        // Given a thinking block whose signature was issued by a different
+        // model (a mid-session model switch) — replaying it would be rejected
+        let llm = test_llm();
+        let params = chat_params_with(
+            vec![
+                Message::user("why?"),
+                assistant_message(vec![think_with_credential(
+                    "t",
+                    "other-model",
+                    ThinkCredentialKind::Signature("sig-foreign".into()),
+                )]),
+            ],
+            Vec::new(),
+        );
+
+        // When the request is built
+        let blocks = assistant_blocks(&llm, &params);
+
+        // Then the text still goes out, but the foreign signature is dropped
+        assert_eq!(blocks, vec![json!({ "type": "thinking", "thinking": "t" })]);
+        assert!(blocks[0].get("signature").is_none());
+    }
+
+    #[test]
+    fn should_drop_the_block_when_a_signed_thinking_comes_with_empty_text() {
+        // Given a signed thinking block with no text — Anthropic's contract
+        // needs text on a signed block, so neither piece can be replayed
+        let llm = test_llm();
+        let params = chat_params_with(
+            vec![
+                Message::user("why?"),
+                assistant_message(vec![
+                    think_with_credential(
+                        "",
+                        llm.model_name(),
+                        ThinkCredentialKind::Signature("sig-empty".into()),
+                    ),
+                    ContentPart::Text {
+                        text: "answer".to_string(),
+                    },
+                ]),
+            ],
+            Vec::new(),
+        );
+
+        // When the request is built
+        let blocks = assistant_blocks(&llm, &params);
+
+        // Then the un-replayable block is dropped, not sent malformed, and
+        // the text still goes out
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0]["type"], "text");
+        assert_eq!(blocks[0]["text"], "answer");
+    }
+
+    #[test]
+    fn should_replay_the_interrupted_thinking_with_anchor_when_history_carries_a_cancelled_turn() {
+        // Given a turn the user interrupted: the partial thinking block with
+        // its signature, then the interruption anchor as the assistant text
+        let llm = test_llm();
+        let params = chat_params_with(
+            vec![
+                Message::user("why?"),
+                assistant_message(vec![
+                    think_with_credential(
+                        "partial-thought",
+                        llm.model_name(),
+                        ThinkCredentialKind::Signature("sig-9".into()),
+                    ),
+                    ContentPart::Text {
+                        text: "[Request interrupted by user]".to_string(),
+                    },
+                ]),
+                Message::user("never mind, continue"),
+            ],
+            Vec::new(),
+        );
+
+        // When the request is built
+        let blocks = assistant_blocks(&llm, &params);
+
+        // Then both the signed thinking block and the anchor are on the wire,
+        // in order — the interrupted turn stays replayable
+        assert_eq!(
+            blocks,
+            vec![
+                json!({
+                    "type": "thinking",
+                    "thinking": "partial-thought",
+                    "signature": "sig-9",
+                }),
+                json!({ "type": "text", "text": "[Request interrupted by user]" }),
+            ]
+        );
     }
 
     #[test]
@@ -1639,6 +2013,267 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn should_flush_one_think_part_per_block_and_pair_the_credential_when_anthropic_interleaves_blocks()
+     {
+        // Given a mock Anthropic endpoint streaming two consecutive thinking
+        // blocks — the first unsigned, the second carrying a signature — then
+        // a text block (ADR-006 provider shape: one block per think segment)
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(
+                        "event: message_start\n\
+                         data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-test\",\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}\n\n\
+                         event: content_block_start\n\
+                         data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n\
+                         event: content_block_delta\n\
+                         data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"a\"}}\n\n\
+                         event: content_block_delta\n\
+                         data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"b\"}}\n\n\
+                         event: content_block_stop\n\
+                         data: {\"type\":\"content_block_stop\",\"index\":0}\n\n\
+                         event: content_block_start\n\
+                         data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n\
+                         event: content_block_delta\n\
+                         data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"c\"}}\n\n\
+                         event: content_block_delta\n\
+                         data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig-2\"}}\n\n\
+                         event: content_block_stop\n\
+                         data: {\"type\":\"content_block_stop\",\"index\":1}\n\n\
+                         event: content_block_start\n\
+                         data: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n\
+                         event: content_block_delta\n\
+                         data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"text_delta\",\"text\":\"answer\"}}\n\n\
+                         event: content_block_stop\n\
+                         data: {\"type\":\"content_block_stop\",\"index\":2}\n\n\
+                         event: message_delta\n\
+                         data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":9}}\n\n\
+                         event: message_stop\n\
+                         data: {\"type\":\"message_stop\"}\n\n",
+                    ),
+            )
+            .mount(&server)
+            .await;
+
+        // And an Anthropic-backed LLM pointed at the mock
+        let llm = AnthropicLlm::new(
+            "test-api-key",
+            format!("{}/v1", server.uri()),
+            "claude-test",
+            "",
+            None,
+        );
+
+        // When the chat stream is drained to EOF
+        let mut stream = llm
+            .chat(chat_params_with(vec![Message::user("hi")], vec![]))
+            .expect("chat starts");
+        let events = drain(&mut stream).await;
+
+        // Then the block-level sequence is exactly: block 1 flushed on its own
+        // boundary (no credential — unsigned), block 2's credential strictly
+        // before block 2's part, and no ThinkPart merges across blocks
+        let tags: Vec<String> = events.iter().map(event_tag).collect();
+        assert_eq!(
+            tags,
+            [
+                "usage:10:0:0:0",
+                "think_delta:a",
+                "think_delta:b",
+                "think_part:ab",
+                "think_delta:c",
+                "think_credential:claude-test:Signature(\"sig-2\")",
+                "think_part:c",
+                "text_delta:answer",
+                "usage:0:9:0:0",
+                "text_part:answer",
+                "done:end_turn",
+            ]
+        );
+
+        // And invariant 2 holds literally: two thinking blocks produced exactly
+        // two ThinkParts, one per block — never a merged "abc"
+        let think_parts: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                LlmEvent::ThinkPart { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(think_parts, vec!["ab", "c"]);
+    }
+
+    #[tokio::test]
+    async fn should_keep_a_closed_blocks_credential_on_its_own_block_when_the_stream_is_cancelled_inside_the_next_block(
+    ) {
+        // Given a mock Anthropic endpoint whose thinking block A closes with
+        // its signature, then block B delivers one delta and the stream stops
+        // before B's `content_block_stop` — the stream is cancelled at that
+        // point (方式 B), so the pump's cancel flush is the one that closes B
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(
+                        "event: message_start\n\
+                         data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-test\",\"usage\":{\"input_tokens\":10}}}\n\n\
+                         event: content_block_start\n\
+                         data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n\
+                         event: content_block_delta\n\
+                         data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"A\"}}\n\n\
+                         event: content_block_delta\n\
+                         data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig-A\"}}\n\n\
+                         event: content_block_stop\n\
+                         data: {\"type\":\"content_block_stop\",\"index\":0}\n\n\
+                         event: content_block_start\n\
+                         data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n\
+                         event: content_block_delta\n\
+                         data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"B\"}}\n\n",
+                    ),
+            )
+            .mount(&server)
+            .await;
+
+        let llm = llm_with_server(&server);
+        let cancel = CancelToken::new();
+        let params = LlmChatParams {
+            messages: vec![Message::user("hi")],
+            tools: vec![],
+            cancel: cancel.clone(),
+            request_log_fields: None,
+            cache_root_id: None,
+            tool_choice: None,
+        };
+        let mut stream = llm.chat(params).expect("chat starts");
+
+        // When every event is read (A's boundary included) and then the stream
+        // is cancelled while block B is still open
+        let mut events = Vec::new();
+        while let Some(event) = stream.next().await {
+            let closes_a = matches!(&event, LlmEvent::ThinkPart { text } if text == "A");
+            events.push(event);
+            if closes_a {
+                cancel.cancel();
+            }
+        }
+
+        // Then the pump emitted A's credential before A's part, and B's
+        // cancel-flushed part carries no credential event of its own
+        let tags: Vec<String> = events.iter().map(event_tag).collect();
+        assert_eq!(
+            tags,
+            [
+                "usage:10:0:0:0",
+                "think_delta:A",
+                "think_credential:claude-test:Signature(\"sig-A\")",
+                "think_part:A",
+                "think_delta:B",
+                "think_part:B",
+            ],
+            "the cancel flush must not re-emit or move A's credential: {tags:?}"
+        );
+
+        // And consuming the stream pairs the signature with block A only —
+        // block B keeps its delivered text and stays credential-less
+        let collected =
+            collect_stream_events(Box::pin(futures::stream::iter(events)), None).await;
+        assert_eq!(
+            collected.think_blocks,
+            vec![
+                ThinkBlock {
+                    text: "A".into(),
+                    credentials: Some(ThinkCredentials {
+                        source_model: "claude-test".into(),
+                        kind: ThinkCredentialKind::Signature("sig-A".into()),
+                    }),
+                },
+                ThinkBlock {
+                    text: "B".into(),
+                    credentials: None,
+                },
+            ],
+            "A's credential must not be re-attributed to B by the cancel flush"
+        );
+        assert_eq!(collected.pending_credential, None);
+    }
+
+    #[tokio::test]
+    async fn should_flush_pending_think_text_when_stream_ends_after_thinking_deltas_without_block_stop()
+     {
+        // Given a mock Anthropic endpoint whose SSE stream delivers a
+        // thinking block's start, its deltas and the signature, then simply
+        // stops — no `content_block_stop`, no `message_delta`, no
+        // `message_stop` (a vendor stream truncated mid-block)
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(
+                        "event: message_start\n\
+                         data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-test\",\"usage\":{\"input_tokens\":10}}}\n\n\
+                         event: content_block_start\n\
+                         data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n\
+                         event: content_block_delta\n\
+                         data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Half a \"}}\n\n\
+                         event: content_block_delta\n\
+                         data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"thought\"}}\n\n\
+                         event: content_block_delta\n\
+                         data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig-cut\"}}\n\n",
+                    ),
+            )
+            .mount(&server)
+            .await;
+        let llm = AnthropicLlm::new(
+            "test-api-key",
+            format!("{}/v1", server.uri()),
+            "claude-test",
+            "",
+            None,
+        );
+
+        // When the chat stream is drained to its abrupt end
+        let mut stream = llm
+            .chat(chat_params_with(vec![Message::user("hi")], vec![]))
+            .expect("chat starts");
+        let events = drain(&mut stream).await;
+
+        // Then no panic and no synthesized error: the thinking deltas that
+        // arrived were forwarded live, in order
+        let think_deltas: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                LlmEvent::ThinkDelta { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(think_deltas, vec!["Half a ", "thought"]);
+        assert!(
+            !events.iter().any(|e| matches!(e, LlmEvent::Error { .. })),
+            "an abrupt EOF is a truncation, not a provider error: {:?}",
+            events.iter().map(event_tag).collect::<Vec<_>>()
+        );
+
+        // And the thought text the caller received live is still flushed as a
+        // block-level ThinkPart at EOF — a truncated stream must not also
+        // lose the text it already delivered
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                LlmEvent::ThinkPart { text } if text == "Half a thought"
+            )),
+            "the delivered thought text must be flushed at EOF, got: {:?}",
+            events.iter().map(event_tag).collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
     async fn should_flush_text_part_before_tool_call_when_anthropic_streams_text_then_tool_use() {
         // Given a mock Anthropic endpoint streaming a text block followed by a
         // tool-use block
@@ -1789,6 +2424,7 @@ mod tests {
             cancel,
             request_log_fields: None,
             cache_root_id: None,
+            tool_choice: None,
         };
 
         // When the chat stream is consumed to EOF
@@ -2399,6 +3035,10 @@ mod tests {
             }
             LlmEvent::TextPart { text } => format!("text_part:{text}"),
             LlmEvent::ThinkPart { text } => format!("think_part:{text}"),
+            LlmEvent::ThinkCredential { credentials } => format!(
+                "think_credential:{}:{:?}",
+                credentials.source_model, credentials.kind
+            ),
             LlmEvent::Usage {
                 input_tokens,
                 output_tokens,
@@ -2442,7 +3082,8 @@ mod tests {
         );
 
         // When converting to Anthropic messages
-        let messages = convert_messages_to_anthropic(&params).expect("conversion succeeds");
+        let messages =
+            convert_messages_to_anthropic(&params, "claude-test").expect("conversion succeeds");
 
         // Then the tool_result block carries a rich content array with the
         // text and the image natively embedded
@@ -2492,7 +3133,8 @@ mod tests {
         );
 
         // When converting to Anthropic messages
-        let messages = convert_messages_to_anthropic(&params).expect("conversion succeeds");
+        let messages =
+            convert_messages_to_anthropic(&params, "claude-test").expect("conversion succeeds");
 
         // Then the tool_result content carries an audio omission placeholder
         // (the Messages API has no audio input representation)
@@ -2558,5 +3200,36 @@ mod tests {
         assert_eq!(parse_arguments("3.14"), json!({}));
         assert_eq!(parse_arguments(r#"{"path":"/tm"#), json!({}));
         assert_eq!(parse_arguments(""), json!({}));
+    }
+
+    #[test]
+    fn should_report_dynamically_loaded_tools_when_catalog_declares_it() {
+        // Given an Anthropic adapter on its constructed-default capability
+        // and a catalog-resolved capability declaring the native deferred
+        // tool tier
+        let llm = AnthropicLlm::new(
+            "test-api-key",
+            "https://api.anthropic.com",
+            "claude-test",
+            "sys",
+            None,
+        );
+        assert!(
+            !llm.capability().dynamically_loaded_tools,
+            "intrinsic capability stays false without catalog input"
+        );
+
+        // When the resolved capability is merged in
+        let llm = llm.with_media_capability(ModelCapability {
+            dynamically_loaded_tools: true,
+            ..Default::default()
+        });
+
+        // Then the merge carries the native disclosure tier through, while
+        // the modality flags stay untouched by this flag alone
+        assert!(llm.capability().dynamically_loaded_tools);
+        assert!(!llm.capability().image_in);
+        assert!(!llm.capability().video_in);
+        assert!(!llm.capability().audio_in);
     }
 }

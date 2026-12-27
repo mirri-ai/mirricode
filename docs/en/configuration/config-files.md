@@ -89,6 +89,7 @@ Fields in the config file fall into two categories: **top-level scalars** that d
 | `loop_control` | `table` | — | Agent loop control parameters → [`loop_control`](#loop_control) |
 | `background` | `table` | — | Background task runtime parameters → [`background`](#background) |
 | `task` | `table` | — | Background task lifecycle parameters (the current spelling) → [`task`](#task) |
+| `progressive-disclosure` | `table` | `{ enabled = true }` | MCP tool disclosure and the resident-server tier → [`progressive-disclosure`](#progressive-disclosure) |
 | `services` | `table` | — | Built-in external service configuration → [`services`](#services) |
 | `permission` | `table` | — | Initial permission rules → [`permission`](#permission) |
 | `hooks` | `array<table>` | — | Lifecycle hooks; see [Hooks](../customization/hooks.md) |
@@ -139,7 +140,7 @@ Each entry in the `models` table defines a model alias (the name used in `defaul
 | `model` | `string` | Yes | Model identifier sent to the server when calling the API |
 | `max_context_size` | `integer` | Yes | Maximum context length in tokens; must be at least 1 |
 | `max_output_size` | `integer` | No | Per-request output token cap (maps to `max_tokens`). Currently only the `anthropic` provider honors it. When set for a Claude model, this explicit value overrides the built-in server-side maximum |
-| `capabilities` | `array<string>` | No | Capability tags to add explicitly: `thinking`, `always_thinking`, `image_in`, `video_in`, `audio_in`, `tool_use`. Unioned with the capabilities auto-detected by the provider — entries can only be added, never removed |
+| `capabilities` | `array<string>` | No | Capability tags to add explicitly: `thinking`, `always_thinking`, `image_in`, `video_in`, `audio_in`, `tool_use`, `provider_tool_search` (provider-side tool search on native wires; same meaning as models.dev v2 `tools.search`), `dynamically_loaded_tools` (v1 catalog boolean projection; either tag is enough). Unioned with provider auto-detection — entries can only be added, never removed |
 | `support_efforts` | `array<string>` | No | Thinking effort levels the model supports for extended thinking (e.g. `["low", "high", "max"]`) |
 | `default_effort` | `string` | No | Default thinking effort for the model |
 | `thinking_off` | `string` | No | `openai` providers only. Which field carries "stop thinking" to this endpoint: `thinking_type` / `reasoning_effort` / `enable_thinking`. Omit to infer it from the endpoint (the builtin table covers MiMo, DeepSeek, Zhipu, Kimi, Qwen, MiniMax) |
@@ -275,6 +276,33 @@ In print mode (`mirri -p "<prompt>"`), Mirri Code stays alive by default as long
 `timeout_ms` can be overridden by the `MIRRICODE_SUBAGENT_TIMEOUT_MS` environment variable, which takes higher priority than `config.toml`.
 
 Both `max_nesting_depth` and `max_swarm_items` are enforced at the spawn gate — a dispatch that exceeds either is refused with a message naming the limit.
+
+## `progressive-disclosure`
+
+`progressive-disclosure` controls how MCP tools are disclosed to the model: by default a tool does not enter the model's tool table directly — the model loads it on demand through `select_tools` (the table only grows, never re-sorts, so the cached prompt prefix stays stable). The section is read when a session is created, so a change applies to new sessions.
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `enabled` | `boolean` | `true` | Whether on-demand disclosure is on.<br>・`true`: MCP tools go into a deferred directory — the model sees one directory line per server plus `select_tools`, and loads what it needs<br>・`false`: every MCP tool ships whole in every request (the pre-disclosure behavior) |
+| `resident_servers` | `array<string>` | `[]` | MCP servers whose tools stay resident (server names as declared in `mcp.json`).<br>・A resident server's tools join the tool table on registration instead of going into the deferred directory<br>・Residency does not bypass the `enabledTools` / `mcp.json` `disabledTools` filters<br>・Only meaningful while `enabled = true` |
+
+```toml
+[progressive-disclosure]
+enabled = true
+resident_servers = ["jira", "github"]
+```
+
+::: tip When to turn it off
+Turning disclosure off returns to "every MCP tool is fully visible in every request": the upside is that nothing depends on the model loading tools by itself; the costs are:<br>・With many tools, every request carries the full definition of every MCP tool — noticeably more tokens and spend<br>・The more tools there are, the more often the model picks the wrong one (confusing similar tools, or using parameters of a tool it never loaded)<br>・The table no longer only grows: any change to the tool set invalidates the provider's cached prefix<br>If only a few tools are used constantly, put them on `resident_servers` instead of turning disclosure off entirely.
+
+::: warning Cache cost
+On the fallback tier (transports without native deferred loading), loaded tools are appended to the end of the tool table. Loading a tool lengthens the request but never reorders existing entries; with disclosure off, any change to the tool set can rewrite the whole table and invalidate the cached prefix.
+
+::: tip Kimi transport behavior (K3 and newer)
+Kimi sessions (`type = "kimi"`) use Moonshot's official dynamic-loading mechanism, unlike other OpenAI-compatible transports:<br>・**Forced retrieval on the opening turn**: the session's first request carries `tool_choice: "required"` — the model must call `select_tools` (or a resident tool) before answering; the first turn only, retries do not re-force<br>・**Loaded tools stay with the conversation**: after loading, a tool's definition is carried by a declaration message that stays in the history (always visible to the model) instead of the top-level tool table<br>・K2-series models do not support the mechanism (the endpoint errors out) — use a K3 or newer model
+
+::: tip Native deferred-loading tier (Anthropic / OpenAI Responses)
+With `enabled = true`, these transports use the provider's native deferred loading (full schemas for unloaded MCP tools are sent on the request and expanded by the provider — unlike the fallback tier, which only puts loaded tools in the top-level `tools` list):<br>・**When it applies**: `type = "anthropic"` or `type = "openai_responses"`, and the model declares provider-side tool search (`[models.<alias>].capabilities` includes `provider_tool_search`, or a v1 catalog / hand-written `dynamically_loaded_tools`; models.dev v2 import writes `provider_tool_search`)<br>・**OpenAI Responses**: requests include `tool_search` plus function rows with `defer_loading`<br>・**Anthropic**: requests include the BM25 tool-search tool plus function rows with `defer_loading`<br>・**Execution gate unchanged**: the engine still requires `select_tools` before an MCP tool can run, same intercepts as the fallback tier<br>・**Out of scope here**: Kimi Chat Completions (`type = "kimi"`) uses the Kimi declaration mechanism above; `type = "google-genai"` stays on the fallback tier (Gemini native deferred loading is not wired); other OpenAI-compatible transports use the fallback tier
 
 ## `experimental`
 

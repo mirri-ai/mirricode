@@ -409,6 +409,7 @@ mod tests {
                 cancel: CancelToken::new(),
                 request_log_fields: None,
                 cache_root_id: None,
+                tool_choice: None,
             })
             .expect("chat starts");
         drain(&mut stream).await;
@@ -462,6 +463,7 @@ mod tests {
                 cancel: CancelToken::new(),
                 request_log_fields: None,
                 cache_root_id: None,
+                tool_choice: None,
             })
             .expect("chat starts");
         drain(&mut stream).await;
@@ -524,6 +526,7 @@ mod tests {
                 cancel: CancelToken::new(),
                 request_log_fields: None,
                 cache_root_id: None,
+                tool_choice: None,
             })
             .expect("chat starts");
         drain(&mut stream).await;

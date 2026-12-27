@@ -260,17 +260,53 @@ fn session_created_at(state_file: &Path) -> Option<String> {
 
 /// Run `mirri config-show`: print the user's `config.toml` verbatim, or
 /// report that the default configuration is in effect when no file exists.
+///
+/// The effective `[progressive-disclosure]` tier is reported alongside the
+/// file's own bytes: a session's tool disclosure is a product default rather
+/// than a value the file must spell out, so the command has to name it or a
+/// user could not tell what their sessions actually run with (US6.4 第 4 条 /
+/// US6.5 第 2 条 档位可见).
 pub async fn run_config_show(_workspace: &str) -> Result<()> {
     let config_path = mirri_data_dir()?.join("config.toml");
+    let mut out = std::io::stdout();
+    render_config_show(&config_path, &mut out)
+}
 
-    if !config_path.exists() {
-        println!("No config file found at {}", config_path.display());
-        println!("Using default configuration.");
-        return Ok(());
-    }
+/// Render the `config-show` report for `config_path` into `out`.
+fn render_config_show(config_path: &Path, out: &mut impl Write) -> Result<()> {
+    let server = match std::fs::read_to_string(config_path) {
+        Ok(content) => {
+            writeln!(out, "{content}")?;
+            mirri_core::ServerConfig::from_toml(&content).ok()
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            writeln!(out, "No config file found at {}", config_path.display())?;
+            writeln!(out, "Using default configuration.")?;
+            None
+        }
+        Err(err) => return Err(err.into()),
+    };
 
-    let content = std::fs::read_to_string(&config_path)?;
-    println!("{}", content);
+    // An unreadable/invalid file still gets its tier line: the session reads the
+    // default, and saying so is more useful than saying nothing.
+    let tier = server
+        .map(|server| server.resolve_progressive_disclosure())
+        .unwrap_or_default();
+    writeln!(out)?;
+    writeln!(
+        out,
+        "progressive-disclosure: {}",
+        if tier.enabled { "enabled" } else { "disabled" }
+    )?;
+    writeln!(
+        out,
+        "resident servers: {}",
+        if tier.resident_servers.is_empty() {
+            "(none)".to_string()
+        } else {
+            tier.resident_servers.join(", ")
+        }
+    )?;
     Ok(())
 }
 
@@ -606,6 +642,56 @@ mod tests {
 
         // Then the data dir is $HOME/.mirri-code
         assert_eq!(dir, PathBuf::from("/home/user/.mirri-code"));
+    }
+
+    #[test]
+    fn should_report_the_progressive_disclosure_tier_when_config_show_runs() {
+        // Given a data dir whose config.toml carries a resident-server tier
+        let temp_dir = tempfile::tempdir().expect("tempdir should succeed");
+        std::fs::write(
+            temp_dir.path().join("config.toml"),
+            "[progressive-disclosure]\nresident_servers = [\"jira\", \"github\"]\n",
+        )
+        .expect("write config.toml should succeed");
+
+        // When config-show renders the report
+        let mut report = Vec::new();
+        render_config_show(&temp_dir.path().join("config.toml"), &mut report)
+            .expect("config-show should succeed");
+        let report = String::from_utf8(report).expect("utf-8 report");
+
+        // Then the effective tier is named, with the resident list, next to
+        // the file's own bytes
+        assert!(
+            report.contains("progressive-disclosure: enabled"),
+            "the report names the tier: {report}"
+        );
+        assert!(
+            report.contains("resident servers: jira, github"),
+            "the report names the resident list: {report}"
+        );
+        assert!(
+            report.contains("[progressive-disclosure]"),
+            "the file's own section stays visible: {report}"
+        );
+    }
+
+    #[test]
+    fn should_report_the_default_tier_when_config_show_finds_no_config_file() {
+        // Given a data dir without config.toml
+        let temp_dir = tempfile::tempdir().expect("tempdir should succeed");
+
+        // When config-show renders the report
+        let mut report = Vec::new();
+        render_config_show(&temp_dir.path().join("config.toml"), &mut report)
+            .expect("config-show should succeed");
+        let report = String::from_utf8(report).expect("utf-8 report");
+
+        // Then the default configuration is reported with disclosure on and no
+        // resident servers — the tier is visible even before any file exists
+        assert!(report.contains("No config file found"));
+        assert!(report.contains("progressive-disclosure: enabled"), "{report}");
+        assert!(report.contains("resident servers: (none)"), "{report}");
     }
 
     #[test]

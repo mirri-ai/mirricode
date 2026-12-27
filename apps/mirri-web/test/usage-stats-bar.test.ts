@@ -74,6 +74,14 @@ describe('buildStatsGroups', () => {
     );
   });
 
+  it('should show tool schema bytes when toolContextBytes is reported', () => {
+    expectGroups(
+      usage({ inputTokens: 10, cacheReadTokens: 0, outputTokens: 0, toolContextBytes: 12_345 }),
+      ['cacheHit', 'cacheRead', 'input', 'toolContext'],
+      ['Cache hit 0.00%', 'Cache read 0', 'Uncached input 10', 'Tool schemas 12,345 B'],
+    );
+  });
+
   it('renders no groups for an all-failed session (no billed input, no output)', () => {
     expect(buildStatsGroups(usage())).toEqual([]);
   });

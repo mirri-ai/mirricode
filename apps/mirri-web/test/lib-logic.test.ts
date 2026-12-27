@@ -36,6 +36,7 @@ import { DaemonApiError } from '../src/api/errors';
 import DelegationCard from '../src/components/chat/tool-calls/DelegationCard.vue';
 import EditTool from '../src/components/chat/tool-calls/EditTool.vue';
 import GenericTool from '../src/components/chat/tool-calls/GenericTool.vue';
+import ReadTool from '../src/components/chat/tool-calls/ReadTool.vue';
 import type { ToolCall } from '../src/types';
 
 describe('workspace path input', () => {
@@ -398,9 +399,17 @@ describe('resolveToolRenderer', () => {
     expect(resolveToolRenderer(tool('multi_edit'))).toBe(EditTool);
   });
 
+  // Read has its own card (file-operations SDR-002): the batch semantics —
+  // per-file grouping, delivery status, batch-incomplete badge — live in
+  // ReadTool, so it must not fall through to GenericTool. Daemon names
+  // arrive CamelCase, so the routing must fold them first.
+  it('routes read calls to the dedicated Read renderer', () => {
+    expect(resolveToolRenderer(tool('read'))).toBe(ReadTool);
+    expect(resolveToolRenderer(tool('Read'))).toBe(ReadTool);
+  });
+
   it('falls back to the Generic renderer for unknown tools', () => {
     expect(resolveToolRenderer(tool('bash'))).toBe(GenericTool);
-    expect(resolveToolRenderer(tool('read'))).toBe(GenericTool);
   });
 });
 

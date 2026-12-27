@@ -1423,6 +1423,7 @@ fn should_build_camel_case_wire_config_when_multi_provider_fields_present() {
             thinking_off: None,
             protocol: None,
             beta_api: None,
+            native_tool_search_user: None,
         },
     );
     let config = ServerConfig {
@@ -4423,6 +4424,61 @@ thinkingOff = "enable_thinking"
 }
 
 #[test]
+fn should_not_reemit_the_camelcase_alias_spelling_when_the_struct_owns_the_field() {
+    // Given a config whose raw document carries the camelCase alias
+    // spelling `thinkingOff` (the historical import-path bug) while the
+    // typed struct owns the same field
+    let text = r#"
+[models."p/m"]
+provider = "p"
+model = "m"
+max_context_size = 128000
+thinkingOff = "reasoning_effort"
+
+[providers.p]
+type = "openai"
+thinkingOff = "thinking_type"
+"#;
+    let config = ServerConfig::from_toml(text).expect("config parses");
+
+    // When the struct-path serialization round-trips the config (the
+    // `config.set` / `save_to` write path)
+    let round_tripped = config.to_toml_string().expect("round trip serializes");
+
+    // Then the alias spelling is NOT re-emitted next to the canonical
+    // snake_case one — the pair would fail every subsequent load with
+    // serde's duplicate-field rejection
+    assert!(
+        !round_tripped.contains("thinkingOff"),
+        "the alias spelling must not survive a struct-path save: {round_tripped}"
+    );
+    // And the canonical spelling carries the value on both levels
+    let reloaded = ServerConfig::from_toml(&round_tripped).expect("round trip reloads");
+    assert_eq!(
+        reloaded.models.as_ref().unwrap()["p/m"].thinking_off.as_deref(),
+        Some("reasoning_effort")
+    );
+    assert_eq!(
+        reloaded.providers.as_ref().unwrap()["p"].thinking_off.as_deref(),
+        Some("thinking_type")
+    );
+    // And the same holds for the raw-path save (the record services'
+    // `save_raw_to`) when a struct-path serialization ran first
+    let round_tripped = config.to_toml_string().expect("raw round trip serializes");
+    assert!(
+        !round_tripped.contains("thinkingOff"),
+        "the alias spelling must not survive: {round_tripped}"
+    );
+    // And a save-reload cycle keeps the config loadable (no duplicate
+    // table headers, no duplicate fields)
+    let reloaded = ServerConfig::from_toml(&round_tripped).expect("raw round trip reloads");
+    assert_eq!(
+        reloaded.models.as_ref().unwrap()["p/m"].thinking_off.as_deref(),
+        Some("reasoning_effort")
+    );
+}
+
+#[test]
 fn should_preserve_a_leftover_thinking_section_when_the_config_is_saved() {
     // Given a config file still carrying the retired [thinking] section
     let tmp = tempfile::tempdir().unwrap();
@@ -4692,6 +4748,134 @@ fn should_round_trip_the_command_fence_section_through_the_config_wire() {
     ] {
         assert!(!validate_config_str(text, "config.toml", &[]).has_errors(), "{text}");
     }
+}
+
+#[test]
+fn should_round_trip_the_progressive_disclosure_section_through_the_config_wire() {
+    // Given a config file carrying the `[progressive-disclosure]` section
+    // with a resident-server tier written in the field-name spelling
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("config.toml");
+    std::fs::write(
+        &path,
+        "[progressive-disclosure]\nenabled = false\nresident_servers = [\"jira\", \"github\"]\n",
+    )
+    .unwrap();
+    let config = ServerConfig::load_without_env(&path, &LocalSyncFs).expect("should load");
+
+    // When saved, reloaded, and projected on the wire
+    config.save_to(&path).expect("should save");
+    let reloaded = ServerConfig::load_without_env(&path, &LocalSyncFs).expect("should reload");
+
+    // Then the section survives the round trip — the write must not drop it
+    // as unknown passthrough — and the wire carries it under the
+    // `progressive-disclosure` spelling with the camelCase inner keys
+    let disclosure = reloaded
+        .progressive_disclosure
+        .as_ref()
+        .expect("section survives the save/load cycle");
+    assert!(!disclosure.enabled);
+    assert_eq!(
+        disclosure.resident_servers,
+        vec!["jira".to_string(), "github".to_string()]
+    );
+    assert_eq!(
+        reloaded.to_mirri_config_wire()["progressive-disclosure"],
+        json!({ "enabled": false, "residentServers": ["jira", "github"] })
+    );
+    // And the doctor recognizes the section's own keys under either inner
+    // spelling — it must not report them as unknown (the `KNOWN_SECTION_KEYS`
+    // registration)
+    for text in [
+        "[progressive-disclosure]\nenabled = false\nresident_servers = [\"jira\"]\n",
+        "[progressive-disclosure]\nenabled = false\nresidentServers = [\"jira\"]\n",
+    ] {
+        let report = validate_config_str(text, "config.toml", &[]);
+        assert!(
+            !report.has_errors(),
+            "the section's keys must be recognized: {text} -> {:?}",
+            report.issues
+        );
+    }
+}
+
+#[test]
+fn should_report_a_misspelled_progressive_disclosure_key_when_doctor_runs() {
+    // Given a `[progressive-disclosure]` section whose inner key is misspelled
+    // (`resident_server`, the classic dropped-singular / wrong-plural slip)
+    let report = validate_config_str(
+        "[progressive-disclosure]\nenabled = true\nresident_server = [\"jira\"]\n",
+        "config.toml",
+        &[],
+    );
+
+    // Then the doctor reports the key instead of silently ignoring it — an
+    // unknown inner key never reaches the typed section, so a resident server
+    // listed under a typo would be quietly non-resident
+    assert!(
+        report.has_errors(),
+        "a misspelled inner key must be reported: {:?}",
+        report.issues
+    );
+    assert!(
+        report
+            .issues
+            .iter()
+            .any(|issue| issue.path.iter().any(|segment| segment == "resident_server")),
+        "the report names the misspelled key: {:?}",
+        report.issues
+    );
+}
+
+#[test]
+fn should_enable_the_progressive_disclosure_tier_when_the_section_is_absent() {
+    // Given a config file without a `[progressive-disclosure]` section
+    // When the effective tier is read
+    // Then disclosure is ON with no resident servers — the product default,
+    // and the same value an empty `[progressive-disclosure]` table yields
+    let absent = ServerConfig::from_toml("").expect("empty config loads");
+    let tier = absent.resolve_progressive_disclosure();
+    assert!(tier.enabled, "disclosure defaults to on");
+    assert!(tier.resident_servers.is_empty());
+    assert!(tier.mcp_unified_facade, "unified MCP façade defaults to on with disclosure");
+
+    let empty_table = ServerConfig::from_toml("[progressive-disclosure]\n").expect("loads");
+    let tier = empty_table.resolve_progressive_disclosure();
+    assert!(tier.enabled, "an empty section keeps the default on");
+    assert!(tier.resident_servers.is_empty());
+    assert!(tier.mcp_unified_facade);
+
+    // And the off switch is spellable
+    let off = ServerConfig::from_toml("[progressive-disclosure]\nenabled = false\n").unwrap();
+    assert!(!off.resolve_progressive_disclosure().enabled);
+}
+
+#[test]
+fn should_flow_the_progressive_disclosure_tier_into_the_session_scope_config() {
+    // Given a `[progressive-disclosure]` section in the file
+    let server = ServerConfig::from_toml(
+        "[progressive-disclosure]\nenabled = false\nresidentServers = [\"jira\"]\n",
+    )
+    .unwrap();
+
+    // When the session scope config is assembled from it
+    let scope = crate::session_scope_config_from(&server);
+
+    // Then the resolved tier rides the session
+    assert!(!scope.progressive_disclosure_config.enabled);
+    assert_eq!(
+        scope.progressive_disclosure_config.resident_servers,
+        vec!["jira".to_string()]
+    );
+    // And an absent section still resolves to the default (on, no residents)
+    let unset = crate::session_scope_config_from(&ServerConfig::from_toml("").unwrap());
+    assert!(unset.progressive_disclosure_config.enabled);
+    assert!(
+        unset
+            .progressive_disclosure_config
+            .resident_servers
+            .is_empty()
+    );
 }
 
 #[test]

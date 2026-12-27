@@ -33,7 +33,8 @@ pub mod turn_step;
 pub use events::{LiveEvent, LiveEventCallback};
 pub use retry::{ChatResult, chat_with_retry};
 pub(crate) use run_turn::resolve_step_llm;
-pub use run_turn::run_turn;
+pub use run_turn::{ToolsSnapshotLog, run_turn};
+pub use shared::ThinkBlock;
 pub use step_retry::{
     StepRetryConfig, StepRetryDecision, StepRetryService, StepRetrySnapshot, StepRetryState,
     is_retryable_error,
@@ -176,6 +177,13 @@ pub struct RunTurnConfig {
     /// `WaitingTool` around the tool batch). `None` (the default —
     /// standalone `run_turn` callers, tests) registers nothing.
     pub wait_registry: Option<std::sync::Arc<crate::turn_flow::WaitRegistry>>,
+    /// Whether this turn is the session's first — the turn flow counts the
+    /// turns it has run and sets this on the opening one only. Read by the
+    /// first-turn tool-choice gate (ADR-10-R3): a `TrailingSystem`
+    /// disclosure session forces one tool call here and never again, so
+    /// every later request keeps the cached prefix. The default `false`
+    /// means standalone callers (and tests) never force anything.
+    pub first_turn_of_session: bool,
 }
 
 impl RunTurnConfig {
@@ -190,6 +198,7 @@ impl RunTurnConfig {
             session_halted: None,
             cache_root_id: None,
             wait_registry: None,
+            first_turn_of_session: false,
         }
     }
 }

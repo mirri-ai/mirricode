@@ -10,6 +10,41 @@ pub enum Role {
     Tool,
 }
 
+/// A thinking block's replay credential — vendor-issued opaque data that
+/// must be sent back verbatim on the next request (thinking-replay ADR-002:
+/// the engine stores, model-checks, and forwards; it never interprets).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThinkCredentials {
+    /// The raw model name that produced the credential — the cross-model
+    /// isolation key (C.2): adapters drop the credential when it differs
+    /// from the model they serve.
+    pub source_model: String,
+    /// The credential payload in its vendor-native shape.
+    pub kind: ThinkCredentialKind,
+}
+
+/// The vendor-native credential shapes, one per wire contract
+/// (thinking-replay architecture §2.1). Externally tagged on the wire with
+/// camelCase variant names: `{"signature": "..."}`,
+/// `{"encryptedContent": "..."}`, `{"redactedData": "..."}`,
+/// `{"thoughtSignature": "..."}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all_fields = "camelCase")]
+#[serde(rename_all = "camelCase")]
+pub enum ThinkCredentialKind {
+    /// Anthropic / Kimi-Messages: the thinking block's `signature`.
+    Signature(String),
+    /// OpenAI Responses: the reasoning item's `encrypted_content`.
+    EncryptedContent(String),
+    /// Anthropic: a `redacted_thinking` block's `data` (the whole block is
+    /// the credential — its Think text is empty).
+    RedactedData(String),
+    /// Gemini: `thoughtSignature` (carried on the functionCall part on the
+    /// wire; internally rides the Think block, architecture ADR-003).
+    ThoughtSignature(String),
+}
+
 /// A content part within a message.
 ///
 /// These are the wire-level content-block shapes sent to and received from
@@ -21,7 +56,14 @@ pub enum ContentPart {
     #[serde(rename = "text")]
     Text { text: String },
     #[serde(rename = "think")]
-    Think { text: String },
+    Think {
+        text: String,
+        /// Vendor replay credential captured with this thinking block,
+        /// when the provider sent one (thinking-replay ADR-001: credentials
+        /// ride on the block so compaction/truncation keep them co-destined).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        credentials: Option<ThinkCredentials>,
+    },
     #[serde(rename = "image_url")]
     ImageUrl {
         image_url: ImageUrlData,
@@ -347,5 +389,79 @@ mod tests {
         );
         let back: ContentPart = serde_json::from_value(json).unwrap();
         assert_eq!(back, part);
+    }
+
+    #[test]
+    fn should_deserialize_a_think_part_without_credentials_as_none() {
+        // Given a legacy think part whose wire record predates credentials
+        let raw = serde_json::json!({ "type": "think", "text": "hmm" });
+
+        // When it deserializes
+        let part: ContentPart = serde_json::from_value(raw).expect("legacy think part parses");
+
+        // Then the text survives and the credential field defaults to None
+        match part {
+            ContentPart::Think { text, credentials } => {
+                assert_eq!(text, "hmm");
+                assert!(credentials.is_none());
+            }
+            other => panic!("expected Think, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn should_roundtrip_credentials_on_the_think_part_when_serialized() {
+        // Given a think part carrying a vendor signature credential
+        let part = ContentPart::Think {
+            text: "hmm".into(),
+            credentials: Some(ThinkCredentials {
+                source_model: "claude-sonnet-4-5".into(),
+                kind: ThinkCredentialKind::Signature("sig-abc".into()),
+            }),
+        };
+
+        // When it serializes and parses back
+        let wire = serde_json::to_value(&part).expect("serializes");
+        let back: ContentPart = serde_json::from_value(wire).expect("parses back");
+
+        // Then the part round-trips and the source model rides camelCase keys
+        assert_eq!(back, part);
+        let raw = serde_json::to_value(&part).unwrap();
+        assert!(raw["credentials"]["sourceModel"].is_string());
+    }
+
+    #[test]
+    fn should_spell_every_credential_kind_in_lower_camel_case_on_the_wire() {
+        // Given one credential of each vendor-native shape
+        let cases = [
+            (ThinkCredentialKind::Signature("s".into()), "signature"),
+            (
+                ThinkCredentialKind::EncryptedContent("e".into()),
+                "encryptedContent",
+            ),
+            (
+                ThinkCredentialKind::RedactedData("r".into()),
+                "redactedData",
+            ),
+            (
+                ThinkCredentialKind::ThoughtSignature("t".into()),
+                "thoughtSignature",
+            ),
+        ];
+
+        for (kind, wire_key) in cases {
+            // When it serialises and parses back
+            let wire = serde_json::to_value(&kind).expect("serializes");
+            let back: ThinkCredentialKind =
+                serde_json::from_value(wire.clone()).expect("parses back");
+
+            // Then the wire uses the documented camelCase tag and round-trips
+            // (architecture §2.1 — the spelling adapters read back)
+            assert!(
+                wire.get(wire_key).is_some(),
+                "expected the `{wire_key}` tag, got {wire}"
+            );
+            assert_eq!(back, kind);
+        }
     }
 }

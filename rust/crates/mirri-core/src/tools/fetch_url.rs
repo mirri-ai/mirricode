@@ -231,6 +231,7 @@ mod tests {
                     cancel: crate::cancel::CancelToken::new(),
                     progress: crate::tool::ToolProgressHandle::default(),
                     turn_origin: Default::default(),
+                    turn_scope: None,
                 };
                 execute(ctx).await
             }
@@ -437,6 +438,7 @@ mod tests {
                     cancel: crate::cancel::CancelToken::new(),
                     progress: crate::tool::ToolProgressHandle::default(),
                     turn_origin: Default::default(),
+                    turn_scope: None,
                 };
                 let result = execute(ctx).await;
                 assert!(!result.is_error, "exempted fetch must succeed");
@@ -499,6 +501,7 @@ mod tests {
                     cancel: crate::cancel::CancelToken::new(),
                     progress: crate::tool::ToolProgressHandle::default(),
                     turn_origin: Default::default(),
+                    turn_scope: None,
                 };
                 execute(ctx).await;
             }

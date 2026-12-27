@@ -63,7 +63,7 @@ describe('parseInlineReferences', () => {
   });
 
   it('should keep skill references with non-file targets as normal links', () => {
-    const text = `docs [${'$'}guide](https://example.com/skills) here`;
+    const text = 'docs [$guide](https://example.com/skills) here';
     const result = parseInlineReferences(text);
     expect(result.references).toEqual([]);
     expect(result.body).toBe(text);

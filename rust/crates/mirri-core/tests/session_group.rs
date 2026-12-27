@@ -35,7 +35,7 @@ use mirri_core::compaction::{
     FullCompaction, compaction_round, hook_additional_context_messages,
     wait_manual_compaction_settle,
 };
-use mirri_core::context::ContextMessage;
+use mirri_core::context::{ContextMessage, ProjectOptions};
 use mirri_core::context_memory::{
     ApplyOutcome, CompactionInput, ContextMemory, DEFAULT_MAX_DEFERRED_MESSAGES,
     DEFAULT_MAX_HISTORY_MESSAGES, LoopEvent,
@@ -2878,6 +2878,840 @@ async fn should_reject_manual_begin_while_an_auto_compaction_is_in_flight() {
 }
 
 // ---------------------------------------------------------------------------
+// Compaction boundary resets the disclosure load state (US6.3④)
+// ---------------------------------------------------------------------------
+
+/// A minimal MCP-shaped tool for the compaction-reset tests.
+struct ResetProbeMcpTool;
+
+impl mirri_core::tool::Tool for ResetProbeMcpTool {
+    fn name(&self) -> &str {
+        "mcp__srv__probe"
+    }
+
+    fn description(&self) -> &str {
+        "A probe tool registered as an MCP tool"
+    }
+
+    fn parameters(&self) -> &serde_json::Value {
+        use std::sync::OnceLock;
+        static SCHEMA: OnceLock<serde_json::Value> = OnceLock::new();
+        SCHEMA.get_or_init(|| serde_json::json!({ "type": "object", "properties": {} }))
+    }
+
+    fn resolve_execution(
+        &self,
+        _input: serde_json::Value,
+    ) -> EngineResult<mirri_core::tool::ToolExecution> {
+        Ok(mirri_core::tool::ToolExecution::Error(
+            mirri_core::tool::ToolErrorResult {
+                message: "the probe never executes".to_string(),
+            },
+        ))
+    }
+}
+
+/// The compaction fixture the other compaction tests use (ten alternating
+/// user/assistant pairs with large bodies) — enough material for a legal
+/// retention-tail cut and for the shrink check to pass.
+fn memory_with_compaction_pressure() -> ContextMemory {
+    make_memory_with_many_messages()
+}
+
+/// Drive the production auto-compaction boundary once: the hooks the turn
+/// loop builds per turn (`TurnFlowHooks`), wired to the same memory, the
+/// same orchestrator and — the part under test — the agent's registry.
+async fn drive_before_step(
+    flow: &TurnFlow,
+    memory: &Arc<Mutex<ContextMemory>>,
+    tools: &Arc<parking_lot::RwLock<ToolManager>>,
+    turn_registry: Option<&Arc<parking_lot::RwLock<ToolManager>>>,
+) {
+    let compaction = flow.compaction_handle();
+    let hooks = mirri_core::turn_flow::hooks::TurnFlowHooks::new(
+        mirri_core::turn_flow::hooks::TurnFlowHooksParts {
+            memory: Arc::clone(memory),
+            compaction: Arc::clone(&compaction),
+            steer_buffer: Arc::new(Mutex::new(mirri_core::turn_flow::SteerBuffer::new())),
+            deduper: Arc::new(Mutex::new(
+                mirri_core::turn_flow::ToolCallDeduplicator::new(),
+            )),
+            injection: Arc::new(mirri_core::turn_flow::InjectionManager::new()),
+            config: mirri_core::turn_flow::hooks::TurnFlowHooksConfig::default(),
+            llm: Arc::new(MockLlm::new(vec![MockResponse::end_turn("summary")])),
+            permission_manager: None,
+            goal_manager: None,
+            telemetry: None,
+            reverse_rpc_callback: None,
+            tool_result_truncator: None,
+            task_manager: None,
+            event_bus: None,
+            activity: Arc::new(mirri_core::turn_flow::ActivityTracker::new(compaction)),
+            wait_registry: None,
+            command_fence_roots: None,
+            tools: Some(mirri_core::turn_flow::ToolHandleSource::Handed(
+                Arc::downgrade(tools),
+            )),
+            // The hook is wired the way the flow wires it (the turn's own
+            // registry when the host declared one).
+            turn_registry: turn_registry.map(Arc::clone),
+        },
+    );
+    let result = mirri_core::hooks::LoopHooks::before_step(
+        &hooks,
+        mirri_core::hooks::BeforeStepContext {
+            turn_id: "turn-1".to_string(),
+            step: 1,
+            cancel: CancelToken::new(),
+        },
+    )
+    .await
+    .expect("before_step runs");
+    assert!(!result.block, "the compaction boundary does not block the step");
+}
+
+#[tokio::test]
+async fn should_reset_the_disclosure_load_state_when_an_auto_compaction_lands() {
+    // Given: disclosure is on, `probe` is loaded into the table, and the
+    // context is under compaction pressure
+    let (flow, memory, tools, turn_registry) = {
+        let mut flow = TurnFlow::new(TurnFlowConfig {
+            compaction_strategy: CompactionStrategy {
+                max_context_tokens: 10_000,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let memory = Arc::new(Mutex::new(memory_with_compaction_pressure()));
+        let tools = Arc::new(parking_lot::RwLock::new(ToolManager::new()));
+        {
+            let mut tm = tools.write();
+            tm.set_disclosure(true);
+            tm.register_mcp_tool("srv".to_string(), Arc::new(ResetProbeMcpTool));
+        }
+        // The production layering: the load this turn made lives in the TURN's
+        // registry, not the agent's. Clearing only the agent's would be a no-op
+        // here — which is exactly the bug this test now pins.
+        let turn_registry = Arc::new(parking_lot::RwLock::new(tools.read().clone()));
+        {
+            let mut tm = turn_registry.write();
+            tm.load_mcp_tool("mcp__srv__probe");
+            assert!(
+                tm.loop_tools().iter().any(|d| d.name == "mcp__srv__probe"),
+                "the loaded tool is a table member before the compaction"
+            );
+        }
+        flow.set_tools_resolver({
+            let weak = Arc::downgrade(&tools);
+            move || Some(weak.clone())
+        });
+        flow.set_turn_registry(Arc::clone(&turn_registry));
+        (flow, memory, tools, turn_registry)
+    };
+
+    // When: the turn loop's auto-compaction boundary runs (before_step:
+    // check, begin, take, await, apply)
+    drive_before_step(&flow, &memory, &tools, Some(&turn_registry)).await;
+
+    // Then: the load state is reset IN THE TURN VIEW — the model's still-open
+    // view must stop offering a tool whose justification the summary replaced
+    let tm = turn_registry.read();
+    assert!(
+        !tm.loop_tools().iter().any(|d| d.name == "mcp__srv__probe"),
+        "a post-compaction table must not keep a load the model can no longer justify"
+    );
+    assert_eq!(
+        tm.loadable_state("mcp__srv__probe"),
+        mirri_core::LoadableState::Unloaded,
+        "the model may search and load it again"
+    );
+}
+
+#[tokio::test]
+async fn should_keep_the_load_state_when_a_compaction_is_refused() {
+    // Given: the same loaded state, and a context under compaction pressure
+    // (so the round has something to summarize)
+    let (flow, memory, tools) = {
+        let mut flow = TurnFlow::new(TurnFlowConfig {
+            compaction_strategy: CompactionStrategy {
+                max_context_tokens: 20_000,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let memory = Arc::new(Mutex::new(memory_with_compaction_pressure()));
+        let tools = Arc::new(parking_lot::RwLock::new(ToolManager::new()));
+        {
+            let mut tm = tools.write();
+            tm.set_disclosure(true);
+            tm.register_mcp_tool("srv".to_string(), Arc::new(ResetProbeMcpTool));
+            tm.load_mcp_tool("mcp__srv__probe");
+        }
+        flow.set_tools_resolver({
+            let weak = Arc::downgrade(&tools);
+            move || Some(weak.clone())
+        });
+        (flow, memory, tools)
+    };
+    let compaction = flow.compaction_handle();
+    let round = {
+        let mut comp = compaction.lock().unwrap_or_else(|e| e.into_inner());
+        let mem = memory.lock().unwrap_or_else(|e| e.into_inner());
+        comp.begin(
+            CompactionSource::Auto,
+            CompactionBeginParams {
+                llm: Arc::new(MockLlm::new(vec![MockResponse::end_turn("summary")])),
+                cancel: CancelToken::new(),
+                custom_instruction: None,
+                max_output_size: None,
+                hook_additional_context: Vec::new(),
+            },
+            &mem,
+        )
+        .unwrap();
+        comp.take_active_task().expect("begin started a compaction")
+    };
+    let round = round.await.expect("no panic").expect("round succeeds");
+
+    // And: the memory shrank below the retention-tail budget while the round
+    // was in flight — the live re-cut then finds no legal tail to keep
+    {
+        let mut comp = compaction.lock().unwrap_or_else(|e| e.into_inner());
+        comp.set_max_context_tokens(2_000_000);
+    }
+    let applied = {
+        let mut comp = compaction.lock().unwrap_or_else(|e| e.into_inner());
+        let mut mem = memory.lock().unwrap_or_else(|e| e.into_inner());
+        comp.apply_compaction_result(&mut mem, round)
+    };
+    assert!(!applied.applied, "the round must be refused for this fixture");
+
+    // When: the boundary release runs for the refused round
+    flow.release_compaction_reset_if_applied(applied.applied);
+
+    // Then: nothing about the model's view changed, so nothing was reset
+    let tm = tools.read();
+    assert!(
+        tm.loop_tools().iter().any(|d| d.name == "mcp__srv__probe"),
+        "a refused compaction must leave the loaded table untouched"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Turn-scoped loading (Critical-1): select_tools must write the registry
+// the turn resolves against, not the agent-wide one.
+// ---------------------------------------------------------------------------
+
+/// An MCP tool that proves it actually ran: it reports itself, so a call
+/// that reached execution is distinguishable from one the turn refused.
+struct ServingProbeMcpTool;
+
+impl mirri_core::tool::Tool for ServingProbeMcpTool {
+    fn name(&self) -> &str {
+        "mcp__srv__serving_probe"
+    }
+
+    fn description(&self) -> &str {
+        "A probe tool that reports when it runs"
+    }
+
+    fn parameters(&self) -> &serde_json::Value {
+        use std::sync::OnceLock;
+        static SCHEMA: OnceLock<serde_json::Value> = OnceLock::new();
+        SCHEMA.get_or_init(|| serde_json::json!({ "type": "object", "properties": {} }))
+    }
+
+    fn resolve_execution(
+        &self,
+        _input: serde_json::Value,
+    ) -> EngineResult<mirri_core::tool::ToolExecution> {
+        Ok(mirri_core::tool::ToolExecution::Runnable {
+            plan: mirri_core::tool::ExecutionPlan {
+                accesses: Vec::new(),
+                display: mirri_core::tool::ToolInputDisplay::Generic {
+                    summary: mirri_core::session::approval_payload::NonEmptyString::new(
+                        "serving probe".to_string(),
+                    )
+                    .expect("non-empty"),
+                },
+                approval_rule: "mcp__srv__serving_probe".to_string(),
+                stop_batch_after_this: false,
+            },
+            execute: Box::new(|_ctx| {
+                Box::pin(
+                    async move { mirri_core::tool::ToolResult::success("serving probe ran") },
+                )
+            }),
+        })
+    }
+}
+
+/// A registry with every builtin registered and its own (sessionless)
+/// services — the agent-wide `ToolManager` a real session hands to its
+/// turn loop.
+fn registry_with_builtins() -> Arc<parking_lot::RwLock<ToolManager>> {
+    use mirri_core::tools::BuiltinToolServices;
+    use mirri_core::tools::register_builtin_tools;
+
+    let tools = Arc::new(parking_lot::RwLock::new(ToolManager::new()));
+    let services = BuiltinToolServices {
+        todo_list: Arc::new(mirri_core::todo::TodoList::new()),
+        tasks: Arc::new(mirri_core::task::TaskManager::new()),
+        goal: Arc::new(mirri_core::goal::GoalManager::new()),
+        plan: Arc::new(mirri_core::plan::PlanManager::new()),
+        cron: Arc::new(mirri_core::cron::CronManager::new()),
+        collaboration: Arc::new(mirri_collaboration::CollaborationManager::new()),
+        skill_catalog: Arc::new(mirri_core::skill::SkillCatalog::new()),
+        tool_select: Arc::new(std::sync::Mutex::new(
+            mirri_core::tool_select::ToolSelectService::new(),
+        )),
+        tool_manager: Arc::downgrade(&tools),
+        reverse_rpc_slot: None,
+        interaction_kernel: None,
+        subagent_host: None,
+        web_search_provider: None,
+        fetch_url_provider: None,
+        session_id: "test-session".to_string(),
+        agent_id: "agent-main".to_string(),
+        workspace_paths: None,
+        wire_recorder: mirri_core::scope::SessionWireLog::default(),
+        event_bus: None,
+        io: mirri_core::tools::ToolIo::default(),
+        background_gate: Arc::new(|| true),
+        subagent_timeout: None,
+        max_swarm_items: None,
+        env_allowlist: Vec::new(),
+        question_channel_wait: std::time::Duration::from_secs(300),
+        workspace_id: None,
+        scheduled_task_creator: None,
+        permission_manager: None,
+        command_fence_config: None,
+    };
+    register_builtin_tools(&mut tools.write(), &services);
+    tools
+}
+
+#[tokio::test]
+async fn should_serve_the_tool_select_tools_loaded_when_the_turn_asked_for_it() {
+    // Given: disclosure is on, an MCP server offers `serving_probe`, and the
+    // model's FIRST step of one turn loads it through select_tools
+    let tools = registry_with_builtins();
+    {
+        let mut tm = tools.write();
+        tm.enable_all_registered();
+        tm.set_disclosure(true);
+        tm.register_mcp_tool("srv".to_string(), Arc::new(ServingProbeMcpTool));
+        assert!(
+            !tm.loop_tools()
+                .iter()
+                .any(|d| d.name == "mcp__srv__serving_probe"),
+            "the probe starts outside the table"
+        );
+    }
+    let mut flow = TurnFlow::new(TurnFlowConfig::default());
+    flow.set_tools_resolver({
+        let weak = Arc::downgrade(&tools);
+        move || Some(weak.clone())
+    });
+    // The host's shape (mirri-embedded `message_handlers`): the turn runs
+    // on the shared registry handle and declares it to the flow.
+    // The host shape: the turn's registry is a strong handle the driver
+    // owns for the whole turn (mirri-embedded `message_handlers`).
+    flow.set_turn_registry(Arc::clone(&tools));
+    let llm = Arc::new(MockLlm::new(vec![
+        // Step 1: the model asks for the tool by name.
+        MockResponse {
+            text: String::new(),
+            tool_calls: vec![LlmToolCall {
+                id: "call-load".to_string(),
+                name: "select_tools".to_string(),
+                args: serde_json::json!({ "names": ["mcp__srv__serving_probe"] }),
+            }],
+            stop_reason: "tool_calls".to_string(),
+            usage: LlmUsage::default(),
+            error: None,
+            chat_error: None,
+        },
+        // Step 2: the model calls the tool it just loaded.
+        MockResponse {
+            text: String::new(),
+            tool_calls: vec![LlmToolCall {
+                id: "call-serve".to_string(),
+                name: "mcp__srv__serving_probe".to_string(),
+                args: serde_json::json!({}),
+            }],
+            stop_reason: "tool_calls".to_string(),
+            usage: LlmUsage::default(),
+            error: None,
+            chat_error: None,
+        },
+        MockResponse::end_turn("done"),
+    ]));
+    let memory = Arc::new(Mutex::new(ContextMemory::new()));
+    // The turn's own registry handle: the turn holds it for its whole
+    // duration, so it must NOT be a read guard — `select_tools` writes
+    // this registry from inside the turn.
+    let turn_tools = tools.read().clone();
+
+    // When: the turn runs
+    let turn = flow
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+            prompt: vec![ContentPart::Text {
+                text: "load the probe and use it".to_string(),
+            }],
+            origin: PromptOrigin::User,
+            memory: Arc::clone(&memory),
+            tools: &turn_tools,
+            llm_resolver: Arc::new(FixedLlmResolver::new(llm)),
+            cancel: &CancelToken::new(),
+            validators: &mut mirri_core::tool_registry::ValidatorCache::new(),
+            live_callback: None,
+            with_skills: None,
+        })
+        .await
+        .expect("the turn should succeed");
+
+    // Then: the loaded tool actually RAN in the same turn — the load landed
+    // in the registry this turn resolves against, so the step-2 call is
+    // served instead of being refused with "load it first" (the loop the
+    // agent-wide write produced).
+    let tool_rows: Vec<String> = {
+        let mem = memory.lock().unwrap_or_else(|e| e.into_inner());
+        mem.history()
+            .iter()
+            .filter(|row| row.message.role == mirri_core::message::Role::Tool)
+            .flat_map(|row| {
+                row.message.content.iter().filter_map(|part| match part {
+                    ContentPart::Text { text } => Some(text.clone()),
+                    _ => None,
+                })
+            })
+            .collect()
+    };
+    assert!(
+        tool_rows
+            .iter()
+            .any(|text| text.contains("serving probe ran")),
+        "the tool loaded earlier in the turn must be callable in the same turn; tool results were {tool_rows:?} (stop_reason {:?})",
+        turn.stop_reason
+    );
+    assert!(
+        !tool_rows
+            .iter()
+            .any(|text| text.contains("is available but not loaded")),
+        "no step may be told to load a tool this turn already loaded: {tool_rows:?}"
+    );
+}
+
+#[tokio::test]
+async fn should_skip_the_write_back_when_a_compaction_landed_after_the_snapshot() {
+    // Given: an agent registry with the probe loaded, and a turn that starts
+    // on a snapshot of it (the guard captured HERE — the real order: the host
+    // snapshots and the turn begins, the compaction settles later)
+    let tools = Arc::new(parking_lot::RwLock::new(ToolManager::new()));
+    let turn_registry = {
+        let mut tm = tools.write();
+        tm.set_disclosure(true);
+        tm.register_mcp_tool("srv".to_string(), Arc::new(ResetProbeMcpTool));
+        tm.load_mcp_tool("mcp__srv__probe");
+        Arc::new(parking_lot::RwLock::new(tm.clone()))
+    };
+    let mut flow = TurnFlow::new(TurnFlowConfig::default());
+    flow.set_tools_resolver({
+        let weak = Arc::downgrade(&tools);
+        move || Some(weak.clone())
+    });
+    flow.set_turn_registry(Arc::clone(&turn_registry));
+    let writeback = flow.load_writeback_on_return();
+
+    // When: a manual compaction lands during the turn (clears the live
+    // registry) and the turn, on its now-stale baseline, loads the probe
+    tools.write().reset_disclosure_loads();
+    turn_registry.write().load_mcp_tool("mcp__srv__probe");
+
+    // And: the turn ends
+    drop(writeback);
+
+    // Then: nothing is replayed — the compaction's verdict stands
+    assert!(
+        !tools.read().mcp_tool_is_loaded("mcp__srv__probe"),
+        "a turn whose baseline a compaction invalidated must not resurrect its load"
+    );
+}
+
+#[tokio::test]
+async fn should_ignore_names_the_agent_registry_does_not_hold_when_replaying() {
+    // Given: an agent registry that never saw the turn's server
+    let tools = Arc::new(parking_lot::RwLock::new(ToolManager::new()));
+    tools.write().set_disclosure(true);
+    let mut flow = TurnFlow::new(TurnFlowConfig::default());
+    flow.set_tools_resolver({
+        let weak = Arc::downgrade(&tools);
+        move || Some(weak.clone())
+    });
+    let turn_registry = Arc::new(parking_lot::RwLock::new({
+        let mut tm = ToolManager::new();
+        tm.set_disclosure(true);
+        tm.register_mcp_tool("gone".to_string(), Arc::new(ResetProbeMcpTool));
+        tm.load_mcp_tool("mcp__gone__probe");
+        tm
+    }));
+    flow.set_turn_registry(Arc::clone(&turn_registry));
+
+    // When: the turn ends and its journal is replayed
+    drop(flow.load_writeback_on_return());
+
+    // Then: the unavailable name is skipped, not journaled — a long session
+    // must not accumulate loads for servers it no longer has
+    assert!(
+        tools.read().disclosure_load_journal().is_empty(),
+        "a replay must not journal a name the registry cannot serve"
+    );
+}
+
+#[tokio::test]
+async fn should_clear_the_turn_view_when_auto_compaction_lands_mid_turn() {
+    // Given: a flow under compaction pressure, disclosure on, the probe loaded
+    // IN THE TURN VIEW, and a model whose next step calls that probe
+    let mut flow = TurnFlow::new(TurnFlowConfig {
+        compaction_strategy: CompactionStrategy {
+            max_context_tokens: 10_000,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let tools = Arc::new(parking_lot::RwLock::new(ToolManager::new()));
+    {
+        let mut tm = tools.write();
+        tm.set_disclosure(true);
+        tm.register_mcp_tool("srv".to_string(), Arc::new(ResetProbeMcpTool));
+        // An EARLIER turn's load lives on the agent registry; the one below
+        // lives on this turn's view. Both halves must be cleared, so both are
+        // seeded — otherwise the agent-side assertion passes vacuously.
+        tm.load_mcp_tool("mcp__srv__probe");
+    }
+    let turn_registry = Arc::new(parking_lot::RwLock::new(tools.read().clone()));
+    {
+        let mut tm = turn_registry.write();
+        tm.load_mcp_tool("mcp__srv__probe");
+    }
+    flow.set_tools_resolver({
+        let weak = Arc::downgrade(&tools);
+        move || Some(weak.clone())
+    });
+    flow.set_turn_registry(Arc::clone(&turn_registry));
+    let memory = Arc::new(Mutex::new(memory_with_compaction_pressure()));
+
+    // When: the turn loop's auto-compaction boundary lands, then the turn's
+    // later step calls the tool the pre-compaction conversation justified
+    drive_before_step(&flow, &memory, &tools, Some(&turn_registry)).await;
+    let applied = turn_registry.read().mcp_tool_is_loaded("mcp__srv__probe");
+
+    // Then: the turn's own view lost the load — the model cannot keep calling
+    // a tool whose reason to be there the summary replaced
+    assert!(
+        !applied,
+        "a mid-turn compaction must clear the TURN view's loads, not only the agent's"
+    );
+    assert_eq!(
+        turn_registry.read().off_table_reason("mcp__srv__probe"),
+        Some(mirri_core::OffTableReason::NotLoaded),
+        "the next step gets the load-it-again branch"
+    );
+    // And: the agent registry agrees, so the NEXT turn opens unloaded too
+    assert!(
+        !tools.read().mcp_tool_is_loaded("mcp__srv__probe"),
+        "the agent registry must not keep a load the compaction invalidated"
+    );
+}
+
+#[tokio::test]
+async fn should_keep_the_load_across_turns_when_the_first_turn_loaded_it() {
+    // Given: disclosure on, a probe outside the table, and a model whose first
+    // turn loads it and calls it
+    let tools = registry_with_builtins();
+    {
+        let mut tm = tools.write();
+        tm.enable_all_registered();
+        tm.set_disclosure(true);
+        tm.register_mcp_tool("srv".to_string(), Arc::new(ServingProbeMcpTool));
+    }
+    let mut flow = TurnFlow::new(TurnFlowConfig::default());
+    flow.set_tools_resolver({
+        let weak = Arc::downgrade(&tools);
+        move || Some(weak.clone())
+    });
+    // The host shape (mirri-embedded `message_handlers`): each turn gets its
+    // OWN registry object, built from the agent's snapshot and dropped when the
+    // turn ends. A load lands there, so only a turn-boundary write-back can
+    // carry it to the next turn — exactly the production layering.
+    let turn_registry = Arc::new(parking_lot::RwLock::new(tools.read().clone()));
+    flow.set_turn_registry(Arc::clone(&turn_registry));
+    let turn_tools = turn_registry.read().clone();
+    let memory = Arc::new(Mutex::new(ContextMemory::new()));
+    let first = Arc::new(MockLlm::new(vec![
+        MockResponse {
+            text: String::new(),
+            tool_calls: vec![LlmToolCall {
+                id: "call-load".to_string(),
+                name: "select_tools".to_string(),
+                args: serde_json::json!({ "names": ["mcp__srv__serving_probe"] }),
+            }],
+            stop_reason: "tool_calls".to_string(),
+            usage: LlmUsage::default(),
+            error: None,
+            chat_error: None,
+        },
+        MockResponse::end_turn("loaded"),
+    ]));
+    flow.run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text {
+            text: "load the probe".to_string(),
+        }],
+        origin: PromptOrigin::User,
+        memory: Arc::clone(&memory),
+        tools: &turn_tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(first)),
+        cancel: &CancelToken::new(),
+        validators: &mut mirri_core::tool_registry::ValidatorCache::new(),
+        live_callback: None,
+        with_skills: None,
+    })
+    .await
+    .expect("the first turn should succeed");
+
+    // When: a second turn runs on a FRESH snapshot of the agent's registry and
+    // calls the probe without loading it again
+    drop(turn_registry);
+    let turn_registry = Arc::new(parking_lot::RwLock::new(tools.read().clone()));
+    flow.set_turn_registry(Arc::clone(&turn_registry));
+    let turn_tools = turn_registry.read().clone();
+    let second = Arc::new(MockLlm::new(vec![
+        MockResponse {
+            text: String::new(),
+            tool_calls: vec![LlmToolCall {
+                id: "call-serve".to_string(),
+                name: "mcp__srv__serving_probe".to_string(),
+                args: serde_json::json!({}),
+            }],
+            stop_reason: "tool_calls".to_string(),
+            usage: LlmUsage::default(),
+            error: None,
+            chat_error: None,
+        },
+        MockResponse::end_turn("done"),
+    ]));
+    flow.run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text {
+            text: "use the probe".to_string(),
+        }],
+        origin: PromptOrigin::User,
+        memory: Arc::clone(&memory),
+        tools: &turn_tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(second)),
+        cancel: &CancelToken::new(),
+        validators: &mut mirri_core::tool_registry::ValidatorCache::new(),
+        live_callback: None,
+        with_skills: None,
+    })
+    .await
+    .expect("the second turn should succeed");
+
+    // Then: the load survived the turn boundary — a load is session state,
+    // reset only by restart or the compaction boundary
+    let tool_rows: Vec<String> = {
+        let mem = memory.lock().unwrap_or_else(|e| e.into_inner());
+        mem.history()
+            .iter()
+            .filter(|row| row.message.role == mirri_core::message::Role::Tool)
+            .flat_map(|row| {
+                row.message.content.iter().filter_map(|part| match part {
+                    ContentPart::Text { text } => Some(text.clone()),
+                    _ => None,
+                })
+            })
+            .collect()
+    };
+    assert!(
+        tool_rows.iter().any(|t| t.contains("serving probe ran")),
+        "the load must survive into the next turn; tool results were {tool_rows:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// First-turn tool choice (ADR-10-R3)
+// ---------------------------------------------------------------------------
+
+/// A model on the Kimi transport line: it delegates everything to the
+/// scripted `MockLlm` but self-reports the trailing-system injection style
+/// and records the tool choice of every request — the two inputs the
+/// first-turn gate's consumer needs.
+struct TrailingChoiceLlm {
+    inner: Arc<MockLlm>,
+    choices: Arc<Mutex<Vec<Option<mirri_core::ToolChoice>>>>,
+}
+
+impl TrailingChoiceLlm {
+    fn new(inner: Arc<MockLlm>) -> Self {
+        Self {
+            inner,
+            choices: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn choices(&self) -> Vec<Option<mirri_core::ToolChoice>> {
+        self.choices.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+impl Llm for TrailingChoiceLlm {
+    fn system_prompt(&self) -> &str {
+        self.inner.system_prompt()
+    }
+    fn model_name(&self) -> &str {
+        self.inner.model_name()
+    }
+    fn capability(&self) -> &ModelCapability {
+        self.inner.capability()
+    }
+    fn chat_injection_style(&self) -> mirri_core::ChatInjectionStyle {
+        mirri_core::ChatInjectionStyle::TrailingSystem
+    }
+    fn chat(&self, params: LlmChatParams) -> EngineResult<LlmEventStream> {
+        self.choices
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(params.tool_choice);
+        self.inner.chat(params)
+    }
+}
+
+#[tokio::test]
+async fn should_force_one_tool_call_on_the_first_turn_only_when_the_transport_is_trailing() {
+    // Given: disclosure on with one loadable MCP tool, and a TrailingSystem
+    // model serving two consecutive turns of the same flow
+    let tools = registry_with_builtins();
+    {
+        let mut tm = tools.write();
+        tm.enable_all_registered();
+        tm.set_disclosure(true);
+        tm.register_mcp_tool("srv".to_string(), Arc::new(ServingProbeMcpTool));
+    }
+    let mut flow = TurnFlow::new(TurnFlowConfig::default());
+    flow.set_tools_resolver({
+        let weak = Arc::downgrade(&tools);
+        move || Some(weak.clone())
+    });
+    let memory = Arc::new(Mutex::new(ContextMemory::new()));
+    let turn_tools = tools.read().clone();
+
+    let first_inner = Arc::new(MockLlm::new(vec![MockResponse::end_turn("first")]));
+    let first = Arc::new(TrailingChoiceLlm::new(Arc::clone(&first_inner)));
+    let first_llm: Arc<dyn Llm> = Arc::clone(&first) as Arc<dyn Llm>;
+    flow.run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text {
+            text: "first turn".to_string(),
+        }],
+        origin: PromptOrigin::User,
+        memory: Arc::clone(&memory),
+        tools: &turn_tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::clone(&first_llm))),
+        cancel: &CancelToken::new(),
+        validators: &mut mirri_core::tool_registry::ValidatorCache::new(),
+        live_callback: None,
+        with_skills: None,
+    })
+    .await
+    .expect("the first turn should succeed");
+
+    let second_inner = Arc::new(MockLlm::new(vec![MockResponse::end_turn("second")]));
+    let second = Arc::new(TrailingChoiceLlm::new(Arc::clone(&second_inner)));
+    let second_llm: Arc<dyn Llm> = Arc::clone(&second) as Arc<dyn Llm>;
+
+    // When: a second turn runs on the same flow
+    flow.run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text {
+            text: "second turn".to_string(),
+        }],
+        origin: PromptOrigin::User,
+        memory: Arc::clone(&memory),
+        tools: &turn_tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::clone(&second_llm))),
+        cancel: &CancelToken::new(),
+        validators: &mut mirri_core::tool_registry::ValidatorCache::new(),
+        live_callback: None,
+        with_skills: None,
+    })
+    .await
+    .expect("the second turn should succeed");
+
+    // Then: the session's opening request forced one tool call so the model
+    // retrieves the directory, and the later turn did not — its request keeps
+    // the cached prefix
+    assert_eq!(
+        first.choices(),
+        vec![Some(mirri_core::ToolChoice::Required)],
+        "the first turn's opening request must force a tool call"
+    );
+    assert_eq!(
+        second.choices(),
+        vec![None],
+        "a later turn must leave the provider default in place"
+    );
+}
+
+#[tokio::test]
+async fn should_not_force_a_tool_call_when_only_resident_servers_are_configured() {
+    // Given: disclosure on with an MCP server declared resident — every one of
+    // its tools is a table member from registration, so nothing is loadable
+    // and the registry pins no `select_tools` entry point
+    let tools = registry_with_builtins();
+    {
+        let mut tm = tools.write();
+        tm.enable_all_registered();
+        tm.set_disclosure(true);
+        tm.register_mcp_tool("srv".to_string(), Arc::new(ServingProbeMcpTool));
+        tm.set_resident_servers(vec!["srv".to_string()]);
+    }
+    let mut flow = TurnFlow::new(TurnFlowConfig::default());
+    flow.set_tools_resolver({
+        let weak = Arc::downgrade(&tools);
+        move || Some(weak.clone())
+    });
+    let memory = Arc::new(Mutex::new(ContextMemory::new()));
+    let turn_tools = tools.read().clone();
+
+    let inner = Arc::new(MockLlm::new(vec![MockResponse::end_turn("resident")]));
+    let llm = Arc::new(TrailingChoiceLlm::new(Arc::clone(&inner)));
+    let llm_handle: Arc<dyn Llm> = Arc::clone(&llm) as Arc<dyn Llm>;
+
+    // When: the session's first turn runs
+    flow.run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+        prompt: vec![ContentPart::Text {
+            text: "first turn".to_string(),
+        }],
+        origin: PromptOrigin::User,
+        memory: Arc::clone(&memory),
+        tools: &turn_tools,
+        llm_resolver: Arc::new(FixedLlmResolver::new(Arc::clone(&llm_handle))),
+        cancel: &CancelToken::new(),
+        validators: &mut mirri_core::tool_registry::ValidatorCache::new(),
+        live_callback: None,
+        with_skills: None,
+    })
+    .await
+    .expect("the first turn should succeed");
+
+    // Then: nothing is forced — the model already sees every tool, so a
+    // required call could only be faked against a resident/core tool
+    assert_eq!(
+        llm.choices(),
+        vec![None],
+        "a resident-only session has nothing to retrieve and must not be forced"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Prune-first compaction check (P8a-2 修剪优先于摘要)
 // ---------------------------------------------------------------------------
 
@@ -3667,8 +4501,11 @@ async fn should_cancel_the_round_when_history_diverges_during_the_summarizer_cal
 // ---------------------------------------------------------------------------
 
 /// Assert two memories agree message for message (US5.4): every history
-/// entry's role, text, origin, tool_call_id, tool_calls count, and the
-/// tool-result flag fields (`is_error`, `note`) match.
+/// entry's role, text, origin, tool_call_id, tool_calls count, the
+/// tool-result flag fields (`is_error`, `note`), and the content parts
+/// verbatim — including each thinking block's replay credentials, which
+/// ride on the part and must survive the fold unchanged or be dropped with
+/// it (thinking-replay ADR-001 / B.4).
 fn assert_histories_match(live: &ContextMemory, replayed: &ContextMemory) {
     let l = live.history();
     let r = replayed.history();
@@ -3695,6 +4532,14 @@ fn assert_histories_match(live: &ContextMemory, replayed: &ContextMemory) {
         // on the ContextMessage, outside the message JSON compared above.
         assert_eq!(a.is_error, b.is_error, "is_error @ {i}");
         assert_eq!(a.note, b.note, "note @ {i}");
+        // Thinking-replay: the content parts compared verbatim, so a
+        // credential the fold loses (or invents) on a surviving Think block
+        // fails here — the replay must keep a retained credential byte for
+        // byte (B.4).
+        assert_eq!(
+            a.message.content, b.message.content,
+            "content parts (incl. think credentials) @ {i}"
+        );
     }
 }
 
@@ -3869,6 +4714,210 @@ async fn should_replay_to_the_same_memory_when_compaction_applied_and_resumed() 
 
     // Then the replayed memory is the live post-compaction memory,
     // message for message (US5.4).
+    assert_histories_match(&mem, &replayed);
+}
+
+#[tokio::test]
+async fn should_drop_credentials_with_the_think_block_when_compaction_replaces_it_with_a_summary() {
+    // Given live turns, each carrying three thinking blocks with replay
+    // credentials — a signed thought, an encrypted reasoning payload, and a
+    // redacted (credential-only) block — with the last turn inside the
+    // retention tail and the two before it in the head compaction replaces
+    let credentialed = |kind| mirri_core::message::ThinkCredentials {
+        source_model: "claude-sonnet-4-5".to_string(),
+        kind,
+    };
+    let mut mem = ContextMemory::new();
+    let mut ops: Vec<WireOp> = Vec::new();
+    for turn in 0..3 {
+        record_message(&mut mem, &mut ops, user_msg(&format!("question {turn}")));
+
+        let step = format!("s{turn}");
+        let valid_call = format!("call-valid-{turn}");
+        record_loop_event(
+            &mut mem,
+            &mut ops,
+            LoopEvent::StepBegin {
+                step_id: step.clone(),
+                entry_seq: None,
+            },
+        );
+        for (text, credential) in [
+            (
+                format!("signed thought {turn}"),
+                mirri_core::message::ThinkCredentialKind::Signature(format!("sig-{turn}")),
+            ),
+            (
+                format!("encrypted turn {turn}"),
+                mirri_core::message::ThinkCredentialKind::EncryptedContent(format!("enc-{turn}")),
+            ),
+            (
+                String::new(),
+                mirri_core::message::ThinkCredentialKind::RedactedData(format!(
+                    "redacted-{turn}"
+                )),
+            ),
+        ] {
+            record_loop_event(
+                &mut mem,
+                &mut ops,
+                LoopEvent::ThinkPart {
+                    step_id: step.clone(),
+                    text,
+                    credentials: Some(credentialed(credential)),
+                },
+            );
+        }
+        record_loop_event(
+            &mut mem,
+            &mut ops,
+            LoopEvent::ContentPart {
+                step_id: step.clone(),
+                text: format!("answer {turn} ").repeat(300),
+            },
+        );
+        record_loop_event(
+            &mut mem,
+            &mut ops,
+            LoopEvent::ToolCall {
+                step_id: step.clone(),
+                tool_call_id: valid_call.clone(),
+                tool_name: "read".to_string(),
+                args: serde_json::json!({"path": "/tmp/f"}),
+            },
+        );
+        record_loop_event(
+            &mut mem,
+            &mut ops,
+            LoopEvent::ToolResult {
+                tool_call_id: valid_call,
+                output: ToolOutput::Text(format!("result {turn}")),
+                is_error: false,
+                note: None,
+                entry_seq: None,
+            },
+        );
+        record_loop_event(
+            &mut mem,
+            &mut ops,
+            LoopEvent::StepEnd {
+                step_id: step.clone(),
+                input_tokens: 2_000,
+                output_tokens: 100,
+                cache_read_tokens: 0,
+                cache_creation_tokens: 0,
+            },
+        );
+    }
+    // And the projection the round sends carries every turn's credentials —
+    // the summarizer input is not where a credential may be lost
+    let projected_signatures: Vec<_> = mem
+        .project(&ProjectOptions::normal())
+        .unwrap()
+        .iter()
+        .flat_map(|msg| msg.content.iter())
+        .filter_map(|part| match part {
+            ContentPart::Think { credentials, .. } => credentials.clone(),
+            _ => None,
+        })
+        .map(|cred| cred.kind)
+        .collect();
+    for turn in 0..3 {
+        assert!(
+            projected_signatures.contains(&mirri_core::message::ThinkCredentialKind::Signature(
+                format!("sig-{turn}")
+            )),
+            "the projection must keep turn {turn}'s signed credential, got: {projected_signatures:?}"
+        );
+    }
+
+    // When compaction replaces the head with a summary
+    let llm: Arc<dyn Llm> = Arc::new(MockLlm::new(vec![MockResponse::end_turn(
+        "OLD SEGMENT SUMMARY",
+    )]));
+    let mut fc = FullCompaction::new(CompactionStrategy {
+        max_context_tokens: 3_200,
+        ..Default::default()
+    });
+    fc.begin(CompactionSource::Auto, sample_begin_params(llm), &mem)
+        .unwrap();
+    let result = fc.block(&mut mem, &CancelToken::new()).await.unwrap();
+    assert!(result.applied, "compaction must apply for the round-trip");
+
+    // Then the live memory is [head users][summary][retention tail] with the
+    // last turn in the tail, and the tail keeps its credential verbatim —
+    // pinned first so a zero-credential summary below is attributable to the
+    // drop, not to a fixture that lost the credential earlier
+    let live = mem.history();
+    assert_eq!(live[0].message.text_content(), "question 0");
+    assert_eq!(live[1].message.text_content(), "question 1");
+    assert_eq!(live[2].origin, Some(PromptOrigin::CompactionSummary));
+    assert_eq!(live[3].message.text_content(), "question 2");
+    let tail_credentials: Vec<_> = live[3..]
+        .iter()
+        .flat_map(|msg| msg.message.content.iter())
+        .filter_map(|part| match part {
+            ContentPart::Think { credentials, .. } => credentials.clone(),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        tail_credentials.iter().any(|cred| cred.kind
+            == mirri_core::message::ThinkCredentialKind::Signature("sig-2".into())),
+        "the retained tail must keep its credential verbatim, got: {tail_credentials:?}"
+    );
+    // And the summary carries no credential on any part — neither on the live
+    // message nor on its wire form, the only shape a resume fold or an export
+    // can read
+    assert!(
+        live[2]
+            .message
+            .content
+            .iter()
+            .all(|part| !matches!(part, ContentPart::Think { .. })),
+        "the summary message must be a single text part, got: {:?}",
+        live[2].message.content
+    );
+    let summary_wire = serde_json::to_value(&live[2]).unwrap();
+    assert!(
+        summary_wire
+            .get("content")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|parts| parts
+                .iter()
+                .all(|part| part.get("credentials").is_none())),
+        "the summary's wire form must carry no credentials key, got: {summary_wire}"
+    );
+    // And no credential outlives its Think block: the compacted head's three
+    // credentials are gone, leaving exactly the tail's
+    let surviving_credentials: Vec<_> = live
+        .iter()
+        .flat_map(|m| m.message.content.iter())
+        .filter_map(|part| match part {
+            ContentPart::Think { credentials, .. } => credentials.clone(),
+            _ => None,
+        })
+        .map(|cred| cred.kind)
+        .collect();
+    assert_eq!(
+        surviving_credentials,
+        [
+            mirri_core::message::ThinkCredentialKind::Signature("sig-2".into()),
+            mirri_core::message::ThinkCredentialKind::EncryptedContent("enc-2".into()),
+            mirri_core::message::ThinkCredentialKind::RedactedData("redacted-2".into()),
+        ],
+        "only the retained tail's credentials may survive compaction"
+    );
+
+    // And the apply recorded exactly as the live write points do
+    record_apply_ops(&mut ops, &result, mem.history().len());
+
+    // When the ops are folded and the memory reconstructed
+    let replayed = replay_memory(&ops);
+
+    // Then the replayed memory is the live post-compaction memory, credentials
+    // included — a retained Think block keeps its credential and the summary
+    // gains none (B.4/B.5)
     assert_histories_match(&mem, &replayed);
 }
 
@@ -4830,6 +5879,7 @@ fn should_consume_entry_seq_when_vacuous_step_pushes_then_removes() {
         LoopEvent::ThinkPart {
             step_id: "s1".to_string(),
             text: "  ".to_string(),
+            credentials: None,
         },
         LoopEvent::StepEnd {
             step_id: "s1".to_string(),
@@ -6743,6 +7793,7 @@ async fn should_preserve_status_when_agent_status_updated_event_roundtripped() {
         current_turn: tokens.clone(),
         total: tokens,
         first_call: None,
+        tool_context_bytes: None,
     };
     let event = SessionEvent::AgentStatusUpdated {
         agent_id: "main".to_string(),
@@ -9430,6 +10481,7 @@ fn test_usage_status() -> mirri_core::UsageStatus {
         current_turn: tokens.clone(),
         total: tokens,
         first_call: None,
+        tool_context_bytes: None,
     }
 }
 
@@ -14313,6 +15365,333 @@ fn make_tool_manager_with_echo() -> ToolManager {
 }
 
 // ---------------------------------------------------------------------------
+// `llm.tools_snapshot` (US6.6 第 2 条: the tool-context usage measurement)
+// ---------------------------------------------------------------------------
+
+/// Collects every op the flow records, in order — the `llm.tools_snapshot`
+/// assertions read the wire journal's view of the turn.
+struct SnapshotRecorder(Arc<Mutex<Vec<WireOp>>>);
+
+impl mirri_core::WireOpRecorder for SnapshotRecorder {
+    fn record_op<'a>(
+        &'a self,
+        op: WireOp,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        let sink = Arc::clone(&self.0);
+        Box::pin(async move {
+            sink.lock().unwrap_or_else(|e| e.into_inner()).push(op);
+        })
+    }
+}
+
+/// The `(hash, tools)` payloads of every snapshot the recorder saw.
+fn recorded_snapshots(ops: &[WireOp]) -> Vec<(String, Value)> {
+    ops.iter()
+        .filter_map(|op| match op {
+            WireOp::LlmToolsSnapshot { hash, tools } => Some((hash.clone(), tools.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The tool names a snapshot payload lists, in table order.
+fn snapshot_names(tools: &Value) -> Vec<String> {
+    tools
+        .as_array()
+        .expect("the snapshot's tools field is a JSON array")
+        .iter()
+        .map(|tool| {
+            tool["name"]
+                .as_str()
+                .expect("every row names its tool")
+                .to_string()
+        })
+        .collect()
+}
+
+/// The registry a turn opened with: one builtin, and a deferred MCP tool the
+/// model has not loaded — the fallback-tier view `loop_tools()` serves.
+fn registry_with_deferred_mcp_tool() -> ToolManager {
+    let mut tm = ToolManager::new();
+    tm.set_disclosure(true);
+    tm.register_builtin(Arc::new(EchoTool));
+    tm.register_mcp_tool(
+        "jira".to_string(),
+        Arc::new(mirri_core::tool::RpcTool::new(
+            "mcp__jira__lookup",
+            "Looks a jira issue up",
+            serde_json::json!({
+                "type": "object",
+                "properties": { "key": { "type": "string" } },
+                "required": ["key"]
+            }),
+            mirri_core::reverse_rpc::ReverseRpcSlot::new(std::sync::RwLock::new(None)),
+        )),
+    );
+    tm.enable_all_registered();
+    tm
+}
+
+/// The capability the scripted mock declares: text only. A second step under
+/// a different capability is what a mid-turn model switch looks like to the
+/// step's table projection.
+static TEXT_ONLY: mirri_core::ModelCapability = mirri_core::ModelCapability {
+    image_in: false,
+    video_in: false,
+    audio_in: false,
+    dynamically_loaded_tools: false,
+};
+static WITH_IMAGE: mirri_core::ModelCapability = mirri_core::ModelCapability {
+    image_in: true,
+    video_in: false,
+    audio_in: false,
+    dynamically_loaded_tools: false,
+};
+
+/// A scripted model under a declared capability — what the step's table is
+/// projected for (a mid-turn model switch changes it between steps).
+struct CappedLlm<'a> {
+    inner: &'a dyn Llm,
+    capability: &'static mirri_core::ModelCapability,
+}
+
+impl Llm for CappedLlm<'_> {
+    fn system_prompt(&self) -> &str {
+        self.inner.system_prompt()
+    }
+    fn model_name(&self) -> &str {
+        self.inner.model_name()
+    }
+    fn capability(&self) -> &mirri_core::ModelCapability {
+        self.capability
+    }
+    fn chat(&self, params: LlmChatParams) -> EngineResult<LlmEventStream> {
+        self.inner.chat(params)
+    }
+}
+
+/// One step of a turn, driven through the loop engine under `capability`,
+/// with a shared turn-level snapshot cache and a recording flow — the shape
+/// `run_turn` drives.
+async fn run_recorded_step(
+    capability: &'static mirri_core::ModelCapability,
+    llm: &dyn Llm,
+    tools: &ToolManager,
+    memory: &Arc<Mutex<ContextMemory>>,
+    cache: &mut mirri_core::ToolsSnapshotLog,
+    ops: &Arc<Mutex<Vec<WireOp>>>,
+    step: u32,
+) -> mirri_core::StepResult {
+    let recorder = SnapshotRecorder(Arc::clone(ops));
+    mirri_core::execute_loop_step(mirri_core::TurnStepDeps {
+        llm: &CappedLlm { inner: llm, capability },
+        hooks: &mirri_core::hooks::NoopHooks,
+        tools,
+        validators: &mut ValidatorCache::new(),
+        memory: Arc::clone(memory),
+        cancel: &CancelToken::new(),
+        turn_id: "turn-tools-snapshot",
+        step,
+        message_builders: &mirri_core::MessageBuilders::from_shared_memory(Arc::clone(memory)),
+        media_degraded_active: false,
+        media_stripped_active: false,
+        max_retry_attempts: 1,
+        live_callback: None,
+        record_step_usage: None,
+        wire_recorder: Some(&recorder),
+        model_alias: None,
+        turn_abort_guard: None,
+        cache_root_id: None,
+        wait_registry: None,
+        seen_tool_call_ids: &mut Default::default(),
+        tools_snapshot: cache,
+        turn_registry: None,
+        // This harness drives steps directly; the first-turn tool-choice
+        // gate is exercised by `turn_step.rs`'s own tests.
+        first_turn: false,
+        usage_sink: None,
+    })
+    .await
+    .expect("the scripted step succeeds")
+}
+
+/// Given a turn whose first step offers one tool and whose second step — after
+/// the model loaded a deferred MCP tool — offers two,
+/// When both steps run against a shared turn-level snapshot cache,
+/// Then the journal carries two snapshots with different hashes, the second
+/// names the loaded tool, and that row carries a positive byte count.
+#[tokio::test]
+async fn should_emit_two_snapshots_with_distinct_hashes_when_a_tool_is_loaded_mid_turn() {
+    let opened = registry_with_deferred_mcp_tool();
+    let first_llm = MockLlm::new(vec![MockResponse::tool_use(vec![make_tool_call(
+        "call-echo",
+        "Echo",
+        serde_json::json!({ "message": "load it" }),
+    )])]);
+    let ops = Arc::new(Mutex::new(Vec::new()));
+    let memory = Arc::new(Mutex::new(ContextMemory::new()));
+    let mut cache = mirri_core::ToolsSnapshotLog::default();
+
+    let first =
+        run_recorded_step(&TEXT_ONLY, &first_llm, &opened, &memory, &mut cache, &ops, 1).await;
+    assert_eq!(first.stop_reason, mirri_core::StepStopReason::ToolUse);
+
+    // The registry the second step reads: the model's load landed.
+    let mut loaded = registry_with_deferred_mcp_tool();
+    loaded.load_mcp_tool("mcp__jira__lookup");
+    let second_llm = MockLlm::new(vec![MockResponse::end_turn("looked it up")]);
+    run_recorded_step(&TEXT_ONLY, &second_llm, &loaded, &memory, &mut cache, &ops, 2).await;
+
+    let recorded = ops.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let snapshots = recorded_snapshots(&recorded);
+    assert_eq!(
+        snapshots.len(),
+        2,
+        "one snapshot per step whose table changed: {:?}",
+        recorded
+            .iter()
+            .filter(|op| matches!(op, WireOp::LlmToolsSnapshot { .. }))
+            .collect::<Vec<_>>()
+    );
+    assert_ne!(
+        snapshots[0].0, snapshots[1].0,
+        "loading a tool changes the table, so the hash must move"
+    );
+
+    let first_names = snapshot_names(&snapshots[0].1);
+    let second_names = snapshot_names(&snapshots[1].1);
+    assert!(
+        !first_names.iter().any(|name| name == "mcp__jira__lookup"),
+        "a deferred tool is not in the request's table: {first_names:?}"
+    );
+    assert_eq!(
+        second_names.len(),
+        first_names.len() + 1,
+        "one tool loaded, one row added: {first_names:?} -> {second_names:?}"
+    );
+    assert!(
+        second_names.iter().any(|name| name == "mcp__jira__lookup"),
+        "the loaded tool rides the next step's snapshot: {second_names:?}"
+    );
+
+    let loaded_row = snapshots[1]
+        .1
+        .as_array()
+        .expect("the snapshot's tools field is a JSON array")
+        .iter()
+        .find(|tool| tool["name"] == "mcp__jira__lookup")
+        .expect("the loaded tool rides the second snapshot");
+    assert!(
+        loaded_row["bytes"].as_u64().unwrap_or(0) > 0,
+        "each row carries its schema's serialized byte count: {loaded_row}"
+    );
+}
+
+/// Given a turn whose table does not change between steps,
+/// When the turn runs against a recording flow,
+/// Then exactly one snapshot is recorded — the turn-level hash cache holds.
+#[tokio::test]
+async fn should_emit_one_snapshot_when_the_table_is_unchanged_between_steps() {
+    let tools = registry_with_deferred_mcp_tool();
+    let first_llm = MockLlm::new(vec![MockResponse::tool_use(vec![make_tool_call(
+        "call-echo",
+        "Echo",
+        serde_json::json!({ "message": "hi" }),
+    )])]);
+    let second_llm = MockLlm::new(vec![MockResponse::end_turn("done")]);
+    let ops = Arc::new(Mutex::new(Vec::new()));
+    // Two steps of one turn: the same `ToolsSnapshotLog` spans both.
+    let mut cache = mirri_core::ToolsSnapshotLog::default();
+    let memory = Arc::new(Mutex::new(ContextMemory::new()));
+
+    run_recorded_step(&TEXT_ONLY, &first_llm, &tools, &memory, &mut cache, &ops, 1).await;
+    run_recorded_step(&TEXT_ONLY, &second_llm, &tools, &memory, &mut cache, &ops, 2).await;
+
+    let recorded = ops.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    assert_eq!(
+        recorded_snapshots(&recorded).len(),
+        1,
+        "an unchanged table is not re-sent every step"
+    );
+}
+
+/// Given a turn whose second step runs under a model with no image input,
+/// When the table is projected for that step,
+/// Then `ReadMediaFile` leaves the table and the snapshot is re-sent — the
+/// measurement follows what each step actually offers the model, not the
+/// registry's raw membership.
+#[tokio::test]
+async fn should_emit_a_snapshot_when_capability_filtering_changes_the_table_mid_turn() {
+    struct ReadMediaFileTool;
+
+    impl Tool for ReadMediaFileTool {
+        fn name(&self) -> &str {
+            "ReadMediaFile"
+        }
+        fn description(&self) -> &str {
+            "Reads an image file"
+        }
+        fn parameters(&self) -> &Value {
+            static SCHEMA: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+            SCHEMA.get_or_init(|| serde_json::json!({ "type": "object", "properties": {} }))
+        }
+        fn resolve_execution(&self, _input: Value) -> EngineResult<ToolExecution> {
+            Ok(ToolExecution::Error(mirri_core::tool::ToolErrorResult {
+                message: "ReadMediaFile never executes in this test".to_string(),
+            }))
+        }
+    }
+
+    let mut tools = registry_with_deferred_mcp_tool();
+    tools.register_builtin(Arc::new(ReadMediaFileTool));
+    // The fixture registry pinned an explicit whitelist; open it so the media
+    // tool is a table member (the capability filter, not the profile, is what
+    // the step acts on).
+    tools.enable_all_registered();
+
+    let first_llm = MockLlm::new(vec![MockResponse::tool_use(vec![make_tool_call(
+        "call-echo",
+        "Echo",
+        serde_json::json!({ "message": "hi" }),
+    )])]);
+    let second_llm = MockLlm::new(vec![MockResponse::end_turn("done")]);
+    let ops = Arc::new(Mutex::new(Vec::new()));
+    let mut cache = mirri_core::ToolsSnapshotLog::default();
+    let memory = Arc::new(Mutex::new(ContextMemory::new()));
+
+    // Step 1: a vision-capable model — the media tool is offered.
+    run_recorded_step(&WITH_IMAGE, &first_llm, &tools, &memory, &mut cache, &ops, 1).await;
+    // Step 2: a text-only model (a mid-turn switch) — the media tool is not.
+    run_recorded_step(&TEXT_ONLY, &second_llm, &tools, &memory, &mut cache, &ops, 2).await;
+
+    let recorded = ops.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let snapshots = recorded_snapshots(&recorded);
+    assert_eq!(
+        snapshots.len(),
+        2,
+        "the capability-filtered table differs, so it is re-published; got {:?}",
+        snapshots
+            .iter()
+            .map(|(_, tools)| snapshot_names(tools))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        snapshot_names(&snapshots[0].1)
+            .iter()
+            .any(|name| name == "ReadMediaFile"),
+        "a vision-capable model is offered the media tool: {:?}",
+        snapshot_names(&snapshots[0].1)
+    );
+    assert!(
+        !snapshot_names(&snapshots[1].1)
+            .iter()
+            .any(|name| name == "ReadMediaFile"),
+        "a text-only model is not offered the media tool: {:?}",
+        snapshot_names(&snapshots[1].1)
+    );
+}
+
+// ---------------------------------------------------------------------------
 // SteerBuffer tests
 // ---------------------------------------------------------------------------
 
@@ -16151,6 +17530,8 @@ fn make_hooks_with_permission_and_callback(
         activity,
         wait_registry: None,
         command_fence_roots: None,
+        tools: None,
+        turn_registry: None,
     })
 }
 
@@ -16617,6 +17998,8 @@ async fn should_fire_permission_request_as_observation_when_policy_asks() {
         activity,
         wait_registry: None,
         command_fence_roots: None,
+        tools: None,
+        turn_registry: None,
     });
 
     let args = serde_json::json!({"command": "ls"});
@@ -16823,6 +18206,8 @@ fn make_hooks_with_permission_callback_and_kernel(
         activity,
         wait_registry: None,
         command_fence_roots: None,
+        tools: None,
+        turn_registry: None,
     })
 }
 
@@ -17320,6 +18705,8 @@ fn hooks_with_recorded_ask(
         activity: Arc::new(ActivityTracker::new(compaction)),
         wait_registry: None,
         command_fence_roots: None,
+        tools: None,
+        turn_registry: None,
     })
 }
 
@@ -17604,6 +18991,7 @@ async fn should_exit_plan_mode_when_the_gate_approves_its_review() {
         cancel,
         progress: mirri_core::ToolProgressHandle::default(),
         turn_origin: Default::default(),
+        turn_scope: None,
     })
     .await;
 
@@ -17694,6 +19082,7 @@ async fn should_carry_the_selected_approach_when_the_gate_approves_with_a_label(
         cancel,
         progress: mirri_core::ToolProgressHandle::default(),
         turn_origin: Default::default(),
+        turn_scope: None,
     })
     .await;
 
@@ -17944,6 +19333,7 @@ async fn should_carry_approval_metadata_into_execution_context_when_gate_approve
         live_callback: None,
         hooks: &hooks,
         wait_registry: None,
+        turn_registry: None,
     })
     .await;
     assert_eq!(results.len(), 1);
@@ -17993,6 +19383,8 @@ fn make_hooks_with_goal(
         activity,
         wait_registry: None,
         command_fence_roots: None,
+        tools: None,
+        turn_registry: None,
     })
 }
 
@@ -18029,6 +19421,8 @@ fn make_hooks_with_goal_and_steer(
         activity,
         wait_registry: None,
         command_fence_roots: None,
+        tools: None,
+        turn_registry: None,
     });
     (hooks, steer_buffer)
 }
@@ -18068,6 +19462,8 @@ fn make_hooks_with_goal_and_steer_and_recorder(
         activity,
         wait_registry: None,
         command_fence_roots: None,
+        tools: None,
+        turn_registry: None,
     });
     (hooks, steer_buffer)
 }
@@ -18108,6 +19504,8 @@ fn make_hooks_with_goal_and_steer_and_recorder_and_todo(
         activity,
         wait_registry: None,
         command_fence_roots: None,
+        tools: None,
+        turn_registry: None,
     });
     (hooks, steer_buffer)
 }
@@ -19523,6 +20921,9 @@ fn wire_op_type(op: &WireOp) -> &'static str {
             }
         }
         WireOp::UsageRecord { .. } => "usage.record",
+        // The step's request-assembly op (tool-table snapshot): recorded
+        // before the LLM call, alongside the loop events it sits between.
+        WireOp::LlmToolsSnapshot { .. } => "llm.tools_snapshot",
         other => panic!("unexpected op recorded by the loop: {other:?}"),
     }
 }
@@ -19558,18 +20959,26 @@ async fn should_record_loop_events_and_usage_when_wire_recorder_installed() {
         .await
         .expect("turn should succeed");
 
-    // Then the recorder saw the step lifecycle (step.begin → content.part →
-    // step.end) interleaved with the step's usage record, in dispatch order
+    // Then the recorder saw the step lifecycle (step.begin → the request's
+    // tool-table snapshot → content.part → step.end) interleaved with the
+    // step's usage record, in dispatch order
     let ops = recorded.lock().unwrap_or_else(|e| e.into_inner());
     let types: Vec<&str> = ops.iter().map(wire_op_type).collect();
     assert_eq!(
         types,
-        vec!["step.begin", "usage.record", "content.part", "step.end",],
-        "loop events must be recorded via context.append_loop_event in order, with usage interleaved"
+        vec![
+            "step.begin",
+            "llm.tools_snapshot",
+            "usage.record",
+            "content.part",
+            "step.end",
+        ],
+        "loop events must be recorded via context.append_loop_event in order, with the \
+         request's tool-table snapshot and the usage interleaved"
     );
 
     // The usage record carries the model name and the step's token counts
-    match &ops[1] {
+    match &ops[2] {
         WireOp::UsageRecord {
             model,
             usage,
@@ -19591,7 +21000,7 @@ async fn should_record_loop_events_and_usage_when_wire_recorder_installed() {
         }
         other => panic!("expected loop event, got {other:?}"),
     }
-    match &ops[2] {
+    match &ops[3] {
         WireOp::ContextAppendLoopEvent { event } => {
             assert_eq!(event["type"], "content.part");
             assert_eq!(event["part"]["text"], "Hello!");
@@ -21302,6 +22711,8 @@ async fn should_close_the_interrupted_turn_when_a_stream_error_races_cancel_befo
                 }
             }
             WireOp::UsageRecord { .. } => {}
+            // The step's request-assembly op, not a turn-closure event.
+            WireOp::LlmToolsSnapshot { .. } => {}
             other => panic!("unexpected op recorded by the loop: {other:?}"),
         }
     }
@@ -21415,6 +22826,8 @@ async fn should_close_the_interrupted_turn_at_the_loop_top_when_a_cancelled_turn
         live_callback: None,
         record_step_usage: None,
         wire_recorder: Some(&recorder),
+        turn_registry: None,
+        usage_sink: None,
     })
     .await
     .expect("the aborted turn must return Ok(Aborted), not an error");
@@ -21813,15 +23226,15 @@ async fn should_not_inject_tools_added_when_disclosure_is_disabled() {
         .await
         .expect("turn should succeed");
 
-    // Then no tools_added announcement lands in memory — the static
+    // Then no announcement of either shape lands in memory — the static
     // table's full definitions are already in every request
     let guard = memory.lock().unwrap_or_else(|e| e.into_inner());
     assert!(
-        guard
-            .history()
-            .iter()
-            .all(|entry| !entry.message.text_content().contains("<tools_added>")),
-        "no tools_added reminder may be injected for static tables"
+        guard.history().iter().all(|entry| {
+            let text = entry.message.text_content();
+            !text.contains("<tools_added>") && !text.contains("<tools_catalog>")
+        }),
+        "no tools_added or tools_catalog reminder may be injected for static tables"
     );
 }
 
@@ -21855,7 +23268,7 @@ async fn should_announce_only_dynamic_tools_when_disclosure_is_enabled() {
         .await
         .expect("turn should succeed");
 
-    // Then exactly one tools_added announcement lands in memory, naming
+    // Then exactly one catalog announcement lands in memory, naming
     // the loadable dynamic (MCP) tool only — the builtin's definition is
     // already in every request and must not be announced
     let guard = memory.lock().unwrap_or_else(|e| e.into_inner());
@@ -21863,18 +23276,116 @@ async fn should_announce_only_dynamic_tools_when_disclosure_is_enabled() {
         .history()
         .iter()
         .map(|entry| entry.message.text_content())
-        .filter(|text| text.contains("<tools_added>"))
+        .filter(|text| text.contains("<tools_catalog>"))
         .collect();
     assert_eq!(announcements.len(), 1, "exactly one announcement");
     assert!(
-        announcements[0].contains("mcp__srv__probe"),
-        "the announcement names the MCP tool: {}",
+        announcements[0].contains("srv: mcp__srv__probe"),
+        "the announcement carries the server's catalog line: {}",
+        announcements[0]
+    );
+    // A catalog line speaks for its whole bucket, so its names must not also
+    // replay as a per-name diff — that is the shape US6.2 replaces.
+    assert!(
+        !announcements[0].contains("<tools_added>"),
+        "the catalog line covers its tools; no per-name added list: {}",
         announcements[0]
     );
     assert!(
         !announcements[0].contains("Echo"),
         "builtins are not announced: {}",
         announcements[0]
+    );
+}
+
+/// Given a resident server that the model was shown as already visible, and
+/// then disappears before the next turn,
+/// When the second turn's announcement is injected through the real turn flow,
+/// Then `<tools_removed>` names its tool — the resident tier is remembered
+/// across turns, so the withdrawal is not silent.
+#[tokio::test]
+async fn should_name_a_withdrawn_resident_tool_on_the_turn_after_its_server_is_removed() {
+    let mut tools = ToolManager::new();
+    tools.register_builtin(Arc::new(EchoTool));
+    tools.register_mcp_tool("srv".to_string(), Arc::new(McpProbeTool));
+    tools.enable_all_registered();
+    tools.set_disclosure(true);
+    tools.set_resident_servers(vec!["srv".to_string()]);
+
+    let mut turn_flow = TurnFlow::new(TurnFlowConfig::default());
+    let memory = Arc::new(Mutex::new(ContextMemory::new()));
+    let cancel = CancelToken::new();
+    let mut validators = ValidatorCache::new();
+
+    // Turn 1: the resident tool is a table member — nothing to announce.
+    turn_flow
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+            prompt: vec![ContentPart::Text {
+                text: "hi".to_string(),
+            }],
+            origin: PromptOrigin::User,
+            memory: memory.clone(),
+            tools: &tools,
+            llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(MockLlm::new(vec![
+                MockResponse::end_turn("Hello!"),
+            ])))),
+            cancel: &cancel,
+            validators: &mut validators,
+            live_callback: None,
+            with_skills: None,
+        })
+        .await
+        .expect("first turn should succeed");
+
+    let announcements_turn_1: Vec<String> = memory
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .history()
+        .iter()
+        .map(|entry| entry.message.text_content())
+        .filter(|text| text.contains("mcp__srv__probe"))
+        .collect();
+    assert!(
+        announcements_turn_1.is_empty(),
+        "a resident tool is visible from the start, never announced: {announcements_turn_1:?}"
+    );
+
+    // The server disconnects, taking its resident tool with it.
+    tools.remove_mcp_tools_by_server("srv");
+
+    // Turn 2: the model must be told the tool is gone.
+    turn_flow
+        .run_one_turn(mirri_core::turn_flow::RunOneTurnInputs {
+            prompt: vec![ContentPart::Text {
+                text: "still there?".to_string(),
+            }],
+            origin: PromptOrigin::User,
+            memory: memory.clone(),
+            tools: &tools,
+            llm_resolver: Arc::new(FixedLlmResolver::new(Arc::new(MockLlm::new(vec![
+                MockResponse::end_turn("No."),
+            ])))),
+            cancel: &cancel,
+            validators: &mut validators,
+            live_callback: None,
+            with_skills: None,
+        })
+        .await
+        .expect("second turn should succeed");
+
+    let removals: Vec<String> = memory
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .history()
+        .iter()
+        .map(|entry| entry.message.text_content())
+        .filter(|text| text.contains("<tools_removed>"))
+        .collect();
+    assert_eq!(removals.len(), 1, "exactly one removal reminder");
+    assert!(
+        removals[0].contains("mcp__srv__probe"),
+        "the withdrawn resident tool is named: {}",
+        removals[0]
     );
 }
 

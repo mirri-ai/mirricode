@@ -24,7 +24,7 @@
 //! byte-for-byte.
 //!
 //! New values are serialized with `dump_entry`
-//! — exactly what a full [`serialize_agent_file`] emission produces — using
+//! — exactly what a full `serialize_agent_file` emission produces — using
 //! the file's own line ending (`\r\n` when the first line carries it), so a
 //! rewritten key cannot introduce mixed endings.
 //!

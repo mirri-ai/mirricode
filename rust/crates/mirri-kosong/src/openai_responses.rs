@@ -4,7 +4,8 @@ use anyhow::Result;
 use serde_json::Value;
 
 use crate::provider::{
-    ChatProvider, HTTP_CONNECT_TIMEOUT, HTTP_READ_TIMEOUT, StreamEvent, http_client_with_timeouts,
+    ChatProvider, HTTP_CONNECT_TIMEOUT, HTTP_READ_TIMEOUT, StreamEvent, ThinkCredentialWireKind,
+    http_client_with_timeouts,
 };
 use crate::streaming::{SseDispatcher, SseStream};
 
@@ -136,6 +137,9 @@ struct PendingResponseToolCall {
 pub struct OpenAIResponsesDispatcher {
     /// Pending tool calls keyed by the Responses API `item_id`.
     pending_tool_calls: HashMap<String, PendingResponseToolCall>,
+    /// Model serving the request, from the terminal response envelope.
+    /// Stamped onto the replay credentials emitted for reasoning items.
+    model: String,
 }
 
 impl SseDispatcher for OpenAIResponsesDispatcher {
@@ -286,11 +290,32 @@ impl OpenAIResponsesDispatcher {
         let mut events = Vec::new();
 
         let response = json.get("response").unwrap_or(&Value::Null);
+        if let Some(model) = response.get("model").and_then(|m| m.as_str()) {
+            self.model = model.to_string();
+        }
 
         // Reconcile and emit tool calls from the authoritative output array.
         if let Some(output) = response.get("output").and_then(|o| o.as_array()) {
             for item in output {
                 let item_type = item.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                if item_type == "reasoning" {
+                    // A reasoning item is one thinking block: close it
+                    // unconditionally (thinking-replay ADR-006); its
+                    // `encrypted_content`, when present, is the block's
+                    // replay credential.
+                    if let Some(encrypted) = item
+                        .get("encrypted_content")
+                        .and_then(|e| e.as_str())
+                        .filter(|e| !e.is_empty())
+                    {
+                        events.push(StreamEvent::ThinkCredential {
+                            kind: ThinkCredentialWireKind::EncryptedContent(encrypted.to_string()),
+                            source_model: self.model.clone(),
+                        });
+                    }
+                    events.push(StreamEvent::ThinkBlockEnd);
+                    continue;
+                }
                 if item_type != "function_call" {
                     continue;
                 }
@@ -424,8 +449,11 @@ impl OpenAIResponsesDispatcher {
 
     /// `response.incomplete` — terminal event signalling the response did not
     /// complete normally.
-    fn dispatch_incomplete(&self, json: &Value) -> Vec<StreamEvent> {
+    fn dispatch_incomplete(&mut self, json: &Value) -> Vec<StreamEvent> {
         let response = json.get("response").unwrap_or(&Value::Null);
+        if let Some(model) = response.get("model").and_then(|m| m.as_str()) {
+            self.model = model.to_string();
+        }
         let reason = response
             .get("incomplete_details")
             .and_then(|d| d.get("reason"))

@@ -3,7 +3,7 @@
 <!-- pending question/approval cards, and the composer. Only rendered inside a -->
 <!-- chat-pane group so it never leaks into files/tasks/preview/btw panes. -->
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import type {
   ActivationBadges,
@@ -28,6 +28,7 @@ import type {
   ThinkingLevel,
 } from '../../api/types';
 import type { PromptAttachment } from '../../composables/useMirriWebClient';
+import type { DockGroup } from '../../lib/subagentDockGroups';
 import Composer from './Composer.vue';
 import UsageStatsBar from './UsageStatsBar.vue';
 import TurnFailureBar from './TurnFailureBar.vue';
@@ -35,6 +36,7 @@ import GoalStrip from './GoalStrip.vue';
 import QuestionCard from './QuestionCard.vue';
 import ApprovalCard from './ApprovalCard.vue';
 import TasksPane from './TasksPane.vue';
+import SubagentDockPanel from './SubagentDockPanel.vue';
 import TodoCard from './TodoCard.vue';
 import Icon from '../ui/Icon.vue';
 import Pill from '../ui/Pill.vue';
@@ -77,7 +79,13 @@ const props = defineProps<{
   goalExpandSignal?: number;
   dockPanel: 'bash' | 'subagent' | 'todos' | null;
   bashTasks: TaskItem[];
+  /** The background subagent rows — the pill's COUNT source, so the count and
+   *  the dock's batch list can never disagree on how many subagents exist. */
   subagentTasks: TaskItem[];
+  /** The same subagents grouped by delegation batch (ADR-015 ④), the dock
+   *  panel's data source: every batch, settled ones included, so a finished
+   *  batch's surface stays reopenable from here. */
+  subagentGroups: DockGroup[];
   bashRunning: number;
   subagentRunning: number;
   todoDoneCount: number;
@@ -118,10 +126,11 @@ const emit = defineEmits<{
   'toggle-dock-panel': [panel: 'bash' | 'subagent' | 'todos'];
   'close-dock-panel': [];
   dismissTurnFailure: [index: number];
-  /** A background subagent chip was clicked — open its agent surface (the
-   *  batch keyed by this task's parent tool call; a standalone task lands on
-   *  the synthetic surface). */
-  openSurface: [taskId: string];
+  /** An agent surface should open: `keyOrTaskId` is a delegation batch key (a
+   *  dock batch head, a card's detail entry) or a task id (a member row), and
+   *  `memberId` preselects that member. The host resolves a task id to its
+   *  batch (ADR-015 ②), so no entry here can silently do nothing. */
+  openSurface: [keyOrTaskId: string, memberId?: string];
   /** E9: a file chip in the composer was clicked — open its preview. */
   openFile: [target: FilePreviewRequest];
 }>();
@@ -136,6 +145,13 @@ const composerRef = ref<{
     payload: { text: string; attachments: PromptAttachment[]; references?: PromptReference[] },
   ) => void;
 } | null>(null);
+/** Any batch waiting on the user — the pill badge's condition. Reads the same
+ *  per-batch aggregate phase the dock rows and the tab strip show (ADR-015 ③:
+ *  three signals, one source). A batch that is BOTH failed and waiting
+ *  aggregates to `error` (`aggregatePhase` lets a real failure win over a park),
+ *  so its badge stays dark — the same reading its tab takes. */
+const hasAttentionBatch = computed(() => props.subagentGroups.some((g) => g.phase === 'attention'));
+
 const workPanelRef = ref<HTMLElement | null>(null);
 const workbarRef = ref<HTMLElement | null>(null);
 const dockRef = ref<HTMLElement | null>(null);
@@ -247,11 +263,12 @@ defineExpose({ loadForEdit, loadAttachmentsForEdit, focus, handleStaleFileRefere
             :tasks="bashTasks"
             @cancel="emit('cancelTask', $event)"
           />
-          <TasksPane
+          <SubagentDockPanel
             v-else-if="dockPanel === 'subagent'"
-            :tasks="subagentTasks"
+            :groups="subagentGroups"
             @cancel="emit('cancelTask', $event)"
             @open="emit('openSurface', $event)"
+            @open-member="(batchKey: string, memberId: string) => emit('openSurface', batchKey, memberId)"
           />
           <TodoCard
             v-else-if="dockPanel === 'todos'"
@@ -267,6 +284,7 @@ defineExpose({ loadForEdit, loadAttachmentsForEdit, focus, handleStaleFileRefere
       :force-expanded="goalExpandSignal"
       @control-goal="emit('controlGoal', $event)"
     />
+
     <div v-if="hasDockWork" ref="workbarRef" class="dock-workbar">
       <Pill
         v-if="bashTasks.length > 0"
@@ -287,6 +305,10 @@ defineExpose({ loadForEdit, loadAttachmentsForEdit, focus, handleStaleFileRefere
         <Icon name="sparkles" size="md" />
         <span>{{ t('tasks.dockSubagent') }}</span>
         <span class="dw-count">(<b>{{ subagentTasks.length }}</b>)</span>
+        <!-- The waiting signal (ADR-015 ③ / US2.9): a batch is parked on the
+             user. It lives here because a closed tab must NOT pop back open on
+             a wait — the dock entry is what tells the user to look. -->
+        <span v-if="hasAttentionBatch" class="dw-badge">{{ t('surface.needsYou') }}</span>
       </Pill>
       <Pill
         v-if="(todos?.length ?? 0) > 0"
@@ -444,8 +466,22 @@ defineExpose({ loadForEdit, loadAttachmentsForEdit, focus, handleStaleFileRefere
   gap: 6px;
   padding: 4px var(--dock-inline-right) 2px var(--dock-inline-left);
 }
+
 .dock-workbar .dw-count { margin-left: 1px; }
 .dock-workbar .dw-count b { font-weight: 500; }
+/* The pill's waiting badge — the tab strip's `.badge` in the workbar's rhythm
+   (warning-soft ground, warning ink) so a wait reads the same in both places. */
+.dock-workbar .dw-badge {
+  flex: none;
+  margin-left: 2px;
+  padding: 0 5px;
+  border-radius: var(--radius-full);
+  background: var(--color-warning-soft);
+  color: var(--color-warning);
+  font: var(--text-xs) var(--font-ui);
+  font-weight: var(--weight-medium);
+  line-height: 16px;
+}
 
 .dock-approval {
   margin-top: 8px;

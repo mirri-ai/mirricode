@@ -49,6 +49,7 @@ export default {
   usageInput: 'Uncached input {n}',
   usageCacheWrite: 'Cache write {n}',
   usageOutput: 'Out {n}',
+  usageToolContext: 'Tool schemas {n} B',
   // Status panel
   statusPanelTitle: 'Session status',
   statusPanelClose: 'Close',
@@ -71,4 +72,7 @@ export default {
   activityAwaitingQuestion: 'Awaiting answer',
   interrupt: 'Interrupt',
   runningShort: 'in progress',
+  nativeToolSearchFallback:
+    'Native tool search is enabled for this model, but the active provider wire does not support it — using the standard tool set for this session.',
+  nativeToolSearchDismiss: 'Dismiss',
 } as const;

@@ -15,8 +15,8 @@ use std::sync::Arc;
 
 use mirri_core::cancel::CancelToken;
 use mirri_core::llm::{LlmEvent, LlmEventStream};
-use mirri_core::message::ContentPart;
-use mirri_kosong::provider::{ChatProvider, StreamEvent};
+use mirri_core::message::{ContentPart, ThinkCredentialKind, ThinkCredentials};
+use mirri_kosong::provider::{ChatProvider, StreamEvent, ThinkCredentialWireKind};
 use mirri_kosong::streaming::SseStream;
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -34,11 +34,17 @@ const STREAM_CHANNEL_CAPACITY: usize = 128;
 /// streaming begins); a successful response is pumped event-by-event by
 /// [`pump_sse_to_llm_events`].
 ///
+/// `model` is the adapter's configured model id — the model the request is
+/// sent as, and therefore the source model stamped on every thinking-replay
+/// credential the response yields (the isolation key its own replay compares
+/// against).
+///
 /// `ChatProvider` is not object-safe (its `chat` returns `impl Future`), so
 /// this is generic over the concrete provider type `P`.
 pub(crate) fn spawn_provider_chat<P>(
     provider: Arc<P>,
     request: Value,
+    model: String,
     cancel: CancelToken,
 ) -> LlmEventStream
 where
@@ -47,7 +53,7 @@ where
     let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
     tokio::spawn(async move {
         match provider.chat(request).await {
-            Ok(sse) => pump_sse_to_llm_events(sse, cancel, tx).await,
+            Ok(sse) => pump_sse_to_llm_events(sse, model, cancel, tx).await,
             Err(err) => {
                 let _ = tx
                     .send(LlmEvent::Error {
@@ -70,6 +76,14 @@ where
 /// before `Done`, so the consumer sees deltas for live rendering followed by
 /// ordered block-level parts.
 ///
+/// Thinking is tracked at BLOCK granularity (ADR-006): the open block's text
+/// and its credential close together at the block's `ThinkBlockEnd` — even
+/// when the block's text is empty, so a credential never outlives the block
+/// it was minted for — and a block still open at the end of the stream (a
+/// `ToolCall`, `Done`, cancellation, or EOF without its boundary) closes at
+/// the flush that ends it. Consecutive blocks therefore never merge, and a
+/// credential never drifts onto a neighbouring block.
+///
 /// After a terminal event the pump keeps reading to EOF instead of returning
 /// immediately: OpenAI (with `stream_options.include_usage`) sends the usage
 /// chunk in a separate trailing SSE event *after* the `finish_reason` chunk,
@@ -78,11 +92,17 @@ where
 /// accounting. Duplicate terminal events are suppressed.
 async fn pump_sse_to_llm_events(
     mut sse: SseStream,
+    model: String,
     cancel: CancelToken,
     tx: mpsc::Sender<LlmEvent>,
 ) {
     let mut text_buffer = String::new();
-    let mut think_buffer = String::new();
+    // The thinking block that is currently OPEN, and the credential it was
+    // issued with. A credential belongs to the block it was minted for, so it
+    // rides this slot — never a free-floating "next part wins" queue: a cut
+    // between a block's credential and its own boundary must not hand the
+    // credential to the block the cut exposed.
+    let mut think_block = PendingThinkBlock::default();
     let mut terminated = false;
 
     while let Some(result) = sse.next_event().await {
@@ -92,23 +112,57 @@ async fn pump_sse_to_llm_events(
             // the engine's stream consumer sees exactly the prefix that was
             // delivered to the user and can close the turn append-only. The
             // stream ends without a `Done` event, which the consumer reads
-            // as "interrupted".
-            flush_text_parts(&mut text_buffer, &mut think_buffer, &tx).await;
+            // as "interrupted". An open block is closed by the flush — a cut
+            // never leaves delivered thinking text behind an open block.
+            flush_text_parts(&mut text_buffer, &mut think_block, &tx).await;
             break;
         }
         match result {
             Ok(StreamEvent::MessageStart { .. }) => { /* informational; skipped */ }
             Ok(StreamEvent::TextDelta { text }) => {
+                // Text output means thinking is over; text cannot ride inside
+                // a thinking block. This is not a block END (no
+                // `ThinkBlockEnd` arrived), so the open block's credential is
+                // NOT closed here — it stays with the block it was minted for
+                // and closes when that block's boundary finally arrives.
                 text_buffer.push_str(&text);
                 if tx.send(LlmEvent::TextDelta { text }).await.is_err() {
                     break;
                 }
             }
             Ok(StreamEvent::ThinkDelta { text }) => {
-                think_buffer.push_str(&text);
+                think_block.text.push_str(&text);
                 if tx.send(LlmEvent::ThinkDelta { text }).await.is_err() {
                     break;
                 }
+            }
+            Ok(StreamEvent::ThinkCredential { kind, source_model }) => {
+                let credentials = assemble_think_credential(kind, &model, &source_model);
+                think_block.credential = Some(credentials.clone());
+                if tx
+                    .send(LlmEvent::ThinkCredential { credentials })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            Ok(StreamEvent::ThinkBlockEnd) => {
+                // Block boundary: the block closes here, with its own text and
+                // its own credential — including a credential-only block
+                // whose text is empty (redacted / signature-only thinking). A
+                // credential that belongs to a CLOSED block must never linger
+                // past the boundary, or a later part would adopt it.
+                if tx
+                    .send(LlmEvent::ThinkPart {
+                        text: std::mem::take(&mut think_block.text),
+                    })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                think_block.credential = None;
             }
             Ok(StreamEvent::ToolCallPart {
                 index,
@@ -134,7 +188,7 @@ async fn pump_sse_to_llm_events(
                 args,
                 call_id,
             }) => {
-                flush_text_parts(&mut text_buffer, &mut think_buffer, &tx).await;
+                flush_text_parts(&mut text_buffer, &mut think_block, &tx).await;
                 if tx
                     .send(LlmEvent::ToolCall {
                         tool,
@@ -173,7 +227,7 @@ async fn pump_sse_to_llm_events(
                 if terminated {
                     continue;
                 }
-                flush_text_parts(&mut text_buffer, &mut think_buffer, &tx).await;
+                flush_text_parts(&mut text_buffer, &mut think_block, &tx).await;
                 if tx.send(LlmEvent::Done { stop_reason }).await.is_err() {
                     break;
                 }
@@ -202,15 +256,90 @@ async fn pump_sse_to_llm_events(
             }
         }
     }
+
+    // Trailing flush (stream truncation): a provider that closes the SSE
+    // stream without its terminal events — no `Done`, and for a thinking
+    // block no `content_block_stop` — still delivered the text/thinking
+    // deltas above. Emit their block-level parts before the pump ends so the
+    // engine's collector does not lose content the user already saw — and an
+    // open block is closed HERE, carrying its own credential, instead of
+    // waiting for the step-end fold (which has no access to block order).
+    // After a terminal event the buffers are already empty (flushed at
+    // `Done`), so this is a no-op on the normal path.
+    if !terminated {
+        flush_text_parts(&mut text_buffer, &mut think_block, &tx).await;
+    }
 }
 
-/// Forward the accumulated text and thinking parts, in that order, clearing
-/// the buffers. The caller is responsible for ordering: the block-level
-/// transcript interleaves `TextPart`/`ThinkPart`/`ToolCall` in emission order,
-/// matching the provider's content-block order.
+/// Assemble a core [`ThinkCredentials`] from a provider-emitted credential.
+///
+/// `source_model` is the model this adapter SENT the request as — by
+/// definition the model that served the response, and the same string the
+/// adapter compares a stored credential against when it decides whether to
+/// replay it (thinking-replay C.2 cross-model isolation). A vendor that
+/// echoes a differently-spelled model name (a dated snapshot suffix, a
+/// proxy alias) must therefore not decide isolation: binding the credential
+/// to the request model makes a self-issued credential string-identical to
+/// the check by construction.
+///
+/// `stream_model` is diagnostics only — kept in the flow so an adapter's
+/// reported name can be logged when it disagrees, never as the stored key.
+pub(crate) fn assemble_think_credential(
+    kind: ThinkCredentialWireKind,
+    request_model: &str,
+    stream_model: &str,
+) -> ThinkCredentials {
+    if !stream_model.is_empty() && stream_model != request_model {
+        tracing::debug!(
+            target: "mirri::llm",
+            request_model,
+            stream_model,
+            "stream names a different model than the request; credentials bind to the request model"
+        );
+    }
+    let kind = match kind {
+        ThinkCredentialWireKind::Signature(signature) => ThinkCredentialKind::Signature(signature),
+        ThinkCredentialWireKind::EncryptedContent(content) => {
+            ThinkCredentialKind::EncryptedContent(content)
+        }
+        ThinkCredentialWireKind::RedactedData(data) => ThinkCredentialKind::RedactedData(data),
+        ThinkCredentialWireKind::ThoughtSignature(signature) => {
+            ThinkCredentialKind::ThoughtSignature(signature)
+        }
+    };
+    ThinkCredentials {
+        source_model: request_model.to_string(),
+        kind,
+    }
+}
+
+/// The thinking block currently open in the pump.
+///
+/// One thinking block = one `ThinkPart` on the engine side (thinking-replay
+/// ADR-006), so the pump accumulates the block's text and holds the
+/// credential the block was issued with until the block closes. Keeping the
+/// credential here — rather than as a free-floating queue — is what makes a
+/// credential's owner unambiguous when a stream cuts between blocks.
+#[derive(Default)]
+struct PendingThinkBlock {
+    /// The open block's thinking text so far.
+    text: String,
+    /// The credential this block was issued with, if any.
+    credential: Option<ThinkCredentials>,
+}
+
+/// Forward the accumulated text part and the open thinking block, in that
+/// order, clearing both. The caller is responsible for ordering: the
+/// block-level transcript interleaves `TextPart`/`ThinkPart`/`ToolCall` in
+/// emission order, matching the provider's content-block order.
+///
+/// The thinking block is emitted when it has text OR a credential: a
+/// credential-only block must land as its own `ThinkPart` (the engine pairs
+/// the credential with it) or the credential would outlive the block it
+/// belongs to.
 async fn flush_text_parts(
     text_buffer: &mut String,
-    think_buffer: &mut String,
+    think_block: &mut PendingThinkBlock,
     tx: &mpsc::Sender<LlmEvent>,
 ) {
     if !text_buffer.is_empty()
@@ -223,16 +352,26 @@ async fn flush_text_parts(
     {
         return;
     }
-    if !think_buffer.is_empty()
+    if !think_block.is_empty()
         && tx
             .send(LlmEvent::ThinkPart {
-                text: std::mem::take(think_buffer),
+                text: std::mem::take(&mut think_block.text),
             })
             .await
             .is_err()
     {
         // Consumer dropped — nothing more to flush; the caller's next send
         // will detect the error and break the pump loop.
+        return;
+    }
+    think_block.credential = None;
+}
+
+impl PendingThinkBlock {
+    /// Whether the open block carries anything that must reach the engine as
+    /// a block-level part.
+    fn is_empty(&self) -> bool {
+        self.text.is_empty() && self.credential.is_none()
     }
 }
 
@@ -323,4 +462,34 @@ fn decode_data_url(data_url: &str) -> Option<String> {
     let (_, payload) = data_url.split_once(',')?;
     let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, payload).ok()?;
     String::from_utf8(bytes).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use mirri_core::message::ThinkCredentialKind;
+    use mirri_kosong::provider::ThinkCredentialWireKind;
+
+    use super::assemble_think_credential;
+
+    #[test]
+    fn should_bind_credentials_to_the_request_model_when_the_stream_omits_one() {
+        let kind = ThinkCredentialWireKind::Signature("sig-1".into());
+        let creds = assemble_think_credential(kind, "claude-sonnet-4-5", "");
+        assert_eq!(creds.source_model, "claude-sonnet-4-5");
+        assert_eq!(creds.kind, ThinkCredentialKind::Signature("sig-1".into()));
+    }
+
+    #[test]
+    fn should_bind_credentials_to_the_request_model_when_the_stream_names_a_different_one() {
+        // Given a vendor stream that reports the served model under a
+        // different spelling than the request (a dated snapshot suffix, a
+        // proxy alias)
+        let kind = ThinkCredentialWireKind::EncryptedContent("enc-1".into());
+        let creds = assemble_think_credential(kind, "gpt-5", "gpt-5-2026-01-01");
+
+        // Then the credential's isolation key is the model WE asked for, the
+        // one the replay-time isolation check compares against — a
+        // self-issued credential can never be dropped for a spelling skew
+        assert_eq!(creds.source_model, "gpt-5");
+    }
 }

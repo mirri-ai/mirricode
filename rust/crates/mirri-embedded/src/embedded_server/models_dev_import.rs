@@ -155,19 +155,168 @@ fn models_dev_thinking_options(raw: &Value) -> ThinkingOptions {
     }
 }
 
+/// models.dev v2: model row carries a per-endpoint `api` map.
+fn is_models_dev_v2_model(raw: &Value) -> bool {
+    raw.get("api")
+        .and_then(Value::as_object)
+        .is_some_and(|apis| !apis.is_empty())
+}
+
+/// models.dev v2 `api.<endpoint>.capabilities.tools.search` for the catalog
+/// provider's resolved Mirri wire type.
+fn v2_provider_tool_search(raw: &Value, catalog_wire: Option<&str>) -> bool {
+    let Some(wire) = catalog_wire else {
+        return false;
+    };
+    let api_key = match wire {
+        "anthropic" => "messages",
+        "openai_responses" => "responses",
+        _ => return false,
+    };
+    raw.pointer(&format!("/api/{api_key}/capabilities/tools/search"))
+        .and_then(Value::as_bool)
+        == Some(true)
+}
+
+fn v2_thinking_options(raw: &Value) -> ThinkingOptions {
+    let Some(reasoning) = raw.pointer("/capabilities/reasoning").and_then(Value::as_object) else {
+        return ThinkingOptions {
+            efforts: None,
+            has_toggle: false,
+            has_none_tier: false,
+        };
+    };
+    let has_toggle = reasoning
+        .get("toggle")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut has_none_tier = false;
+    let efforts = reasoning
+        .get("effort")
+        .and_then(Value::as_array)
+        .and_then(|values| {
+            let selectable: Vec<String> = values
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|value| {
+                    if value.trim().eq_ignore_ascii_case("none") {
+                        has_none_tier = true;
+                        false
+                    } else {
+                        !value.is_empty()
+                    }
+                })
+                .map(str::to_string)
+                .collect();
+            if selectable.is_empty() {
+                None
+            } else {
+                Some(selectable)
+            }
+        });
+    ThinkingOptions {
+        efforts,
+        has_toggle,
+        has_none_tier,
+    }
+}
+
+/// Derive alias fields from a models.dev **v2** model row.
+fn models_dev_v2_alias_record(
+    raw: &Value,
+    catalog_wire: Option<&str>,
+) -> Option<ModelsDevAliasRecord> {
+    let context = raw.pointer("/limit/context").and_then(Value::as_u64)?;
+    if context == 0 || !is_usable_chat_model(raw) {
+        return None;
+    }
+    let inputs = raw.pointer("/modalities/input").and_then(Value::as_array);
+    let input_has =
+        |kind: &str| inputs.is_some_and(|list| list.iter().any(|m| m.as_str() == Some(kind)));
+    let thinking_options = v2_thinking_options(raw);
+    let mut capabilities = Vec::new();
+    if input_has("image") {
+        capabilities.push("image_in".to_string());
+    }
+    if input_has("video") {
+        capabilities.push("video_in".to_string());
+    }
+    if input_has("audio") {
+        capabilities.push("audio_in".to_string());
+    }
+    let reasoning = raw
+        .pointer("/capabilities/reasoning/supported")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if reasoning || thinking_options.efforts.is_some() || thinking_options.has_toggle {
+        capabilities.push("thinking".to_string());
+    }
+    let tools_supported = raw
+        .pointer("/capabilities/tools/supported")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    if tools_supported {
+        capabilities.push("tool_use".to_string());
+    }
+    if v2_provider_tool_search(raw, catalog_wire) {
+        capabilities.push(mirri_core::model_catalog::PROVIDER_TOOL_SEARCH_CAPABILITY.to_string());
+    }
+    // legacy v1 key on a v2 row (manual catalog edits)
+    if raw.get("dynamically_loaded_tools").and_then(Value::as_bool) == Some(true) {
+        capabilities.push("dynamically_loaded_tools".to_string());
+    }
+    let has_off_option = thinking_options.has_toggle || thinking_options.has_none_tier;
+    if !has_off_option && reasoning {
+        capabilities.push(mirri_core::thinking_dialect::ALWAYS_THINKING.to_string());
+    }
+    let thinking_off = if thinking_options.has_none_tier && !thinking_options.has_toggle {
+        Some(mirri_core::thinking_dialect::ThinkingDialect::ReasoningEffort.as_str())
+    } else {
+        None
+    };
+    Some(ModelsDevAliasRecord {
+        context,
+        capabilities,
+        max_output_size: raw
+            .pointer("/limit/output")
+            .and_then(Value::as_u64)
+            .filter(|output| *output > 0),
+        reasoning_key: raw
+            .get("interleaved")
+            .and_then(Value::as_object)
+            .and_then(|interleaved| interleaved.get("field"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|field| !field.is_empty())
+            .map(str::to_string),
+        support_efforts: thinking_options.efforts,
+        thinking_off,
+    })
+}
+
 /// Derive one directory model's alias fields — `None` marks an unusable
 /// chat model the import skips (the TS `modelsDevModelToCapability`
-/// returning `undefined`). The mapping is the TS baseline:
-/// - `tool_use` = `tool_call != false` (an absent declaration defaults to
-///   callable — the TS `model.tool_call ?? true`);
-/// - `thinking` = `reasoning == true` OR effort tiers exist OR a toggle
-///   exists;
-/// - `image_in`/`video_in`/`audio_in` from `modalities.input`;
-/// - `dynamically_loaded_tools` only when explicitly `true`;
-/// - `maxOutputSize` = a positive `limit.output`;
-/// - `reasoningKey` = `interleaved.field` (trimmed, non-empty);
-/// - `supportEfforts` = the effort tiers minus the 'none' tier.
+/// returning `undefined`). Dispatches v1 vs v2 by model shape; v2 maps
+/// `tools.search` to [`mirri_core::model_catalog::PROVIDER_TOOL_SEARCH_CAPABILITY`].
+#[allow(dead_code)] // Import entry; covered by unit tests in this module.
 pub(super) fn models_dev_alias_record(raw: &Value) -> Option<ModelsDevAliasRecord> {
+    models_dev_alias_record_with_wire(raw, None)
+}
+
+/// Like [`models_dev_alias_record`], but with the parent catalog entry's
+/// resolved Mirri wire (`anthropic`, `openai_responses`, …) for v2 search gating.
+pub(super) fn models_dev_alias_record_with_wire(
+    raw: &Value,
+    catalog_wire: Option<&str>,
+) -> Option<ModelsDevAliasRecord> {
+    if is_models_dev_v2_model(raw) {
+        return models_dev_v2_alias_record(raw, catalog_wire);
+    }
+    models_dev_v1_alias_record(raw)
+}
+
+/// models.dev **v1** model row (legacy flat shape).
+fn models_dev_v1_alias_record(raw: &Value) -> Option<ModelsDevAliasRecord> {
     let context = raw.pointer("/limit/context").and_then(Value::as_u64)?;
     if context == 0 {
         return None;
@@ -480,6 +629,59 @@ mod tests {
         assert_eq!(record.thinking_off, None);
         // And the model is not marked always-thinking
         assert!(!record.capabilities.iter().any(|c| c == "always_thinking"));
+    }
+
+    #[test]
+    fn should_map_v2_tools_search_to_provider_tool_search_when_wire_is_anthropic() {
+        let record = models_dev_alias_record_with_wire(
+            &json!({
+                "id": "claude-sonnet-4-6",
+                "limit": { "context": 200000 },
+                "modalities": { "input": ["text"], "output": ["text"] },
+                "capabilities": { "tools": { "supported": true } },
+                "api": {
+                    "messages": {
+                        "capabilities": { "tools": { "search": true } }
+                    }
+                }
+            }),
+            Some("anthropic"),
+        )
+        .expect("v2 anthropic row is usable");
+        assert!(record.capabilities.iter().any(|c| {
+            c == mirri_core::model_catalog::PROVIDER_TOOL_SEARCH_CAPABILITY
+        }));
+    }
+
+    #[test]
+    fn should_omit_provider_tool_search_on_v2_when_wire_is_openai_chat() {
+        let record = models_dev_alias_record_with_wire(
+            &json!({
+                "id": "gpt-5.4",
+                "limit": { "context": 200000 },
+                "modalities": { "input": ["text"], "output": ["text"] },
+                "capabilities": { "tools": { "supported": true } },
+                "api": {
+                    "responses": {
+                        "capabilities": { "tools": { "search": true } }
+                    }
+                }
+            }),
+            Some("openai"),
+        )
+        .expect("v2 openai chat row is usable");
+        assert!(!record.capabilities.iter().any(|c| {
+            c == mirri_core::model_catalog::PROVIDER_TOOL_SEARCH_CAPABILITY
+        }));
+    }
+
+    #[test]
+    fn should_still_parse_v1_rows_when_api_map_is_absent() {
+        assert!(models_dev_alias_record_with_wire(
+            &json!({ "id": "legacy", "limit": { "context": 8000 }, "tool_call": true }),
+            Some("anthropic"),
+        )
+        .is_some());
     }
 
 }

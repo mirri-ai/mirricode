@@ -1,5 +1,5 @@
 {
- "_source": "https://models.dev/api.json",
+ "_source": "https://models.dev/experimental/v2.0/api.json (bootstrap body: v1-trimmed snapshot until refresh)",
  "_fetched_at": "2026-10-12T15:59:14Z",
  "_license": "See https://models.dev — community directory data",
  "_note": "Bundled bootstrap snapshot; field-trimmed and provider-curated for the ~400KB budget; runtime refresh replaces it with the full live directory.",
@@ -61,7 +61,8 @@
        "xhigh"
       ]
      }
-    ]
+    ],
+    "dynamically_loaded_tools": true
    },
    "gpt-5.4-pro": {
     "name": "GPT-5.4 Pro",
@@ -1956,6 +1957,7 @@
      "output": 393216
     },
     "tool_call": true,
+    "dynamically_loaded_tools": true,
     "reasoning": true,
     "modalities": {
      "input": [
@@ -5626,6 +5628,7 @@
      "output": 64000
     },
     "tool_call": true,
+    "dynamically_loaded_tools": true,
     "reasoning": true,
     "modalities": {
      "input": [
@@ -5991,6 +5994,7 @@
      "output": 128000
     },
     "tool_call": true,
+    "dynamically_loaded_tools": true,
     "reasoning": true,
     "modalities": {
      "input": [

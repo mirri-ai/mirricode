@@ -6,6 +6,9 @@ use crate::llm::LlmUsage;
 use crate::message::{ContentPart, ImageUrlData, Message};
 use crate::origin::PromptOrigin;
 use crate::todo::{TodoItem, TodoStatus};
+use crate::turn_flow::injection::tools_diff::{
+    CATALOG_NAMES_PER_LINE, MCP_UNIFIED_FACADE_GUIDANCE, SELECT_TOOLS_GUIDANCE,
+};
 
 struct StaticInjector {
     text: Option<String>,
@@ -894,9 +897,33 @@ fn should_not_inject_when_the_gate_is_unset_regardless_of_thresholds() {
 // ToolsDiffInjector
 // -----------------------------------------------------------------------
 
+/// Build an injector for a caller with no resident tier — the announcement's
+/// original shape (snapshot + catalog + disclosure).
+fn tools_diff(
+    current_tools: Vec<String>,
+    catalog: Vec<(String, Vec<String>)>,
+    disclosure_enabled: bool,
+) -> ToolsDiffInjector {
+    ToolsDiffInjector::new(
+        current_tools,
+        catalog,
+        Vec::new(),
+        std::collections::HashSet::new(),
+        disclosure_enabled,
+        false,
+    )
+}
+
 #[test]
 fn should_announce_added_tools_when_tools_are_added_to_turn() {
-    let injector = ToolsDiffInjector::new(vec!["Read".into(), "Write".into()], true);
+    let injector = ToolsDiffInjector::new(
+        vec!["Read".into(), "Write".into()],
+        Vec::new(),
+        Vec::new(),
+        std::collections::HashSet::new(),
+        true,
+        false,
+    );
     let memory = ContextMemory::new();
 
     let result = injector.inject(&memory);
@@ -911,7 +938,11 @@ fn should_announce_added_tools_when_tools_are_added_to_turn() {
 fn should_preserve_current_tool_order_verbatim_when_announcing_added_tools() {
     let injector = ToolsDiffInjector::new(
         vec!["Bash".into(), "Grep".into(), "Read".into(), "Write".into()],
+        Vec::new(),
+        Vec::new(),
+        std::collections::HashSet::new(),
         true,
+        false,
     );
     let memory = ContextMemory::new();
 
@@ -926,7 +957,7 @@ fn should_preserve_current_tool_order_verbatim_when_announcing_added_tools() {
 #[test]
 fn should_announce_removed_tools_when_tools_are_removed_from_turn() {
     // History has an announcement of Read and Write, current has only Read.
-    let injector = ToolsDiffInjector::new(vec!["Read".into()], true);
+    let injector = tools_diff(vec!["Read".into()], Vec::new(), true);
     let mut memory = ContextMemory::new();
     memory.append_system_reminder("<tools_added>\nRead\nWrite\n</tools_added>".to_string());
 
@@ -940,7 +971,14 @@ fn should_announce_removed_tools_when_tools_are_removed_from_turn() {
 #[test]
 fn should_not_announce_when_no_changes() {
     // History has an announcement of Read and Write, current has both.
-    let injector = ToolsDiffInjector::new(vec!["Read".into(), "Write".into()], true);
+    let injector = ToolsDiffInjector::new(
+        vec!["Read".into(), "Write".into()],
+        Vec::new(),
+        Vec::new(),
+        std::collections::HashSet::new(),
+        true,
+        false,
+    );
     let mut memory = ContextMemory::new();
     memory.append_system_reminder("<tools_added>\nRead\nWrite\n</tools_added>".to_string());
 
@@ -955,7 +993,14 @@ fn should_fold_previous_announcements_when_history_contains_announcements() {
     // After folding: announced = {Write} (Read was added then removed).
     // Current = {Read, Write}.
     // Added: Read (not in announced). Removed: none.
-    let injector = ToolsDiffInjector::new(vec!["Read".into(), "Write".into()], true);
+    let injector = ToolsDiffInjector::new(
+        vec!["Read".into(), "Write".into()],
+        Vec::new(),
+        Vec::new(),
+        std::collections::HashSet::new(),
+        true,
+        false,
+    );
     let mut memory = ContextMemory::new();
     memory.append_system_reminder("<tools_added>\nRead\n</tools_added>".to_string());
     memory.append_system_reminder("<tools_removed>\nRead\n</tools_removed>".to_string());
@@ -976,7 +1021,14 @@ fn should_fold_tools_added_when_origin_is_system_trigger() {
     // After folding: announced = {tool_a, tool_b}, current = {tool_a, tool_c}.
     // Added: tool_c (in current, not announced). Removed: tool_b (announced,
     // not current).
-    let injector = ToolsDiffInjector::new(vec!["tool_a".into(), "tool_c".into()], true);
+    let injector = ToolsDiffInjector::new(
+        vec!["tool_a".into(), "tool_c".into()],
+        Vec::new(),
+        Vec::new(),
+        std::collections::HashSet::new(),
+        true,
+        false,
+    );
     let mut memory = ContextMemory::new();
 
     // A real user message so the memory is not empty.
@@ -1025,7 +1077,7 @@ fn should_fold_tools_added_when_origin_is_system_trigger() {
 // then the select_tools instruction tail is omitted
 #[test]
 fn should_omit_select_tools_tail_when_disclosure_is_disabled() {
-    let injector = ToolsDiffInjector::new(vec!["Read".into()], false);
+    let injector = tools_diff(vec!["Read".into()], Vec::new(), false);
     let memory = ContextMemory::new();
 
     let result = injector.inject(&memory);
@@ -1044,7 +1096,7 @@ fn should_omit_select_tools_tail_when_disclosure_is_disabled() {
 // then the select_tools instruction tail is kept verbatim
 #[test]
 fn should_keep_select_tools_tail_when_disclosure_is_enabled() {
-    let injector = ToolsDiffInjector::new(vec!["Read".into()], true);
+    let injector = tools_diff(vec!["Read".into()], Vec::new(), true);
     let memory = ContextMemory::new();
 
     let result = injector.inject(&memory);
@@ -1056,13 +1108,34 @@ fn should_keep_select_tools_tail_when_disclosure_is_enabled() {
     ));
 }
 
+#[test]
+fn should_use_facade_guidance_tail_when_unified_facade_is_enabled() {
+    let injector = ToolsDiffInjector::new(
+        vec!["jira_get_issue".into()],
+        Vec::new(),
+        Vec::new(),
+        std::collections::HashSet::new(),
+        true,
+        true,
+    );
+    let text = injector.inject(&ContextMemory::new()).expect("announcement");
+    assert!(text.contains(MCP_UNIFIED_FACADE_GUIDANCE));
+    assert!(!text.contains("Use the select_tools tool"));
+}
+
 // Given a tools snapshot carrying an MCP glob pattern alongside real tool
 // names, when the first announcement is injected, then the pattern is not
 // announced as a tool (it is a whitelist directive, not a callable name)
 #[test]
 fn should_not_announce_glob_patterns_as_tools() {
-    let injector =
-        ToolsDiffInjector::new(vec!["Read".into(), "Write".into(), "mcp__*".into()], false);
+    let injector = ToolsDiffInjector::new(
+        vec!["Read".into(), "Write".into(), "mcp__*".into()],
+        Vec::new(),
+        Vec::new(),
+        std::collections::HashSet::new(),
+        false,
+        false,
+    );
     let memory = ContextMemory::new();
 
     let result = injector.inject(&memory);
@@ -1071,4 +1144,644 @@ fn should_not_announce_glob_patterns_as_tools() {
     assert!(text.contains("Read"));
     assert!(text.contains("Write"));
     assert!(!text.contains("mcp__*"));
+}
+
+// -----------------------------------------------------------------------
+// ToolsDiffInjector — bucketed catalog (US6.2)
+// -----------------------------------------------------------------------
+
+/// Build `count` MCP-qualified tool names for one server, lexicographically
+/// ordered so the catalog's own sort and these fixtures agree.
+fn mcp_names(server: &str, count: usize) -> Vec<String> {
+    (0..count)
+        .map(|index| format!("mcp__{server}__tool_{index:03}"))
+        .collect()
+}
+
+/// The catalog block's lines, without the tag wrapper.
+fn catalog_lines(text: &str) -> Vec<&str> {
+    match text.split_once("<tools_catalog>\n") {
+        Some((_, rest)) => rest
+            .split_once("</tools_catalog>")
+            .expect("catalog block is closed")
+            .0
+            .lines()
+            .collect(),
+        None => Vec::new(),
+    }
+}
+
+/// Given two servers — one with 100 deferred tools, one with 3 — and an empty
+/// history,
+/// When the first announcement is injected,
+/// Then the catalog is one block of exactly one line per server, the 100-tool
+/// server lists only its first [`CATALOG_NAMES_PER_LINE`] names behind an
+/// `… (100 tools)` note, and the whole announcement stays inside a per-server
+/// byte budget — the catalog is priced by servers, not by tools.
+#[test]
+fn should_emit_one_bucketed_line_per_server_with_tool_names_truncated_at_twenty() {
+    let jira = mcp_names("jira", 100);
+    let slack = mcp_names("slack", 3);
+    let mut snapshot = jira.clone();
+    snapshot.extend(slack.iter().cloned());
+    let injector = ToolsDiffInjector::new(
+        snapshot,
+        vec![
+            ("jira".into(), jira.clone()),
+            ("slack".into(), slack.clone()),
+        ],
+        Vec::new(),
+        std::collections::HashSet::new(),
+        true,
+        false,
+    );
+
+    let text = injector
+        .inject(&ContextMemory::new())
+        .expect("a first turn with deferred tools announces them");
+
+    // ① Exactly one catalog block, one line per server, in catalog order.
+    let lines = catalog_lines(&text);
+    assert_eq!(
+        lines.len(),
+        2,
+        "one catalog line per server, not per tool: {text}"
+    );
+    assert_eq!(
+        lines[0],
+        format!(
+            "jira: {} … (100 tools)",
+            jira[..CATALOG_NAMES_PER_LINE].join(", ")
+        ),
+        "the 100-tool server lists its first 20 names and its total"
+    );
+    assert_eq!(
+        lines[1],
+        format!("slack: {}", slack.join(", ")),
+        "a small server lists every name and carries no note"
+    );
+
+    // ② The whole announcement is two lines' worth of bytes plus the fixed
+    // furniture and guidance — the budget is per server, so the 100th tool
+    // costs the same as the 21st.
+    let budget = CATALOG_BLOCK_FURNITURE
+        + "jira: ".len()
+        + names_bytes(&jira[..CATALOG_NAMES_PER_LINE])
+        + " … (100 tools)\n".len()
+        + "slack: ".len()
+        + names_bytes(&slack)
+        + "\n".len()
+        + "\n\n".len()
+        + SELECT_TOOLS_GUIDANCE.len();
+    assert!(
+        text.len() <= budget,
+        "announcement must not grow with the tool count: {} bytes for {} tools, budget {budget} — {text}",
+        text.len(),
+        100 + 3,
+    );
+
+    // ③ No tool contract text rides along: names only.
+    assert!(
+        !text.contains("description") && !text.contains("\"type\""),
+        "the catalog names tools, it does not describe them: {text}"
+    );
+}
+
+/// Bytes a name list occupies once joined: names plus one `, ` per join.
+fn names_bytes(names: &[String]) -> usize {
+    names.iter().map(String::len).sum::<usize>() + 2 * names.len().saturating_sub(1)
+}
+
+/// The catalog block's fixed bytes: the opening tag and its newline.
+const CATALOG_BLOCK_FURNITURE: usize = "<tools_catalog>\n</tools_catalog>\n".len();
+/// Given a server with 3 tools and one with 100,
+/// When each is announced on its own,
+/// Then both catalog blocks are one line and the 100-tool line lists exactly
+/// the cap — the line's width is the cap, not the tool count.
+#[test]
+fn should_cap_each_catalog_line_at_the_per_line_name_budget() {
+    let small = mcp_names("slack", 3);
+    let large = mcp_names("jira", 100);
+    let small_text = tools_diff(small.clone(), vec![("slack".into(), small.clone())], true)
+        .inject(&ContextMemory::new())
+        .expect("announcement");
+    let large_text = tools_diff(large.clone(), vec![("jira".into(), large)], true)
+        .inject(&ContextMemory::new())
+        .expect("announcement");
+
+    assert_eq!(catalog_lines(&small_text).len(), 1);
+    let large_lines = catalog_lines(&large_text);
+    assert_eq!(large_lines.len(), 1, "still one line: {large_text}");
+    assert_eq!(
+        large_lines[0].matches(", ").count() + 1,
+        CATALOG_NAMES_PER_LINE,
+        "exactly the cap is listed: {}",
+        large_lines[0]
+    );
+    assert!(large_lines[0].ends_with("… (100 tools)"));
+}
+
+/// Given the first turn already published a server's line,
+/// When the next turn's bucket is unchanged,
+/// Then nothing is announced — a catalog line is drawn once, not once a turn.
+#[test]
+fn should_not_repeat_the_catalog_when_the_buckets_are_unchanged() {
+    let jira = mcp_names("jira", 2);
+    let injector = tools_diff(jira.clone(), vec![("jira".into(), jira)], true);
+    let mut memory = ContextMemory::new();
+    let first = injector
+        .inject(&memory)
+        .expect("the first turn announces the catalog");
+    memory.append_system_reminder(first);
+
+    assert!(
+        injector.inject(&memory).is_none(),
+        "an unchanged catalog is not re-announced"
+    );
+}
+
+/// Given a server the first turn published,
+/// When one more tool appears on it,
+/// Then the new tool is named in `<tools_added>` and the line is not redrawn —
+/// the model already knows where that server's tools come from.
+#[test]
+fn should_name_a_newly_added_tool_without_redrawing_its_servers_line() {
+    let before = mcp_names("jira", 2);
+    let mut after = before.clone();
+    after.push("mcp__jira__tool_999".into());
+    let injector = ToolsDiffInjector::new(
+        before.clone(),
+        vec![("jira".into(), before)],
+        Vec::new(),
+        std::collections::HashSet::new(),
+        true,
+        false,
+    );
+    let mut memory = ContextMemory::new();
+    let first = injector.inject(&memory).expect("first announcement");
+    memory.append_system_reminder(first);
+
+    let injector = tools_diff(after.clone(), vec![("jira".into(), after)], true);
+    let text = injector.inject(&memory).expect("the new tool is news");
+
+    assert!(text.contains("<tools_added>"), "added block: {text}");
+    assert!(text.contains("mcp__jira__tool_999"));
+    assert!(
+        !text.contains("<tools_catalog>"),
+        "the server's line already exists: {text}"
+    );
+}
+
+/// Given a server the first turn published,
+/// When one of its deferred tools disappears,
+/// Then it is named in `<tools_removed>`.
+#[test]
+fn should_name_a_withdrawn_tool_when_it_leaves_the_available_set() {
+    let before = mcp_names("jira", 3);
+    let after = mcp_names("jira", 2);
+    let injector = ToolsDiffInjector::new(
+        before.clone(),
+        vec![("jira".into(), before)],
+        Vec::new(),
+        std::collections::HashSet::new(),
+        true,
+        false,
+    );
+    let mut memory = ContextMemory::new();
+    let first = injector.inject(&memory).expect("first announcement");
+    memory.append_system_reminder(first);
+
+    let injector = tools_diff(after.clone(), vec![("jira".into(), after)], true);
+    let text = injector.inject(&memory).expect("the withdrawal is news");
+
+    assert!(text.contains("<tools_removed>"), "removed block: {text}");
+    assert!(text.contains("mcp__jira__tool_002"));
+}
+
+/// Given the first turn published one server and a second server connects
+/// afterwards,
+/// When the next announcement is injected,
+/// Then the late server gets its own catalog line rather than a name list —
+/// MCP connects settle in the background, so a cold start routinely publishes
+/// its first server while the rest are still coming up.
+#[test]
+fn should_announce_a_late_connecting_server_as_its_own_catalog_line() {
+    let slack = mcp_names("slack", 2);
+    let injector = tools_diff(slack.clone(), vec![("slack".into(), slack)], true);
+    let mut memory = ContextMemory::new();
+    let first = injector.inject(&memory).expect("first announcement");
+    memory.append_system_reminder(first);
+
+    let jira = mcp_names("jira", 30);
+    let mut snapshot = mcp_names("slack", 2);
+    snapshot.extend(jira.iter().cloned());
+    let injector = ToolsDiffInjector::new(
+        snapshot,
+        vec![
+            ("slack".into(), mcp_names("slack", 2)),
+            ("jira".into(), jira),
+        ],
+        Vec::new(),
+        std::collections::HashSet::new(),
+        true,
+        false,
+    );
+    let text = injector.inject(&memory).expect("the late server is news");
+
+    let lines = catalog_lines(&text);
+    assert_eq!(lines.len(), 1, "only the new server is drawn: {text}");
+    assert!(
+        lines[0].starts_with("jira: ") && lines[0].ends_with("… (30 tools)"),
+        "the late server arrives as one truncated line: {}",
+        lines[0]
+    );
+    assert!(
+        !text.contains("<tools_added>"),
+        "its tools are covered by its line, not named: {text}"
+    );
+}
+
+/// Given a 100-tool server whose line truncated,
+/// When the server gains one more tool,
+/// Then the catalog reports the new count on its one line and names nothing —
+/// the model cannot tell an arriving tool from one the line withheld, so the
+/// count is the honest signal.
+#[test]
+fn should_report_growth_of_a_truncated_bucket_as_a_count_change() {
+    let before = mcp_names("jira", 100);
+    let mut after = before.clone();
+    after.push("mcp__jira__tool_999".into());
+    let injector = ToolsDiffInjector::new(
+        before.clone(),
+        vec![("jira".into(), before)],
+        Vec::new(),
+        std::collections::HashSet::new(),
+        true,
+        false,
+    );
+    let mut memory = ContextMemory::new();
+    let first = injector.inject(&memory).expect("first announcement");
+    memory.append_system_reminder(first);
+
+    let injector = tools_diff(after.clone(), vec![("jira".into(), after.clone())], true);
+    let text = injector.inject(&memory).expect("the growth is news");
+
+    let lines = catalog_lines(&text);
+    assert_eq!(lines.len(), 1, "still one line: {text}");
+    assert!(
+        lines[0].ends_with("… (101 tools)"),
+        "the count carries the growth: {}",
+        lines[0]
+    );
+    assert!(
+        !text.contains("<tools_added>"),
+        "no name list for a bucket the line truncated: {text}"
+    );
+}
+
+/// Given a truncated bucket whose line was published,
+/// When the bucket shrinks,
+/// Then the line is redrawn with the new count — the catalog is the model's
+/// one durable statement about that server, so it must not keep claiming a
+/// size the server no longer has.
+#[test]
+fn should_redraw_a_truncated_bucket_when_it_shrinks() {
+    let before = mcp_names("jira", 100);
+    let after = mcp_names("jira", 99);
+    let injector = ToolsDiffInjector::new(
+        before.clone(),
+        vec![("jira".into(), before)],
+        Vec::new(),
+        std::collections::HashSet::new(),
+        true,
+        false,
+    );
+    let mut memory = ContextMemory::new();
+    let first = injector.inject(&memory).expect("first announcement");
+    memory.append_system_reminder(first);
+
+    let injector = tools_diff(after.clone(), vec![("jira".into(), after)], true);
+    let text = injector.inject(&memory).expect("the shrink is news");
+
+    let lines = catalog_lines(&text);
+    assert_eq!(lines.len(), 1, "still one line: {text}");
+    assert!(
+        lines[0].ends_with("… (99 tools)"),
+        "the line restates the current size: {}",
+        lines[0]
+    );
+    assert!(
+        !text.contains("<tools_added>") && !text.contains("<tools_removed>"),
+        "the count carries it, without turning into a name list: {text}"
+    );
+}
+
+/// Given a truncated bucket whose line was published,
+/// When the bucket is unchanged,
+/// Then nothing is announced — a count that did not move is not news.
+#[test]
+fn should_stay_silent_when_a_truncated_bucket_is_unchanged() {
+    let jira = mcp_names("jira", 100);
+    let injector = tools_diff(jira.clone(), vec![("jira".into(), jira)], true);
+    let mut memory = ContextMemory::new();
+    let first = injector.inject(&memory).expect("first announcement");
+    memory.append_system_reminder(first);
+
+    assert!(injector.inject(&memory).is_none());
+}
+
+/// Given a bucket that grew past one line between turns,
+/// When the next announcement is injected,
+/// Then its line is redrawn truncated — the catalog never spends more than a
+/// line on one server, however many tools it gained.
+#[test]
+fn should_switch_a_bucket_to_a_truncated_line_when_it_outgrows_the_cap() {
+    let before = mcp_names("jira", 2);
+    let after = mcp_names("jira", 25);
+    let injector = ToolsDiffInjector::new(
+        before.clone(),
+        vec![("jira".into(), before)],
+        Vec::new(),
+        std::collections::HashSet::new(),
+        true,
+        false,
+    );
+    let mut memory = ContextMemory::new();
+    let first = injector.inject(&memory).expect("first announcement");
+    memory.append_system_reminder(first);
+
+    let injector = tools_diff(after.clone(), vec![("jira".into(), after)], true);
+    let text = injector.inject(&memory).expect("the growth is news");
+
+    let lines = catalog_lines(&text);
+    assert_eq!(lines.len(), 1, "still one line: {text}");
+    assert!(
+        lines[0].ends_with("… (25 tools)"),
+        "the line switches to the truncated form: {}",
+        lines[0]
+    );
+}
+
+/// Given disclosure is off,
+/// When a catalog is injected,
+/// Then the buckets still announce and the select_tools guidance does not —
+/// the assembly point gates the injector on disclosure, but the injector's own
+/// switch must stay honest for callers that pass it.
+#[test]
+fn should_keep_the_bucketed_catalog_and_drop_the_guidance_when_disclosure_is_off() {
+    let jira = mcp_names("jira", 2);
+    let injector = tools_diff(jira.clone(), vec![("jira".into(), jira)], false);
+
+    let text = injector.inject(&ContextMemory::new()).expect("catalog");
+
+    assert_eq!(catalog_lines(&text).len(), 1);
+    assert!(!text.contains("Use the select_tools tool"));
+}
+
+/// Given a bucket that fits the cap exactly,
+/// When the first announcement is injected,
+/// Then the line lists every name with no truncation note — the note signals
+/// truncation, it is not per-server decoration.
+#[test]
+fn should_not_add_a_truncation_note_when_a_bucket_fits_the_cap_exactly() {
+    let jira = mcp_names("jira", CATALOG_NAMES_PER_LINE);
+    let injector = ToolsDiffInjector::new(
+        jira.clone(),
+        vec![("jira".into(), jira.clone())],
+        Vec::new(),
+        std::collections::HashSet::new(),
+        true,
+        false,
+    );
+
+    let text = injector.inject(&ContextMemory::new()).expect("catalog");
+
+    assert_eq!(
+        catalog_lines(&text),
+        vec![format!("jira: {}", jira.join(", "))],
+        "a bucket at the cap is listed in full: {text}"
+    );
+}
+
+/// Given a server whose name itself contains the catalog line's
+/// `label: names` separator (a real possibility — server names come from the
+/// user's `mcp.json` and are not sanitized; only the tool names are),
+/// When a turn publishes its line and a second turn reports nothing new,
+/// Then the line folds back into the same bucket it came from: the server is
+/// recognised, so the catalog is not redrawn, and no name is invented from
+/// the label's tail — the announcement is a fixed point over its own bytes.
+#[test]
+fn should_fold_a_catalog_line_back_into_its_bucket_when_the_server_name_contains_the_separator() {
+    let server = "db: primary";
+    let tools = mcp_names("db", 2);
+    let injector = ToolsDiffInjector::new(
+        tools.clone(),
+        vec![(server.to_string(), tools.clone())],
+        Vec::new(),
+        std::collections::HashSet::new(),
+        true,
+        false,
+    );
+    let mut memory = ContextMemory::new();
+    let first = injector.inject(&memory).expect("first announcement");
+    assert_eq!(
+        catalog_lines(&first),
+        vec![format!("{server}: {}", tools.join(", "))],
+        "the label keeps the server name verbatim: {first}"
+    );
+    memory.append_system_reminder(first);
+
+    let second = injector.inject(&memory);
+
+    assert!(
+        second.is_none(),
+        "an unchanged catalog must not be redrawn, and no phantom tool may \
+         surface from a misparsed label: {second:?}"
+    );
+}
+
+// -----------------------------------------------------------------------
+// ToolsDiffInjector — the resident tier already visible from the start
+// -----------------------------------------------------------------------
+
+/// A registry with a resident server (`jira`, a table member from
+/// registration) and a deferred one (`slack`). The resident tool is in
+/// neither the loadable snapshot nor the catalog — the shape that used to
+/// read as a first-turn arrival.
+fn resident_bound_manager() -> crate::tool_registry::ToolManager {
+    struct NamedMcpTool(&'static str);
+
+    impl crate::tool::Tool for NamedMcpTool {
+        fn name(&self) -> &str {
+            self.0
+        }
+        fn description(&self) -> &str {
+            "a fixture MCP tool"
+        }
+        fn parameters(&self) -> &serde_json::Value {
+            static SCHEMA: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
+            SCHEMA.get_or_init(|| serde_json::json!({ "type": "object", "properties": {} }))
+        }
+        fn resolve_execution(
+            &self,
+            _input: serde_json::Value,
+        ) -> crate::error::EngineResult<crate::tool::ToolExecution> {
+            Ok(crate::tool::ToolExecution::Error(
+                crate::tool::ToolErrorResult {
+                    message: "fixture tools never execute".to_string(),
+                },
+            ))
+        }
+    }
+
+    let mut manager = crate::tool_registry::ToolManager::new();
+    manager.set_disclosure(true);
+    manager.set_resident_servers(vec!["jira".to_string()]);
+    manager.register_mcp_tool(
+        "jira".to_string(),
+        std::sync::Arc::new(NamedMcpTool("mcp__jira__create")),
+    );
+    manager.register_mcp_tool(
+        "slack".to_string(),
+        std::sync::Arc::new(NamedMcpTool("mcp__slack__post")),
+    );
+    manager
+}
+
+/// Assemble one turn's injector exactly the way `TurnFlow` does: the
+/// registry's three views plus the tier the model was last told about.
+fn injector_for(
+    manager: &crate::tool_registry::ToolManager,
+    seen: &ResidentTierMemory,
+) -> ToolsDiffInjector {
+    ToolsDiffInjector::new(
+        manager.loadable_dynamic_tool_names(),
+        manager.deferred_catalog_by_server(),
+        manager.resident_tool_names(),
+        seen.announced(),
+        manager.disclosure_enabled(),
+        manager.mcp_unified_facade_active(),
+    )
+}
+
+/// Given a registry with a resident server and a deferred one,
+/// When the resident tier the assembler hands over is read,
+/// Then it names the resident server's tools and nothing else.
+#[test]
+fn should_list_only_resident_tool_names_when_a_deferred_server_is_also_registered() {
+    let manager = resident_bound_manager();
+
+    assert_eq!(
+        manager.resident_tool_names(),
+        vec!["mcp__jira__create".to_string()],
+        "only the resident server's tools are visible from the start"
+    );
+}
+
+/// Given that same registry,
+/// When the first turn's injector is assembled the way the turn-flow does it,
+/// Then the resident server is not drawn as a catalog line and its tools are
+/// not named as added — while the deferred server's line still publishes.
+#[test]
+fn should_publish_only_the_deferred_catalog_when_the_registry_has_a_resident_server() {
+    let manager = resident_bound_manager();
+    let seen = ResidentTierMemory::new();
+
+    let text = injector_for(&manager, &seen)
+        .inject(&ContextMemory::new())
+        .expect("catalog");
+
+    assert_eq!(
+        catalog_lines(&text),
+        vec!["slack: mcp__slack__post".to_string()],
+        "only the deferred server is published: {text}"
+    );
+    assert!(
+        !text.contains("<tools_added>") && !text.contains("mcp__jira__create"),
+        "the resident tool is already visible: {text}"
+    );
+}
+
+/// Given the production two-turn path: turn 1 with the resident server up
+/// (nothing announced), then the server removed,
+/// When turn 2's injector is assembled,
+/// Then `<tools_removed>` names the resident tool — the model was told it
+/// holds that tool, so its disappearance is named rather than silent.
+#[test]
+fn should_name_a_withdrawn_resident_tool_when_its_server_is_removed_between_turns() {
+    let mut manager = resident_bound_manager();
+    let seen = ResidentTierMemory::new();
+
+    // Turn 1: the resident tool is a table member, so it is never named.
+    let first = injector_for(&manager, &seen).inject(&ContextMemory::new());
+    assert!(
+        !first
+            .as_deref()
+            .unwrap_or_default()
+            .contains("mcp__jira__create"),
+        "a resident tool is visible from the start: turn 1 must not name it: {first:?}"
+    );
+    // The flow records the tier the turn ran with (see `run_step_loop`).
+    seen.remember(&manager.resident_tool_names());
+
+    // Turn 2: the server disconnected, taking its tools with it.
+    manager.remove_mcp_tools_by_server("jira");
+    let text = injector_for(&manager, &seen)
+        .inject(&ContextMemory::new())
+        .expect("the withdrawal is news");
+
+    assert!(text.contains("<tools_removed>"), "removed block: {text}");
+    assert!(
+        text.contains("mcp__jira__create"),
+        "the tool the model holds as visible must be named when it goes: {text}"
+    );
+}
+
+/// Given a remembered resident tier that is still up,
+/// When a later turn injects,
+/// Then that tier is not named — remembering it must not turn it into news.
+#[test]
+fn should_announce_nothing_when_the_remembered_resident_tier_is_unchanged() {
+    let manager = resident_bound_manager();
+    let seen = ResidentTierMemory::new();
+    seen.remember(&manager.resident_tool_names());
+
+    let text = injector_for(&manager, &seen).inject(&ContextMemory::new());
+    assert!(
+        !text
+            .as_deref()
+            .unwrap_or_default()
+            .contains("mcp__jira__create"),
+        "a remembered resident that is still present is not news: {text:?}"
+    );
+}
+
+/// Given a deferred (non-resident) server alongside a resident one,
+/// When the first turn's announcement is injected,
+/// Then only the deferred server's catalog line is drawn — residency seeds the
+/// announced set without masking the deferred directory.
+#[test]
+fn should_draw_only_the_deferred_catalog_when_a_resident_tier_is_also_present() {
+    let resident = mcp_names("jira", 2);
+    let deferred = mcp_names("slack", 2);
+
+    let injector = ToolsDiffInjector::new(
+        [resident.clone(), deferred.clone()].concat(),
+        vec![("slack".to_string(), deferred.clone())],
+        resident,
+        std::collections::HashSet::new(),
+        true,
+        false,
+    );
+    let text = injector.inject(&ContextMemory::new()).expect("catalog");
+
+    assert_eq!(
+        catalog_lines(&text),
+        vec![format!("slack: {}", deferred.join(", "))],
+        "only the deferred server is published: {text}"
+    );
+    assert!(
+        !text.contains("<tools_added>") && !text.contains("mcp__jira__tool_000"),
+        "the resident tool is already visible: {text}"
+    );
 }

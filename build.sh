@@ -1,15 +1,14 @@
 #!/bin/bash
-# Mirri Code v3 Quality Gate (Rust core + web + desktop)
+# Mirri Code v3 — local full compile & test gate (no desktop packaging)
 #
 # Local counterpart to the CI workflow: it runs the same check surface as
-# `.github/workflows/ci.yml` where that surface applies locally, then builds
-# and packages the v3 stack:
+# `.github/workflows/ci.yml` where that surface applies locally. It does
+# **not** produce a desktop installer or install `mirri` into ~/.mirri-code;
+# for a clean ship build use `./package-desktop.sh` (after this passes).
 #
 #   static gates (pnpm gate, oxlint, root script tests, version check,
-#                 cargo-deny, typecheck) → rust core tests + clippy → web
-#   vitest incl. real-engine e2e → desktop vitest → rust core (mirri-cli, web
-#   SPA embedded via rust-embed) → Electron desktop (backend staging +
-#   electron-builder DMG)
+#                 cargo-deny, typecheck) → rust core tests + clippy + rustdoc
+#   → web vitest incl. real-engine e2e → desktop vitest
 #
 # Three intentional differences from CI:
 #   - `pnpm install` runs without `--frozen-lockfile` so a local dependency
@@ -17,7 +16,7 @@
 #   - `cargo deny` is skipped when the binary is not installed (CI installs it
 #     in its own job); the skip is reported in the final summary.
 # The web e2e suites run here but are skipped in CI's `pnpm test` — see the
-# Step 6/7 comment.
+# Step 7/8 comment.
 #
 # The web/desktop typecheck and tests do NOT need `build:packages` first: the
 # workspace packages they consume for tests (e2e-harness, protocol) export
@@ -27,7 +26,7 @@
 # Flags:
 #   -x, --skip-tests   skip all test phases (unified gate, oxlint, root script
 #                      tests, version check, cargo-deny, rust workspace tests,
-#                      clippy, web vitest, desktop vitest)
+#                      clippy, rustdoc, web vitest, desktop vitest)
 set -e
 
 cd "$(dirname "$0")"
@@ -45,7 +44,7 @@ done
 
 echo "=========================================="
 echo "  Mirri Code v3 Quality Gate"
-echo "  (rust core + web + desktop)"
+echo "  (compile + test — no packaging)"
 echo "=========================================="
 echo ""
 
@@ -53,9 +52,7 @@ echo ""
 echo "=== Step 0: Clean build artifacts ==="
 rm -rf apps/mirri-web/dist
 rm -rf apps/mirri-desktop/dist
-rm -rf apps/mirri-desktop/dist-app
-rm -rf apps/mirri-desktop/out
-echo "✓ Cleaned dist directories (rust/target kept for incremental builds)"
+echo "✓ Cleaned frontend build outputs (rust/target kept for incremental dev/test)"
 echo ""
 
 # Step 1: Install dependencies
@@ -117,61 +114,40 @@ if [ "$SKIP_TESTS" -ne 1 ]; then
   echo ""
 
   echo "=== Step 5: Rust clippy (deny warnings) ==="
-  cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets --locked -- -D warnings
+  cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets --all-features --locked -- -D warnings
+  echo ""
+
+  # Doc-link gate, mirroring the CI `Rustdoc (deny doc-link warnings)` step:
+  # `[workspace.lints.rustdoc]` denies broken intra-doc links, redundant
+  # explicit targets, invalid HTML tags and unescaped backticks, so a bad doc
+  # comment fails here rather than surfacing only in CI or a manual
+  # `cargo doc`.
+  echo "=== Step 6: Rustdoc (deny doc-link warnings) ==="
+  cargo doc --manifest-path rust/Cargo.toml --workspace --no-deps --all-features --locked
   echo ""
 
   # The web e2e suites drive the real rust server via rust/target/debug/mirri
   # (they self-skip with MIRRICODE_E2E_SKIP_RUST=1 when it is missing), so
   # build the debug binary first to make them actually run.
-  echo "=== Step 6: Build rust debug binary (for web e2e) ==="
+  echo "=== Step 7: Build rust debug binary (for web e2e) ==="
   cargo build --manifest-path rust/Cargo.toml -p mirri-cli --locked
   echo ""
 
-  echo "=== Step 7: Web tests (vitest, incl. rust-backend e2e) ==="
+  echo "=== Step 8: Web tests (vitest, incl. rust-backend e2e) ==="
   pnpm -C apps/mirri-web run test
   echo ""
 
-  echo "=== Step 8: Desktop tests (vitest) ==="
+  echo "=== Step 9: Desktop tests (vitest) ==="
   pnpm --filter @mirri-ai/mirri-desktop exec vitest run
   echo ""
 else
-  echo "=== Step 3-8: Skipped (-x) ==="
+  echo "=== Step 3-9: Skipped (-x) ==="
   echo ""
 fi
 
-# Step 9: Build the rust backend with the SPA embedded
-# (builds the web SPA → stages it into the rust-embed source dir →
-#  cargo build --profile dist --locked -p mirri-cli → stages the binary into
-#  apps/mirri-desktop/build/backend/<platform>-<arch>/)
-echo "=== Step 9: Build rust backend (SPA embedded) ==="
-pnpm -C apps/mirri-desktop run build:backend
-echo ""
-echo "Backend binary: apps/mirri-desktop/build/backend/$(node -e "process.stdout.write(process.platform + '-' + process.arch)")/mirri"
-echo ""
-
-# Step 10: Build the desktop DMG (electron-builder)
-# Produces an unsigned .dmg/.zip (and installers for the current platform) in
-# apps/mirri-desktop/dist-app/. before-pack.cjs stages the backend binary from
-# Step 9 into the app's resources.
-echo "=== Step 10: Build desktop installer ==="
-pnpm --filter @mirri-ai/mirri-desktop run dist
-echo ""
-echo "Desktop artifacts: apps/mirri-desktop/dist-app/"
-echo ""
-
-# Step 11: Install the all-in-one CLI binary (serve / web / print / acp)
-# into the user's Mirri bin directory, mirroring the packaged CLI layout.
-# --skip-build reuses the `target/dist` binary Step 9 already produced; the
-# script owns the install details this block used to duplicate — honoring
-# MIRRICODE_HOME, backing up the previous binary, ad-hoc re-signing on macOS
-# (a stale `com.apple.provenance` xattr gets the new binary killed at exec),
-# and smoke-testing `mirri --version`.
-echo "=== Step 11: Install CLI binary into <MIRRICODE_HOME|~/.mirri-code>/bin ==="
-./rust/scripts/replace-local-cli.sh --skip-build
-echo ""
-
 echo "=========================================="
 echo "  All steps passed! ✅"
+echo "  Package desktop: ./package-desktop.sh"
 if [ "$DENY_SKIPPED" -eq 1 ]; then
   echo "  NOTE: cargo-deny gate was SKIPPED (binary not installed)"
 fi

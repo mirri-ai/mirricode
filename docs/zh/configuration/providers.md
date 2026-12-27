@@ -107,6 +107,36 @@ base_url = "https://api.openai.com/v1"
 api_key = "sk-xxxxx"
 ```
 
+::: tip DeepSeek-flash 与 Responses 原生延迟加载
+DeepSeek 官方在 **Responses 兼容端点**（非 Chat Completions）提供 `tool_search` + `defer_loading`，Mirri 通过既有 `openai_responses` 适配器对接：将 `base_url` 指向 DeepSeek API，并对 `deepseek-flash` 在模型配置中声明 `dynamically_loaded_tools`（见 [配置文件](./config-files.md) 的 `progressive-disclosure` 与 `capabilities`）。Chat Completions 线（`type = "openai"` + `api.deepseek.com`）无官方延迟加载，仍走回退档。
+:::
+
+```toml
+[providers.deepseek-responses]
+type = "openai_responses"
+base_url = "https://api.deepseek.com/v1"
+api_key = "sk-xxxxx"
+
+[models."deepseek-flash"]
+provider = "deepseek-responses"
+model = "deepseek-flash"
+
+[models."deepseek-flash".capabilities]
+dynamically_loaded_tools = true
+```
+
+::: info DeepSeek Anthropic 兼容端点（开放登记）
+DeepSeek 亦提供 Anthropic Messages 兼容 `base_url`。Mirri 对 DeepSeek 的官方原生延迟加载接线在 **`type = "openai_responses"`**（见上文）；Anthropic 兼容线尚无经核验的 `defer_loading` 矩阵，**暂不作为原生披露线**——请使用 Responses 或 Chat Completions 回退档。
+:::
+
+```toml
+# 仅形态示例 — 该线在今日构建中未接线原生披露：
+[providers.deepseek-anthropic]
+type = "anthropic"
+base_url = "https://api.deepseek.com/anthropic"
+api_key = "sk-xxxxx"
+```
+
 ## `google-genai`
 
 用于直连 Google Gemini API。thinking、视觉及多模态能力按模型名自动识别。

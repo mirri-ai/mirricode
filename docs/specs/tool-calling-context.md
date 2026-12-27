@@ -1,6 +1,6 @@
 # 工具调用 — 现状盘点（Context）
 
-> 快照日期：2026-09-10 · §7 增补：2026-09-12（启用集有序 + 协作工具门控索引）· §6 增补：2026-11-02（rust 引擎工具级时间戳现状）· §6 落地注记：2026-11-02（ADR-7 实现合入）·
+> 快照日期：2026-09-10 · §7 增补：2026-09-12（启用集有序 + 协作工具门控索引）· §6 增补：2026-11-02（rust 引擎工具级时间戳现状）· §6 落地注记：2026-11-02（ADR-7 实现合入）· §8 新增：2026-12-22（动态工具披露：传输线现状 + provider 原生能力竞品快照）·
 > 本文只盘点**当前状态与痛点**，不含目标、不含决策（那些见 [tool-calling-requirements.md](tool-calling-requirements.md) / [tool-calling-architecture.md](tool-calling-architecture.md)）。
 > 代码事实基线：v2 = `packages/agent-core-v2/src/`；v1 = `packages/agent-core/src/`；协议 = `packages/protocol/src/`；消费端 = `apps/mirri-code` / `apps/mirri-web` / `apps/mirri-desktop`。
 > v1 标记约定：`[v1-source][legacy]` = 仅在 legacy 引擎路径（`MIRRICODE_LEGACY_FLAG` / acp-legacy）存活；已退役面在 §4 明列。
@@ -169,3 +169,83 @@
 Rust 内核（17 crates）工具域已有实现与对齐跟踪：RPC 面 `tool.list/call`、`agent.getTools` 与用户工具管理 `tool.listUserTools/setUserToolEnabled`（`register_user_tool` wire op 已闭环 2026-09-07）；事件面 `tool.call.delta`/`tool.progress` 已转正（对应 TS 缺口）；`ToolManager.enabled_tools_explicit` 白名单、`WorkspacePaths` 沙箱 allowlist（Read/Write/Edit/ReadMediaFile）、`tool_result_truncation`、`ToolInputDisplay::Diff` 映射等——详情以 [rust-core-design/ROADMAP.md](rust-core-design/ROADMAP.md) 与 [plan/rust-v2-method-parity.md](../../plan/rust-v2-method-parity.md) 为准（ROADMAP 已一句话引用，本文不复制）。
 
 2026-09-12 增补（`03c3ecb1`/`929983d9`）：**启用工具集稳定有序**——初始启用与运行期再启用均按字典序（`tool_registry/mod.rs:166,248-252`），工具增删公告（US6.2 形态）跨重启字节稳定，不击穿 provider 提示词缓存；**协作工具模式门控**——7 个 `Collaboration*` builtin 注册但默认对 LLM 隐藏，`collaboration.enter/exit` 宿主 RPC 整组开关（产品裁决与现状详见协作域 [collaboration-requirements.md](collaboration-requirements.md) SDR-003 / [collaboration-context.md](collaboration-context.md) §2）。
+
+## 8. 动态工具披露现状（2026-12-22 快照）
+
+> 本节盘点「工具 schema 如何进入 provider 请求」的现状与差距。目标与裁决见 requirements E6（SDR-011）与 architecture §7（ADR-10）。
+
+### 8.1 引擎层：能力存在但接线断裂
+
+- **披露三模式已实现**：`rust/crates/mirri-core/src/tool_select.rs`（All / Deferred / Selective；`ToolSelectService` 会话级服务，`agent_scope.rs:191` 创建，经 `tool_select()`（`agent_scope.rs:434`）向宿主暴露配置面）。
+- **`select_tools` 工具已实现**：`rust/crates/mirri-core/src/tools/select_tools.rs`——按名加载延迟工具；但只更新 `ToolSelectService`（`select_tools.rs:132-143`），**不触碰 `ToolManager` 的表重建**。
+- **接线断裂（核心差距）**：`ToolManager::set_disclosure`（`tool_registry/mod.rs:390`）与 `load_mcp_tool`（`tool_registry/mod.rs:396`）在生产路径**零调用**（仅测试出现）；`ToolSelectService` 与 `ToolManager` 是两套互不同步的状态。另一处缝隙：适配器层的 `convert_tools_to_openai/anthropic/responses` 已在按 `ToolDefinition.deferred` 位过滤（providers/openai.rs、anthropic.rs、openai_responses.rs），但 `recompute_table` 从不把已加载 MCP 工具的 deferred 位清掉（`tool_registry/mod.rs:205-210`），二者叠加使披露开启时已加载工具反而会被从请求里滤掉——该缝隙是批次 1 要闭环的对象。
+- **表重建的缓存破坏**：`recompute_table`（`tool_registry/mod.rs:165-205`）每次变更后 `sort + dedup`（:202-203）重建整表——向已排序数组插入新工具会移动其后所有条目，顶层 tools 数组一变，前缀缓存从 tools 层全灭。
+- **公告已 gated**：`ToolsDiffInjector` 仅在 disclosure 开启时挂入（`turn_flow/mod.rs:1986-1991`），且只列 MCP 工具名（`loadable_dynamic_tool_names`，`tool_registry/mod.rs:530`）。
+- **每步组装点**：`loop_engine/turn_step.rs:258` 每步 `loop_tools()` 取表组装 provider 请求——注入分派的挂点。
+- **配置面无开关**：`config.toml` 无 disclosure 入口（搜到的 `max_deferred_messages` 属 loop 控制）；wire 协议 `llm.request` 事件有 `toolSelect: bool` 记录字段（`mirri-proto/src/wire.rs:505-506`），但仅为日志事件字段，非开关。
+- **观测面已有（半边）**：`llm.tools_snapshot`（hash + 全量定义）只有 wire 类型定义与路由，**生产发射点缺位**；`request.header.changed`（reason 含 `tools_changed`）已存在且有发射点（工具集变更类 RPC，`embedded_server/session_handlers.rs:4243` 等）。两个事件面共同构成基线测量与效果验证的观测层，发射缺口是批次 1 的闭环对象。
+
+### 8.2 传输层：四条线无动态工具语义
+
+- `rust/crates/mirri-kosong/src/`：`openai.rs`（`OpenAILegacyProvider`，Chat Completions，raw JSON）、`anthropic.rs`（Messages，raw body）、`openai_responses.rs`（Responses）、`google.rs`（Gemini generateContent）——均为纯传输层，无 `defer_loading` / `tool_search` / 中途注入的请求组装能力。
+- Chat Completions 是主力线：Kimi、GLM、DeepSeek 及一切 OpenAI 兼容端点都走 `OpenAILegacyProvider`。
+
+### 8.3 provider 原生能力竞品快照（2026-12-22 官方文档核验）
+
+| Provider（mirri 接线） | 原生动态加载 | 机制 | 注入位置 | 缓存语义 | 模型限制 |
+|---|---|---|---|---|---|
+| Anthropic Messages | ✅ GA（stable，无 beta header） | `defer_loading: true` + `tool_search_tool_bm25`/`regex_20251119` 服务端检索 | messages 内 `tool_reference` 展开 | 平台保证前缀不动；`cache_control` 不可打在延迟工具上；至少一个非延迟 | Claude 4.5+ |
+| OpenAI Responses | ✅ | `tool_search` 工具 + `defer_loading` + `namespace`；`additional_tools` 挂 tool-result | 上下文末端 | 官方明示保缓存 | gpt-5.4+（nano 例外） |
+| Kimi（chat 线） | ✅ 官方约定（2026-12-23 实抓复核） | 中途 `system` 消息以**兄弟字段 `tools`** 携带完整工具定义（`{"role":"system","tools":[…]}`，与顶层 `tools` 格式完全一致；**禁止携带 content**，带了直接 400）；与顶层 `tools` **并存**（官方：核心工具固定顶层声明、之后不再改动）；声明按请求生效、服务端不记忆（要续用须在后续请求原样保留，否则连带破坏其后前缀）；官方最佳实践：顶层常驻**应用侧自建**的 `search_tools` 元工具 + 少量核心工具（非 API 内置），首轮 `tool_choice: "required"`（字符串枚举；指定函数形式与思考互斥 400），检索完成后恢复 auto | messages 内声明位置起对模型可见 | 官方承诺保前缀（逐操作对照表；`tool_choice` 调整不破缓存） | K3+（K2 报 tokenization failed） |
+| Kimi（Responses 线，未接线） | ✅ | `additional_tools` input item（挂 developer 消息，从该位置生效）+ `namespace` 工具类型 | input 尾部 | 官方明示追加不破坏缓存 | kimi-k3.1-pro / highspeed / k3 |
+| Kimi（Anthropic 兼容端点，未接线） | ❌ | 工具 schema 仅 `custom` 类型，无 `defer_loading` 字段 | — | 顶层 `cache_control`（5m/1h）可控制写入 | kimi-k3.1-pro / k3 |
+| DeepSeek（chat 线） | ❌ 官方明确 | "The Chat Completion API has no deferred loading"；模型只能调顶层 `tools` 数组内工具 | — | 改非延迟工具集会阻止前缀匹配（官方明示） | — |
+| DeepSeek（Anthropic 兼容，未接线） | ✅ | `defer_loading` + `tool_reference` + `tool_addition` | 历史之后追加 | 官方明示保缓存 | 仅 deepseek-flash（v4-pro 静默忽略，全部工具从始可见） |
+| DeepSeek（Responses 兼容；Mirri 用 `openai_responses` + DeepSeek `base_url`） | ✅ | `tool_search`（仅 `execution: "client"`） | `tool_search_output` item | 同上 | 仅 deepseek-flash（模型须声明 `dynamically_loaded_tools`） |
+| Gemini（generateContent，mirri 接线） | ❌（回退档） | 原生 `tool_search`/`defer_loading` 仅在 **Interactions API（Preview）**，与当前 `generateContent` 接线无关；2026-12-24 核验：`added_tools` 中途增删未纳入本路径 → 未加载 MCP 不进请求（ADR-10-R4） | — | 按回退档（append-only 语义由引擎保证） | Interactions Preview 模型（未接线） |
+| GLM（chat 线） | ❌ 官方零文档 | 只能客户端机制（尾部注入未验证 / append-only tools） | — | 官方未描述 tools 序列化位置；命中价约 1/2 | — |
+
+来源：Anthropic Tool search tool（platform.claude.com，2026-12-22 抓取）；DeepSeek Tool Calls（api-docs.deepseek.com/guides/tool_calls，2026-12-22 抓取，含三 API 格式支持矩阵）；Kimi 动态加载工具 / 工具调用最佳实践 / Responses API / Messages API（platform.kimi.com 与 platform.kimi.ai，2026-12-22 抓取，两站 schema 一致）；Gemini Tool retrieval / Interactions API（2026-12-24 结论：Mirri 仅 generateContent，原生渐进披露在 Interactions，见 ADR-10-R4）；Kimi chat 线三页（use-dynamic-tool-loading / tool-calling-best-practices / use-tool-choice，platform.kimi.com，2026-12-23 复抓——信封兄弟字段禁 content、顶层并存、声明原样保留语义、`tool_choice` 字符串形、K3+ 门槛均以本次抓取为准，裁决记录 ADR-10-R3）。
+
+**F-25 落地注记（2026-12-24，批次 4 收口）**：四批引擎+provider 分派已合入；Gemini 钉回退档；DeepSeek-flash 原生档走 `openai_responses` 配置组合（见用户文档 providers）；`llm.tools_snapshot` 生产发射与 `session_group` 集成测试为测量代理口径（§8.3 上表 + architecture §7 bytes 定义）。
+
+### 8.4 实测基线（2026-12-21，客户端上下文 meter 口径）
+
+| 场景 | 观测量级 | 解读 |
+|---|---|---|
+| Mirri 新会话（连接 Jira 类大型 MCP） | ~64.7K | 宽 agent 白名单 + MCP 全量摊平每轮 tool schema |
+| Cursor 新会话（未展开大型 MCP） | ~26.7K | 主表瘦 + 大 MCP 走动态命名空间 |
+| Cursor 使用 Atlassian 动态 MCP（90+ 工具）后 | ~61K | 物化大量工具定义后与 Mirri 同量级——变量是「schema 是否进上下文」 |
+
+### 8.5 历史 `tool_use` 块在请求中的实际形态（2026-12-23 核验）
+
+> 核验目的：US6.3 第 1 条（「移出集合的工具，其历史记录里的参数契约被剥离」）在动手前先查实——历史 assistant 消息到底携带工具的完整 schema（description/parameters），还是只携带调用的函数名与参数值。结论：**历史块不内嵌契约**，契约只存在于请求顶层 `tools` 定义数组；剥离动作天然由「工具不在当前表内」承担，消息构建层无需改写历史。
+
+**一、权威 schema 的唯一入口是请求顶层 `tools` 定义数组。**
+
+- 每步请求的 tools 数组来自工具注册表的活动表：`loop_engine/turn_step.rs:271` `tools.loop_tools()` → `tool_registry/mod.rs:932-937`（`frozen_table` 优先，否则 `cached_table`）。
+- 表条目是 `ToolDefinition { name, description, parameters, deferred }`（`tool.rs:568-573`），由四家 provider 各自序列化进请求顶层：`providers/openai.rs:169` `convert_tools_to_openai`（:559-574，`function.{name,description,parameters}`）、`providers/anthropic.rs:249` `convert_tools_to_anthropic`（:776-788，`{name,description,input_schema}`）、`providers/openai_responses.rs:138` `convert_tools_to_responses`（:492-506，`{type:"function",name,description,parameters,strict}`）、`providers/google.rs:145` `convert_tools_to_genai`（:561-573，`{name,description,parameters}`）。
+- 因此「模型的参数契约视野」= 该数组；工具不在数组内，模型就看不到其 description/parameters——这正是批次 1 落地的披露回退档视图。
+
+**二、历史 assistant 的 `tool_calls` 只携带「函数名 + 参数值」，四家一致。**
+
+| 传输线 | 历史工具调用的出线形态 | 证据 |
+|---|---|---|
+| OpenAI Chat Completions | `{id, type:"function", function:{name, arguments}}`（arguments 为原始 JSON 字符串） | `providers/openai.rs:373-384`（assistant 分支）+ `:444-453` `openai_tool_call_entry` |
+| Anthropic Messages | `{type:"tool_use", id, name, input}`（arguments 解析回对象） | `providers/anthropic.rs:702-704` + `:710-717` `anthropic_tool_use_block` |
+| OpenAI Responses | `{type:"function_call", call_id, name, arguments}` | `providers/openai_responses.rs:396-403` `responses_function_call`（模块注释 `:33`） |
+| Gemini generateContent | `{functionCall:{name, args}}`（args 为对象） | `providers/google.rs:291-315` |
+
+四者都只有 name 与本次调用的参数值，**均无 description、无 parameters/input_schema**。
+
+**三、历史工具结果的出线形态同样不含契约。**
+
+- OpenAI：`{role:"tool", content, tool_call_id}`（`providers/openai.rs:498-504`）；Anthropic：`{role:"user",content:[{type:"tool_result",tool_use_id,...}]}`（`providers/anthropic.rs:559-589`，转换入口 `:478-512`）；Responses：`function_call_output`（模块注释 `:34`）；Gemini：`{functionResponse:{name,response:{output}}}`（`providers/google.rs:469-498`，转换入口 `:223-427`）。结果侧最多出现工具**名**，不出现 schema。
+
+**四、会话记忆存的就是这个最小形态；投影不改写历史。**
+
+- 历史消息由循环事件累积：`LoopEvent::ToolCall` 落到 assistant 消息时写入 `ToolCall { id, call_type, function:{name, arguments} }`（`context_memory/mod.rs:620-639`），结构定义见 `message.rs:118-138`；工具结果另起一条 `Role::Tool` 消息，只带 `tool_call_id` 与内容（`context_memory/mod.rs:640-669`）。
+- 请求消息来自 `MessageBuilders` 的投影闭包（`loop_engine/mod.rs:204-277`；正常档 `:242-245` = `ContextMemory::messages()` → `context_memory/mod.rs:385-388` → `project()` `:986`），投影只处理媒体与元数据，不查询当前工具表、不改写历史块。
+- 因此「移出集合的工具」在请求中的残存量 = 历史里的 name + 参数值 + 结果内容，**零 schema**。
+
+**五、对 US6.3 的推断。** US6.3 第 1 条字面上的「参数契约被剥离」若按「消息构建层主动删字段」理解，在当前线上已无事可做（历史块无契约可剥）；可执行的语义是「被移出集合的工具不再出现在当前请求的 tools 定义数组里，同时其历史调用记录仍保留可读」。需求正文已按此澄清口径改写，裁决见 requirements SDR-012。

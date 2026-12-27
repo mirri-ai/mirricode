@@ -230,6 +230,11 @@ impl EmbeddedServer {
         // resolve_agent block); a `None` here means a concurrent close beat
         // the compaction, and the apply task degrades gracefully.
         let agent_id_clone = agent.id().clone();
+        // The agent's tool registry: an applied compaction resets its
+        // disclosure load state (the load a model asked for was justified by
+        // the conversation the summary just replaced). Captured here, while
+        // the agent is in hand, so the apply task touches no registry lookup.
+        let tools_clone = agent.tool_manager();
         #[cfg(test)]
         let apply_counter = Arc::clone(&self.manual_compaction_applies);
         tokio::spawn(async move {
@@ -266,6 +271,20 @@ impl EmbeddedServer {
                         comp.settle_manual(attempt.attempt_id);
                         applied
                     };
+                    // Same rule as the turn loop's two auto paths: a summary
+                    // that LANDED invalidates every disclosure load, so the
+                    // loaded tools leave the table and the model re-loads what
+                    // it still needs against the new context. A refused round
+                    // changed nothing and keeps the loads.
+                    //
+                    // Only the AGENT registry is touched here, and that is
+                    // complete: a manual compaction refuses to start while a
+                    // turn is active (`request_manual_compaction`), so no turn
+                    // view exists to clear. The two in-turn paths clear the
+                    // turn view AND the agent registry.
+                    if applied.applied {
+                        tools_clone.write().reset_disclosure_loads();
+                    }
                     if let Some(event_bus) = &event_bus {
                         event_bus.publish(SessionEvent::CompactionCompleted {
                             agent_id: agent_id_clone.as_str().to_string(),

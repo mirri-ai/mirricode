@@ -583,31 +583,41 @@ async fn search_contents(
             // Truncation notes (design §3.3): two distinguishable templates.
             // In content mode the entry granularity is the rendering unit
             // (match rows + block headers); other modes keep the note
-            // template over the match count. The no-effect hint is a
-            // separate note — head_limit truncation and exclude no-effect
-            // can both fire at once (rare), so merge on that chance.
-            let note = match (
-                truncated.then(|| {
-                    if truncated_by_size {
-                        // US-G4 clause 3: the 10 MiB hard stdout cap fired —
-                        // matches the legacy truncation-notice wording so callers
-                        // (and snapshots) see one consistent template.
-                        format!(
-                            "[stdout truncated at {} bytes; incomplete trailing line omitted]",
-                            mirri_os::MAX_OUTPUT_BYTES_NOTICE
-                        )
-                    } else if head_limit == usize::MAX {
-                        "Grep results truncated (output size limit reached)".to_string()
-                    } else {
-                        format!("Grep results truncated at {head_limit} matches")
-                    }
-                }),
+            // template over the match count.
+            let truncation_note = truncated.then(|| {
+                if truncated_by_size {
+                    // US-G4 clause 3: the 10 MiB hard stdout cap fired —
+                    // matches the legacy truncation-notice wording so callers
+                    // (and snapshots) see one consistent template.
+                    format!(
+                        "[stdout truncated at {} bytes; incomplete trailing line omitted]",
+                        mirri_os::MAX_OUTPUT_BYTES_NOTICE
+                    )
+                } else if head_limit == usize::MAX {
+                    "Grep results truncated (output size limit reached)".to_string()
+                } else {
+                    format!("Grep results truncated at {head_limit} matches")
+                }
+            });
+
+            // The three note sources cannot overlap: an empty result has
+            // nothing to truncate and no exclude effect to warn about, and a
+            // non-empty one gets no skipped-paths note (N2.4).
+            let parts: Vec<String> = [
+                truncation_note,
                 no_effect_hint,
-            ) {
-                (Some(truncation), Some(hint)) => Some(format!("{truncation}\n{hint}")),
-                (Some(note), None) | (None, Some(note)) => Some(note),
-                (None, None) => None,
-            };
+                crate::tools::skipped_ignored_paths_note(
+                    &result.skipped_ignored_paths,
+                    // `total_matches` is the search layer's own count, so the
+                    // empty page produced by an `offset` past the last match is
+                    // not an empty result (the search did find matches).
+                    total_matches == 0,
+                ),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            let note = (!parts.is_empty()).then(|| parts.join("\n"));
             if let RenderedContent::Blocks {
                 text,
                 footer,
@@ -946,6 +956,13 @@ mod tests {
         }
     }
 
+    /// Write `relative` under `root`, creating parent directories as needed.
+    fn write_file(root: &Path, relative: &str, content: &str) {
+        let path = root.join(relative);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("parent dir");
+        std::fs::write(path, content).expect("file");
+    }
+
     /// Build `SearchParams` with GrepTool defaults and the given pattern /
     /// path / output_mode. The head_limit default is mode-dependent: 30
     /// for content, 250 otherwise — mirror `resolve_execution`.
@@ -1108,6 +1125,7 @@ mod tests {
             cancel: CancelToken::new(),
             progress: crate::tool::ToolProgressHandle::default(),
             turn_origin: Default::default(),
+            turn_scope: None,
         };
         let result = execute(ctx).await;
         assert!(!result.is_error);
@@ -1452,6 +1470,7 @@ mod tests {
             cancel: CancelToken::new(),
             progress: crate::tool::ToolProgressHandle::default(),
             turn_origin: Default::default(),
+            turn_scope: None,
         };
         let result = execute(ctx).await;
         assert!(!result.is_error);
@@ -1488,6 +1507,7 @@ mod tests {
             cancel: CancelToken::new(),
             progress: crate::tool::ToolProgressHandle::default(),
             turn_origin: Default::default(),
+            turn_scope: None,
         };
         let result = execute(ctx).await;
         assert!(!result.is_error);
@@ -1524,6 +1544,7 @@ mod tests {
             cancel: CancelToken::new(),
             progress: crate::tool::ToolProgressHandle::default(),
             turn_origin: Default::default(),
+            turn_scope: None,
         };
         let result = execute(ctx).await;
         assert!(!result.is_error);
@@ -1609,6 +1630,7 @@ mod tests {
             cancel: CancelToken::new(),
             progress: crate::tool::ToolProgressHandle::default(),
             turn_origin: Default::default(),
+            turn_scope: None,
         };
         let result = execute(ctx).await;
         assert!(!result.is_error);
@@ -1640,6 +1662,7 @@ mod tests {
                     truncated: false,
                     truncated_by_size: false,
                     excluded_matches: 0,
+                    skipped_ignored_paths: Vec::new(),
                 })
             })
         }
@@ -1679,6 +1702,7 @@ mod tests {
             cancel: CancelToken::new(),
             progress: crate::tool::ToolProgressHandle::default(),
             turn_origin: Default::default(),
+            turn_scope: None,
         })
         .await;
 
@@ -1737,6 +1761,7 @@ mod tests {
             cancel: Default::default(),
             progress: crate::tool::ToolProgressHandle::default(),
             turn_origin: Default::default(),
+            turn_scope: None,
         })
         .await;
         assert!(!result.is_error, "grep failed: {}", output_text(&result));
@@ -1810,6 +1835,7 @@ mod tests {
             cancel: CancelToken::new(),
             progress: crate::tool::ToolProgressHandle::default(),
             turn_origin: Default::default(),
+            turn_scope: None,
         };
         let result = execute(ctx).await;
 
@@ -2251,6 +2277,7 @@ mod tests {
                     truncated: true,
                     truncated_by_size: true,
                     excluded_matches: 0,
+                    skipped_ignored_paths: Vec::new(),
                 })
             })
         }
@@ -2398,6 +2425,193 @@ mod tests {
             note.contains("Note: exclude_line_pattern matched no lines"),
             "note was: {note:?}"
         );
+    }
+
+    // ------------------------------------------------------------------ //
+    //  Empty-result note (N2.1-N2.4, architecture §2.4)                  //
+    // ------------------------------------------------------------------ //
+
+    /// Build the aggregate workspace the empty-result note tests share.
+    ///
+    /// `agg/` is ignored and holds both a repository (`agg/product-a`, a
+    /// search domain) and a plain directory (`agg/infra`, no domain);
+    /// `target/` is ignored and holds one file. `agg/infra` and `target` are
+    /// therefore the two directories the search leaves unsearched.
+    fn aggregate_workspace() -> tempfile::TempDir {
+        let workspace = tempfile::tempdir().expect("temp workspace");
+        let root = workspace.path();
+        std::fs::create_dir_all(root.join(".git")).expect("main .git");
+        std::fs::write(root.join(".gitignore"), "/target/\n/agg/\n").expect(".gitignore");
+        std::fs::create_dir_all(root.join("target")).expect("target dir");
+        write_file(root, "target/x.txt", "build output\n");
+        write_file(root, "agg/infra/config.yaml", "a: 1\n");
+        std::fs::create_dir_all(root.join("agg/product-a/.git")).expect("nested .git");
+        write_file(root, "agg/product-a/README.md", "# product a\n");
+        workspace
+    }
+
+    /// Given a workspace whose ignored directories were skipped and a pattern
+    /// that matches nothing, When Grep renders in files mode, Then the body
+    /// keeps "No matches found" and the note channel names the skipped
+    /// directories with the action that reaches them (N2.1/N2.2).
+    #[tokio::test]
+    async fn should_append_note_when_grep_returns_empty_and_ignored_paths_were_skipped() {
+        let workspace = aggregate_workspace();
+
+        let result = search_contents(
+            local_search(),
+            None,
+            grep_params(
+                "zzz_no_such_needle",
+                workspace.path().to_path_buf(),
+                "files",
+            ),
+        )
+        .await;
+
+        assert!(!result.is_error, "grep failed: {}", output_text(&result));
+        assert_eq!(
+            output_text(&result),
+            "No matches found",
+            "the note rides the note channel, never the machine-parseable body"
+        );
+        let note = result_note(&result);
+        assert!(
+            note.starts_with("Note: 2 ignored path(s) were skipped"),
+            "note was: {note:?}"
+        );
+        assert!(note.contains("agg/infra/"), "note was: {note:?}");
+        assert!(note.contains("target/"), "note was: {note:?}");
+        assert!(
+            note.contains("Pass one of them as `path`"),
+            "note was: {note:?}"
+        );
+    }
+
+    /// Given the same empty search in content mode, When Grep renders, Then
+    /// the skipped-paths note follows the "No non-sensitive matches found"
+    /// wording — the third empty shape carries it too (§2.4 coexistence).
+    #[tokio::test]
+    async fn should_append_note_when_grep_content_mode_returns_empty() {
+        let workspace = aggregate_workspace();
+
+        let result = search_contents(
+            local_search(),
+            None,
+            grep_params(
+                "zzz_no_such_needle",
+                workspace.path().to_path_buf(),
+                "content",
+            ),
+        )
+        .await;
+
+        assert!(!result.is_error, "grep failed: {}", output_text(&result));
+        assert_eq!(output_text(&result), "No non-sensitive matches found");
+        assert!(
+            result_note(&result).starts_with("Note: 2 ignored path(s) were skipped"),
+            "note was: {:?}",
+            result.note
+        );
+    }
+
+    /// Given a nested repository domain that holds the only match, When Grep
+    /// renders, Then no skipped-paths note appears — the search found what it
+    /// was looking for, so it does not explain itself (N2.4).
+    #[tokio::test]
+    async fn should_not_append_note_when_grep_has_matches() {
+        let workspace = aggregate_workspace();
+        let root = workspace.path();
+        write_file(root, "agg/product-a/lib.rs", "fn needle() {}\n");
+
+        let result = search_contents(
+            local_search(),
+            None,
+            grep_params("needle", root.to_path_buf(), "files"),
+        )
+        .await;
+
+        assert!(!result.is_error, "grep failed: {}", output_text(&result));
+        assert!(
+            output_text(&result).contains("agg/product-a/lib.rs"),
+            "the nested repository is searched: {}",
+            output_text(&result)
+        );
+        assert_eq!(result.note, None, "a search that answered needs no note");
+    }
+
+    /// Given an `offset` past the last match, When Grep renders the exhausted
+    /// page, Then no skipped-paths note appears — paging past the end is not an
+    /// empty result, the search itself did find matches. Note that `offset`
+    /// also drains `truncated` in files mode, so the page renders bare.
+    #[tokio::test]
+    async fn should_not_append_note_when_the_page_is_empty_because_offset_exceeded_matches() {
+        let workspace = aggregate_workspace();
+        let root = workspace.path();
+        write_file(root, "agg/product-a/lib.rs", "fn needle() {}\n");
+
+        let mut params = grep_params("needle", root.to_path_buf(), "files");
+        params.offset = 5;
+        let result = search_contents(local_search(), None, params).await;
+
+        assert!(!result.is_error, "grep failed: {}", output_text(&result));
+        assert_eq!(
+            output_text(&result),
+            "No matches found",
+            "an exhausted page renders the empty wording"
+        );
+        assert_eq!(
+            result.note, None,
+            "an exhausted page is not an empty result — the search found 1"
+        );
+    }
+
+    /// Given a secret inside a nested repository domain, When a pattern that
+    /// would match it runs, Then it never reaches either the matches or the
+    /// total — sensitive filtering reaches the new domains (N1.4/V3).
+    #[tokio::test]
+    async fn should_filter_sensitive_files_inside_nested_repos() {
+        let workspace = aggregate_workspace();
+        let root = workspace.path();
+        write_file(root, "agg/product-a/.env", "needle=secret\n");
+        write_file(root, "agg/product-a/lib.rs", "needle here\n");
+
+        let result = search_contents(
+            local_search(),
+            None,
+            grep_params("needle", root.to_path_buf(), "files"),
+        )
+        .await;
+
+        assert!(!result.is_error, "grep failed: {}", output_text(&result));
+        let text = output_text(&result);
+        assert!(
+            !text.contains(".env"),
+            "the secret must stay filtered: {text}"
+        );
+        assert!(
+            text.contains("agg/product-a/lib.rs"),
+            "the domain's ordinary file is found: {text}"
+        );
+    }
+
+    /// Given `include_ignored`, When the pattern matches nothing, Then no note
+    /// appears: with every ignore source off nothing in the scope was skipped.
+    #[tokio::test]
+    async fn should_not_append_note_when_ignored_files_are_included() {
+        let workspace = aggregate_workspace();
+
+        let mut params = grep_params(
+            "zzz_no_such_needle",
+            workspace.path().to_path_buf(),
+            "files",
+        );
+        params.include_ignored = true;
+        let result = search_contents(local_search(), None, params).await;
+
+        assert!(!result.is_error, "grep failed: {}", output_text(&result));
+        assert_eq!(output_text(&result), "No matches found");
+        assert_eq!(result.note, None, "include_ignored skips nothing");
     }
 
     /// Given the Grep schema, When the `glob` description is inspected,

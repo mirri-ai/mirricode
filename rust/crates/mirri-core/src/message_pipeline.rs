@@ -573,6 +573,7 @@ mod tests {
         let message = user_message(vec![
             ContentPart::Think {
                 text: "reasoning".to_string(),
+                credentials: None,
             },
             image_part("pic.png"),
             text_part("answer"),
@@ -590,7 +591,8 @@ mod tests {
         assert_eq!(
             parts[0],
             ContentPart::Think {
-                text: "reasoning".to_string()
+                text: "reasoning".to_string(),
+                credentials: None,
             }
         );
         assert_eq!(parts[2], text_part("answer"));

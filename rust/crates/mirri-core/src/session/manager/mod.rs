@@ -436,6 +436,12 @@ pub fn session_scope_config_from(server_config: &ServerConfig) -> SessionScopeCo
             .command_fence
             .clone()
             .map(std::sync::Arc::new),
+        // SDR-011: the `[progressive-disclosure]` tier the session's agents
+        // run their tool table under. Resolved (absent → the default: on, no
+        // resident servers) because the tier is always in force, unlike the
+        // optional `[command-fence]` section whose absence has its own
+        // meaning to the resolver.
+        progressive_disclosure_config: Arc::new(server_config.resolve_progressive_disclosure()),
         // D-34: the user-level `[[permission.rules]]` ride the session from
         // construction — every agent the session creates is stamped with
         // them (see SessionScope::create_agent).
@@ -655,6 +661,24 @@ impl SessionManager {
         let server_config = self.server_config.as_ref()?;
         let guard = server_config.read().unwrap_or_else(|e| e.into_inner());
         guard.default_model.clone()
+    }
+
+    /// The session-scope configuration derived from the wired server-config
+    /// snapshot ([`session_scope_config_from`]) — the tier a *resumed* session
+    /// must run under, read at resume time so a hot-reload swap reaches the
+    /// next restore. `None` means no snapshot is wired (a bare manager); the
+    /// caller then keeps [`SessionScopeConfig::default`], the historical
+    /// behavior.
+    ///
+    /// This exists so the transport-owned `session.restore` handler applies
+    /// the same configuration a fresh create does. Resuming through a bare
+    /// default after the user turned disclosure off used to silently re-enable
+    /// it (and drop `resident_servers`) on every restore from the retention
+    /// panel.
+    pub fn resume_scope_config(&self) -> Option<SessionScopeConfig> {
+        let server_config = self.server_config.as_ref()?;
+        let guard = server_config.read().unwrap_or_else(|e| e.into_inner());
+        Some(session_scope_config_from(&guard))
     }
 
     /// Access the underlying workspace scope.

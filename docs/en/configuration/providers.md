@@ -107,6 +107,36 @@ base_url = "https://api.openai.com/v1"
 api_key = "sk-xxxxx"
 ```
 
+::: tip DeepSeek-flash and native disclosure on Responses
+DeepSeek exposes `tool_search` and `defer_loading` on its **Responses-compatible** endpoint, not on Chat Completions. Mirri reuses the `openai_responses` adapter: point `base_url` at the DeepSeek API and set `dynamically_loaded_tools` on the `deepseek-flash` model (see [Config files](./config-files.md) for `progressive-disclosure` and `capabilities`). The Chat Completions line (`type = "openai"` against `api.deepseek.com`) has no official deferred loading and stays on the fallback tier.
+:::
+
+```toml
+[providers.deepseek-responses]
+type = "openai_responses"
+base_url = "https://api.deepseek.com/v1"
+api_key = "sk-xxxxx"
+
+[models."deepseek-flash"]
+provider = "deepseek-responses"
+model = "deepseek-flash"
+
+[models."deepseek-flash".capabilities]
+dynamically_loaded_tools = true
+```
+
+::: info DeepSeek Anthropic-compatible endpoint (open)
+DeepSeek also publishes an Anthropic Messages-compatible base URL. Mirri’s native deferred-loading path for DeepSeek is **`type = "openai_responses"`** (see above); the Anthropic-compatible line does not yet carry an official `defer_loading` matrix in our context evidence, so treat `type = "anthropic"` against DeepSeek as **unsupported for native disclosure** until re-verified — use Responses or Chat Completions fallback instead.
+:::
+
+```toml
+# Example shape only — disclosure not wired on this line today:
+[providers.deepseek-anthropic]
+type = "anthropic"
+base_url = "https://api.deepseek.com/anthropic"
+api_key = "sk-xxxxx"
+```
+
 ## `google-genai`
 
 For connecting directly to the Google Gemini API. Thinking, vision, and multimodal capabilities are auto-detected by model name.

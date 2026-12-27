@@ -204,7 +204,7 @@ export function ensureServerTokenPrivate(): void {
   } catch (error) {
     console.warn(
       `[mirri-desktop] failed to chmod server token ${tokenPath} to 0600: ` +
-        `${error instanceof Error ? error.message : String(error)}`,
+        (error instanceof Error ? error.message : String(error)),
     );
   }
 }

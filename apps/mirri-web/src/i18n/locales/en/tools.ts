@@ -14,6 +14,31 @@ export default {
     skill: 'Skill',
     swarm: 'Swarm',
     ask_user: 'Question',
+    mcp_discover: 'Discover tools',
+    mcp_invoke: 'MCP call',
+    mcp_select: 'Load tools',
+    mcp_remote: 'MCP',
+  },
+  mcp: {
+    discoverAll: 'All MCP namespaces',
+    discoverNs: 'Namespace {namespace}',
+    discoverPattern: 'Search: {pattern}',
+    discoverNsPattern: '{namespace} · {pattern}',
+    schemaFor: '{namespace} · {tool}',
+    invoke: '{namespace} › {tool}',
+    invokePending: 'MCP tool call',
+    selectOne: 'Load {name}',
+    selectMany: 'Load {count} tools',
+    selectPending: 'Load MCP tools',
+    waiting: 'Waiting for output…',
+    hintUseFacade:
+      'MCP tools are invoked via Discover tools + MCP call (namespace and tool name), not qualified mcp__ names.',
+    chip: {
+      servers: '{count} namespace | {count} namespaces',
+      schema: 'Schema',
+      lines: '{count} lines',
+      loaded: '{count} loaded',
+    },
   },
   swarm: {
     progress: '{done} / {total}',
@@ -48,11 +73,58 @@ export default {
     thinkingLabel: 'Thinking',
   },
   chip: {
-    lines: '{count} lines',
+    // vue-i18n plural: the pipe picks the branch by `count`, so a one-line read
+    // or write does not read "1 lines".
+    lines: '{count} line | {count} lines',
     results: '{count} results',
-    edited: 'edited',
-    created: 'created',
     todos: '{count} items',
+  },
+  /** Read card (SDR-002): three-state per-file delivery status plus the
+   * batch-level incomplete badge. partial = more to read (the continuation
+   * direction is model-facing and stays hidden); incomplete = partially
+   * delivered (tail read was cut); failed = a file that failed inside the
+   * batch (section header missing from items[]); batchIncomplete = k =
+   * parameter file count − items count. */
+  read: {
+    complete: 'read complete',
+    partial: 'more to read',
+    incomplete: 'partially delivered',
+    failed: 'read failed',
+    batchIncomplete: 'batch incomplete ({count} unread)',
+  },
+  /** Edit card (决策摘要 3): multi-hunk diff marker-row mapping + the dry-run
+   * stamp. replaceAll = the `all: true` hunk label (no line-level diff, the
+   * whole passage is replaced); dryRun = preview mode (validated, not
+   * written). */
+  edit: {
+    replaceAll: 'Replace all',
+    dryRun: 'Dry run (not written)',
+  },
+  /** Write card operation-kind badge (决策摘要 4): the card states which of
+   *  append / overwrite the call was. append = the argument's `mode` is
+   *  append; overwrite = the argument carries a revision (other than "any")
+   *  or the result is the missing-file conflict variant. A blind write wears no
+   *  badge: the front end cannot tell whether the target existed, and a
+   *  neutral 「Write」 would only repeat the row label (决策摘要 4「能判定时」). */
+  write: {
+    op: {
+      append: 'Append',
+      overwrite: 'Overwrite',
+    },
+  },
+  /** Revision conflict (决策摘要 5 / SDR-003): a `revision_mismatch:` result is
+   *  not shown as a raw English error — it becomes a reason sentence plus an
+   *  expected/current comparison. reason = the current-revision variant (the
+   *  file changed after it was read); reasonMissing = the write target no
+   *  longer exists (no current side); expected/current label the two sides.
+   *  No retry button: retrying is the model's move, the card only states the
+   *  fact. */
+  conflict: {
+    title: 'Revision conflict',
+    reason: 'The file changed after it was read',
+    reasonMissing: 'The target file no longer exists',
+    expected: 'expected',
+    current: 'current',
   },
   /** Bash row directory badge: the leading `cd` targets the current workspace,
    *  so the command is equivalent to running here — collapsed to a badge rather

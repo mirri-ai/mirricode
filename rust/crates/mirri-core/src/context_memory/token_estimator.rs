@@ -41,7 +41,7 @@ pub fn estimate_message_tokens(msg: &ContextMessage) -> u64 {
     let mut total = 0u64;
     for part in &msg.message.content {
         match part {
-            ContentPart::Text { text } | ContentPart::Think { text } => {
+            ContentPart::Text { text } | ContentPart::Think { text, .. } => {
                 total += estimate_tokens(text);
             }
             ContentPart::ImageUrl { .. }

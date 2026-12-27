@@ -22,7 +22,8 @@ use crate::error::{EngineError, EngineResult};
 use crate::llm::{Llm, LlmChatParams, LlmChatResponse, ProviderErrorInfo};
 use crate::loop_engine::events::{LiveEvent, LiveEventCallback};
 use crate::loop_engine::shared::{
-    CollectedStream, backoff_delay, cancelable_sleep, collect_stream_events, random_jitter,
+    CollectedStream, ThinkBlock, backoff_delay, cancelable_sleep, collect_stream_events,
+    random_jitter,
 };
 use crate::turn_flow::wait_registry::{WaitKind, WaitSubject};
 
@@ -45,6 +46,10 @@ pub struct ChatResult {
     pub response: LlmChatResponse,
     /// Concatenated thinking/reasoning text from `ThinkPart` events.
     pub think_text: String,
+    /// The step's thinking blocks at block granularity, each with its own
+    /// credential (thinking-replay architecture §2.3). `think_text` stays the
+    /// derived whole-step join of this list's texts.
+    pub think_blocks: Vec<ThinkBlock>,
     /// True when the stream ended because of cancellation (no `Done` and no
     /// `Error` event) — the response carries the partial delivered output
     /// and the caller must close the step as interrupted (方式 B 取消闭合)
@@ -137,6 +142,9 @@ async fn consume_stream(
     let CollectedStream {
         text_parts,
         think_parts,
+        think_blocks,
+        open_think_text,
+        mut pending_credential,
         tool_calls,
         usage,
         ..
@@ -149,9 +157,32 @@ async fn consume_stream(
         usage,
     };
 
+    // Fold what the stream ended with into blocks, in place:
+    // - an OPEN block whose deltas were already delivered closes with that
+    //   text (never dropped, and never appended after later content);
+    // - a credential still unpaired is a credential-only block (redacted /
+    //   signature-only thinking) and this is its ONE landing spot
+    //   (thinking-replay A.5 / V18) — the pump and `finalize_step` carry no
+    //   second credential-only path.
+    let mut think_blocks = think_blocks;
+    let mut think_text = think_parts.join("");
+    if !open_think_text.is_empty() {
+        think_text.push_str(&open_think_text);
+        think_blocks.push(ThinkBlock {
+            text: open_think_text,
+            credentials: pending_credential.take(),
+        });
+    } else if let Some(credentials) = pending_credential {
+        think_blocks.push(ThinkBlock {
+            text: String::new(),
+            credentials: Some(credentials),
+        });
+    }
+
     Ok(ChatResult {
         response,
-        think_text: think_parts.join(""),
+        think_text,
+        think_blocks,
         interrupted,
     })
 }
@@ -366,6 +397,130 @@ fn emit_retry_event(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::llm::LlmEvent;
+    use crate::message::{ThinkCredentialKind, ThinkCredentials};
+
+    #[tokio::test]
+    async fn should_keep_each_blocks_credential_on_its_own_block_when_a_cut_lands_between_the_credentials_closure_and_the_next_block(
+    ) {
+        // Given a stream that closes block A with a signature, then starts
+        // block B and delivers its text, and is CUT before B closes — B's
+        // text is delivered to the user
+        let stream: LlmEventStream = Box::pin(futures::stream::iter(vec![
+            LlmEvent::ThinkDelta {
+                text: "block-A".into(),
+            },
+            LlmEvent::ThinkCredential {
+                credentials: ThinkCredentials {
+                    source_model: "test-model".into(),
+                    kind: ThinkCredentialKind::Signature("sig-A".into()),
+                },
+            },
+            LlmEvent::ThinkPart {
+                text: "block-A".into(),
+            },
+            LlmEvent::ThinkDelta {
+                text: "block-B".into(),
+            },
+        ]));
+
+        // When it is consumed under a cancel
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        let result = consume_stream(stream, None, &cancel, None)
+            .await
+            .expect("a cut stream collects");
+
+        // Then the signature stays on the block it was minted for: B's text is
+        // delivered without A's credential, and the block that was cut before
+        // closing is its own (empty-text) block — never A's signature glued
+        // onto B's text
+        let blocks: Vec<(&str, Option<&str>)> = result
+            .think_blocks
+            .iter()
+            .map(|block| {
+                (
+                    block.text.as_str(),
+                    block
+                        .credentials
+                        .as_ref()
+                        .map(|credentials| match &credentials.kind {
+                            ThinkCredentialKind::Signature(signature) => signature.as_str(),
+                            _ => "other",
+                        }),
+                )
+            })
+            .collect();
+        assert_eq!(
+            blocks,
+            vec![("block-A", Some("sig-A")), ("block-B", None)],
+            "block ownership broken: {blocks:?}"
+        );
+        assert_eq!(
+            result.think_text, "block-Ablock-B",
+            "delivered thinking text survives"
+        );
+        assert_eq!(result.response.text, "", "no answer text arrived");
+    }
+
+    #[tokio::test]
+    async fn should_close_the_open_thinking_block_when_the_stream_ends_without_its_boundary() {
+        // Given a stream whose first block closed with its credential and
+        // whose second block delivered text but never closed (no
+        // `ThinkBlockEnd`, no `Done` — an interrupted or truncated stream)
+        let stream: LlmEventStream = Box::pin(futures::stream::iter(vec![
+            LlmEvent::ThinkDelta {
+                text: "block-A".into(),
+            },
+            LlmEvent::ThinkCredential {
+                credentials: ThinkCredentials {
+                    source_model: "test-model".into(),
+                    kind: ThinkCredentialKind::Signature("sig-A".into()),
+                },
+            },
+            LlmEvent::ThinkPart {
+                text: "block-A".into(),
+            },
+            LlmEvent::ThinkDelta {
+                text: "block-B".into(),
+            },
+            LlmEvent::TextDelta {
+                text: "answer".into(),
+            },
+        ]));
+
+        // When it is consumed to EOF
+        let cancel = CancelToken::new();
+        let result = consume_stream(stream, None, &cancel, None)
+            .await
+            .expect("an unfinished stream still collects");
+
+        // Then the open block is closed with the text the user already saw —
+        // its ORDER (after block A, before the answer) survives — rather than
+        // being appended after everything at the step-end fold
+        let blocks: Vec<(&str, Option<&str>)> = result
+            .think_blocks
+            .iter()
+            .map(|block| {
+                (
+                    block.text.as_str(),
+                    block
+                        .credentials
+                        .as_ref()
+                        .map(|credentials| match &credentials.kind {
+                            ThinkCredentialKind::Signature(signature) => signature.as_str(),
+                            _ => "other",
+                        }),
+                )
+            })
+            .collect();
+        assert_eq!(
+            blocks,
+            vec![("block-A", Some("sig-A")), ("block-B", None)],
+            "the open block's delivered text must survive: {blocks:?}"
+        );
+        assert_eq!(result.think_text, "block-Ablock-B");
+    }
 
     #[test]
     fn should_grow_exponentially_when_attempt_number_increases() {
@@ -450,7 +605,7 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use crate::cancel::CancelToken;
-    use crate::llm::{LlmEvent, LlmEventStream, ModelCapability};
+    use crate::llm::{LlmEventStream, ModelCapability};
 
     /// A minimal LLM stub for the retry-layer tests: pops scripted outcomes
     /// (an immediate error, or a stream of events) from a queue and counts
@@ -534,6 +689,7 @@ mod tests {
                 cancel: CancelToken::new(),
                 request_log_fields: None,
                 cache_root_id: None,
+                tool_choice: None,
             },
             5,
             None,
@@ -577,6 +733,7 @@ mod tests {
                 cancel: CancelToken::new(),
                 request_log_fields: None,
                 cache_root_id: None,
+                tool_choice: None,
             },
             5,
             None,
@@ -589,6 +746,77 @@ mod tests {
         // Then the transient throttle was retried and the chat succeeded.
         assert!(result.is_ok(), "a transient 429 must stay retryable");
         assert_eq!(llm.calls(), 2);
+    }
+
+    #[tokio::test]
+    async fn should_fold_a_stranded_credential_into_its_own_empty_think_block() {
+        // Given a stream whose credential arrives with no thinking block of
+        // its own ever closing (the redacted / truncated-signature shape), and
+        // which also delivers one normal block after its own credential
+        let signature = crate::message::ThinkCredentials {
+            source_model: "claude-sonnet-4-5".to_string(),
+            kind: crate::message::ThinkCredentialKind::RedactedData("redacted-1".to_string()),
+        };
+        let block_credential = crate::message::ThinkCredentials {
+            source_model: "claude-sonnet-4-5".to_string(),
+            kind: crate::message::ThinkCredentialKind::Signature("sig-1".to_string()),
+        };
+        let llm = ScriptedLlm::new(vec![Ok(vec![
+            LlmEvent::ThinkCredential {
+                credentials: block_credential.clone(),
+            },
+            LlmEvent::ThinkPart {
+                text: "think-1".to_string(),
+            },
+            LlmEvent::ThinkCredential {
+                credentials: signature.clone(),
+            },
+            LlmEvent::TextPart {
+                text: "answer".to_string(),
+            },
+            LlmEvent::Done {
+                stop_reason: "completed".to_string(),
+            },
+        ])]);
+
+        // When the stream is consumed
+        let result = chat_with_retry(
+            &llm,
+            LlmChatParams {
+                messages: Vec::new(),
+                tools: Vec::new(),
+                cancel: CancelToken::new(),
+                request_log_fields: None,
+                cache_root_id: None,
+                tool_choice: None,
+            },
+            5,
+            None,
+            "turn-1",
+            1,
+            None,
+        )
+        .await
+        .expect("stream consumes");
+
+        // Then the block keeps its own credential, and the stranded one lands
+        // as a trailing credential-only block — the single fold site, so it is
+        // never silently dropped
+        assert_eq!(
+            result.think_blocks,
+            vec![
+                ThinkBlock {
+                    text: "think-1".to_string(),
+                    credentials: Some(block_credential),
+                },
+                ThinkBlock {
+                    text: String::new(),
+                    credentials: Some(signature),
+                },
+            ]
+        );
+        // The whole-step derived quantity is unchanged: text only, no filler
+        assert_eq!(result.think_text, "think-1");
     }
 
     #[test]
@@ -718,6 +946,7 @@ mod tests {
                 cancel: CancelToken::new(),
                 request_log_fields: None,
                 cache_root_id: None,
+                tool_choice: None,
             },
             3,
             None,
@@ -760,6 +989,7 @@ mod tests {
                 cancel: CancelToken::new(),
                 request_log_fields: None,
                 cache_root_id: None,
+                tool_choice: None,
             },
             5,
             None,
@@ -833,6 +1063,7 @@ mod tests {
                 cancel: CancelToken::new(),
                 request_log_fields: None,
                 cache_root_id: None,
+                tool_choice: None,
             },
             5,
             None,
@@ -880,6 +1111,7 @@ mod tests {
                 cancel: CancelToken::new(),
                 request_log_fields: None,
                 cache_root_id: None,
+                tool_choice: None,
             },
             5,
             None,
@@ -921,6 +1153,7 @@ mod tests {
                 cancel: CancelToken::new(),
                 request_log_fields: None,
                 cache_root_id: None,
+                tool_choice: None,
             },
             5,
             None,
@@ -958,6 +1191,7 @@ mod tests {
                 cancel: CancelToken::new(),
                 request_log_fields: None,
                 cache_root_id: None,
+                tool_choice: None,
             },
             5,
             None,
@@ -1048,6 +1282,7 @@ mod tests {
                 cancel: CancelToken::new(),
                 request_log_fields: None,
                 cache_root_id: None,
+                tool_choice: None,
             },
             5,
             None,
@@ -1104,6 +1339,7 @@ mod tests {
                 cancel: CancelToken::new(),
                 request_log_fields: None,
                 cache_root_id: None,
+                tool_choice: None,
             },
             2,
             None,
@@ -1130,6 +1366,7 @@ mod tests {
             cancel: CancelToken::new(),
             request_log_fields: None,
             cache_root_id: None,
+            tool_choice: None,
         };
         let result = futures::executor::block_on(llm.materialize_media(&mut params));
 

@@ -22,7 +22,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::context::{ContextMessage, ProjectOptions};
 use crate::error::{EngineError, EngineResult};
-use crate::message::{ContentPart, Message, Role, ToolCall, ToolCallFunction};
+use crate::message::{ContentPart, Message, Role, ThinkCredentials, ToolCall, ToolCallFunction};
 use crate::origin::PromptOrigin;
 use crate::tool::ToolOutput;
 
@@ -53,7 +53,7 @@ pub const DEFAULT_MAX_DEFERRED_MESSAGES: usize = 1_000;
 ///
 /// Mirrors the TypeScript `LoopRecordedEvent` union. Each variant carries the
 /// minimum fields the fold needs.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum LoopEvent {
     /// Open a new assistant step (streaming begins).
     ///
@@ -68,7 +68,16 @@ pub enum LoopEvent {
     /// Append a text content part to the open step.
     ContentPart { step_id: String, text: String },
     /// Append a thinking/reasoning content part to the open step.
-    ThinkPart { step_id: String, text: String },
+    ///
+    /// One event per thinking **block** (thinking-replay ADR-006: block
+    /// granularity, never a whole-step join) — `credentials` carries the
+    /// block's own replay credential when the provider sent one, so a
+    /// credential-only block (redacted thinking) rides an empty `text`.
+    ThinkPart {
+        step_id: String,
+        text: String,
+        credentials: Option<ThinkCredentials>,
+    },
     /// Append a tool call to the open step and mark its result as pending.
     ToolCall {
         step_id: String,
@@ -127,11 +136,24 @@ impl LoopEvent {
                 "uuid": step_id,
                 "part": { "type": "text", "text": text },
             }),
-            LoopEvent::ThinkPart { step_id, text } => json!({
-                "type": "think.part",
-                "uuid": step_id,
-                "part": { "type": "think", "text": text },
-            }),
+            LoopEvent::ThinkPart {
+                step_id,
+                text,
+                credentials,
+            } => {
+                let mut part = json!({ "type": "think", "text": text });
+                if let Some(credentials) = credentials {
+                    // Omitted entirely when absent so a credential-free event
+                    // keeps the pre-credentials wire shape byte-identical.
+                    part["credentials"] = serde_json::to_value(credentials)
+                        .expect("ThinkCredentials serialization is infallible");
+                }
+                json!({
+                    "type": "think.part",
+                    "uuid": step_id,
+                    "part": part,
+                })
+            }
             LoopEvent::ToolCall {
                 step_id,
                 tool_call_id,
@@ -409,7 +431,7 @@ impl ContextMemory {
             let mut total = 0u64;
             for part in &m.content {
                 match part {
-                    ContentPart::Text { text } | ContentPart::Think { text } => {
+                    ContentPart::Text { text } | ContentPart::Think { text, .. } => {
                         total += token_estimator::estimate_tokens(text);
                     }
                     ContentPart::ImageUrl { .. }
@@ -582,11 +604,17 @@ impl ContextMemory {
                     msg.message.content.push(ContentPart::Text { text });
                 }
             }
-            LoopEvent::ThinkPart { step_id, text } => {
+            LoopEvent::ThinkPart {
+                step_id,
+                text,
+                credentials,
+            } => {
                 if let Some(&index) = self.open_steps.get(&step_id)
                     && let Some(msg) = self.history.get_mut(index)
                 {
-                    msg.message.content.push(ContentPart::Think { text });
+                    msg.message
+                        .content
+                        .push(ContentPart::Think { text, credentials });
                 }
             }
             LoopEvent::ToolCall {
@@ -1270,13 +1298,15 @@ fn is_undo_anchor(message: &ContextMessage) -> bool {
 
 /// Whether a content part carries nothing the provider wire can represent.
 ///
-/// Vacuous means an empty or whitespace-only text block. A `Think` block that
-/// is empty is also vacuous (no provider signature in the Rust model). Media
-/// parts always carry content.
+/// Vacuous means an empty or whitespace-only text block. An empty `Think`
+/// block is vacuous only when it also carries no replay credential: a
+/// credential-bearing empty block (a redacted-thinking block) is real content
+/// — the provider issued data that must be sent back — so dropping it would
+/// lose the credential. Media parts always carry content.
 fn is_vacuous_content_part(part: &ContentPart) -> bool {
     match part {
         ContentPart::Text { text } => text.trim().is_empty(),
-        ContentPart::Think { text } => text.trim().is_empty(),
+        ContentPart::Think { text, credentials } => text.trim().is_empty() && credentials.is_none(),
         ContentPart::ImageUrl { .. }
         | ContentPart::AudioUrl { .. }
         | ContentPart::VideoUrl { .. }

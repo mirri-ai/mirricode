@@ -7,14 +7,9 @@ import type { ChatTurn, NotificationTurnData, TurnAttachment, TurnBlock } from '
 // Shared 1024-based token formatter (lib/formatTokens); re-exported so the
 // existing ChatPane import keeps working.
 export { formatTokens } from '../lib/formatTokens';
-
-export function formatDuration(ms: number): string {
-  if (ms < 1000) return `${ms}ms`;
-  if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`;
-  const m = Math.floor(ms / 60_000);
-  const s = ((ms % 60_000) / 1000).toFixed(1);
-  return `${m}m${s}s`;
-}
+// Shared elapsed-time formatter (lib/formatDuration); re-exported so the
+// render-side call sites (tool cards, ChatPane) keep their existing import.
+export { formatDuration } from '../lib/formatDuration';
 
 // Ordered render blocks for an assistant turn. messagesToTurns supplies `blocks`
 // (thinking + text + tool cards in call order); fall back to deriving them from

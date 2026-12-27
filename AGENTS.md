@@ -90,7 +90,7 @@ Prefer `should ... when ...` phrasing. Avoid mentioning variable names, function
 
 The CI pipeline has checks that are NOT covered by the local `build.sh` quality gate. When your changes touch the areas below, you MUST verify them before pushing:
 
-- **Shipped-binary shape** (`ci.yml`'s `build` job): stage the SPA into the rust-embed directory, build `mirri-cli`, start `mirri web` and require the SPA shell on `GET /`. This is the shape the product ships — a change that only proves `pnpm -r run build` works does not cover it.
+- **Shipped-binary shape** (`ci.yml`'s `build` job): stage the SPA into the rust-embed directory, build `mirri-cli`, start `mirri web` and require the SPA shell on `GET /`. This is the shape the product ships — a change that only proves `pnpm -r run build` works does not cover it. Locally use `./package-desktop.sh` for a clean dist + desktop bundle (see that script); `./build.sh` is compile/test only and does not package.
 - **Release packaging** (`rust/scripts/release-package.mjs`, resolves `yazl` from the root `package.json`).
 
 - **PR title check**: PR titles must follow Conventional Commit style. The `pr-title-checker` workflow validates this on every PR.
