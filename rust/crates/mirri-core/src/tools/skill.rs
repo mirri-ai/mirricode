@@ -16,7 +16,8 @@ use std::sync::Arc;
 
 use crate::error::EngineResult;
 use crate::session::events::{EventBus, SessionEvent};
-use crate::skill::SkillCatalog;
+use crate::skill::{SkillCatalog, markup, mount_skill_package_dir};
+use crate::tools::WorkspacePaths;
 use crate::tool::{
     ExecutionPlan, Tool, ToolErrorResult, ToolExecution, ToolInputDisplay, ToolResult,
 };
@@ -33,6 +34,8 @@ pub struct SkillTool {
     /// announces the skill on the wire (`event.skill.activated`, trigger
     /// `model-tool`).
     event_bus: Option<Arc<EventBus>>,
+    workspace_paths: Option<Arc<WorkspacePaths>>,
+    session_id: Option<String>,
 }
 
 impl SkillTool {
@@ -41,12 +44,25 @@ impl SkillTool {
         Self {
             catalog,
             event_bus: None,
+            workspace_paths: None,
+            session_id: None,
         }
     }
 
     /// Attach the session's event bus so skill activations are announced.
     pub fn with_event_bus(mut self, event_bus: Option<Arc<EventBus>>) -> Self {
         self.event_bus = event_bus;
+        self
+    }
+
+    /// Session sandbox + id for package mount and placeholder expansion.
+    pub fn with_session_context(
+        mut self,
+        workspace_paths: Option<Arc<WorkspacePaths>>,
+        session_id: Option<String>,
+    ) -> Self {
+        self.workspace_paths = workspace_paths;
+        self.session_id = session_id;
         self
     }
 }
@@ -67,15 +83,16 @@ impl Tool for SkillTool {
     }
 
     fn description(&self) -> &str {
-        "Invoke a registered skill from the current skill listing. BLOCKING \
-         REQUIREMENT: when a skill from the listing matches the user's \
-         request, you MUST call this tool (not free-form text). Do not \
-         re-invoke a skill to repeat work already done: if a \
-         <kimi-skill-loaded> block for it with the same args is already \
-         present in the conversation, follow those instructions directly \
-         instead of calling the tool again. Do call the tool again when you \
-         need the skill with different arguments — the loaded block was \
-         expanded with the earlier args and will not reflect new inputs."
+        static DESC: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        DESC.get_or_init(|| {
+            format!(
+                "Invoke a registered skill from the current skill listing. BLOCKING \
+                 REQUIREMENT: when a skill from the listing matches the user's \
+                 request, you MUST call this tool (not free-form text). Do not \
+                 re-invoke a skill to repeat work already done: {}",
+                markup::skill_tool_dedup_phrase()
+            )
+        })
     }
 
     fn parameters(&self) -> &serde_json::Value {
@@ -115,6 +132,8 @@ impl Tool for SkillTool {
         let skill_name = skill_name.to_string();
         let catalog = Arc::clone(&self.catalog);
         let event_bus = self.event_bus.clone();
+        let workspace_paths = self.workspace_paths.clone();
+        let session_id = self.session_id.clone();
         let display_skill = skill_name.clone();
         let execution_plan = ExecutionPlan {
             accesses: Vec::new(),
@@ -171,12 +190,14 @@ impl Tool for SkillTool {
                         ));
                     }
 
-                    // Render the skill prompt (item J): the raw SKILL.md
-                    // body, prefixed with the `<kimi-plugin-instructions>`
-                    // block when the skill's plugin carries instructions —
-                    // the TS `renderSkillPrompt` shape. Rendered by the
-                    // formal name the resolution produced.
-                    let Some(content) = catalog.render_skill_prompt(&skill_def.name) else {
+                    mount_skill_package_dir(workspace_paths.as_ref(), &skill_def);
+
+                    let session_id_ref = session_id.as_deref();
+                    let Some(content) = catalog.render_skill_prompt(
+                        &skill_def.name,
+                        &skill_args,
+                        session_id_ref,
+                    ) else {
                         return ToolResult::error(format!(
                             "Skill \"{skill_name}\" was found but its content could not be read."
                         ));
@@ -202,34 +223,19 @@ impl Tool for SkillTool {
                         });
                     }
 
-                    // Build the model-visible output. The skill content is
-                    // returned directly so the model can follow the
-                    // instructions. If args were provided, they are appended
-                    // as an ARGUMENTS: line for skills with no placeholders.
-                    let output = if skill_args.is_empty() {
-                        format!(
-                            "Skill \"{name}\" loaded inline. Follow its instructions.\n\n{content}",
-                            name = skill_def.name
-                        )
-                    } else {
-                        format!(
-                            "Skill \"{name}\" loaded inline. Follow its instructions.\n\n\
-                             ARGUMENTS: {args}\n\n{content}",
-                            name = skill_def.name,
-                            args = skill_args,
-                        )
-                    };
+                    let output = format!(
+                        "Skill \"{name}\" loaded inline. Follow its instructions.\n\n{content}",
+                        name = skill_def.name
+                    );
 
-                    // 将 skill 指令内容作为系统消息注入, 使 turn flow 能以
-                    // <system-reminder> 的形式追加到上下文中。
-                    let injection = if skill_args.is_empty() {
-                        format!("<kimi-skill-loaded>\n{content}\n</kimi-skill-loaded>",)
-                    } else {
-                        format!(
-                            "<kimi-skill-loaded args=\"{args}\">\n{content}\n</kimi-skill-loaded>",
-                            args = skill_args,
-                        )
-                    };
+                    let injection = markup::format_model_skill_loaded_injection(
+                        &content,
+                        if skill_args.is_empty() {
+                            None
+                        } else {
+                            Some(skill_args.as_str())
+                        },
+                    );
 
                     let mut result = ToolResult::success(output);
                     result.injection = Some(injection);
@@ -462,8 +468,8 @@ mod tests {
         // injection 字段应包含 skill 内容。
         let injection = result.injection.as_ref().expect("injection 字段应被设置");
         assert!(
-            injection.contains("<kimi-skill-loaded"),
-            "injection 应包含 kimi-skill-loaded 标签: {injection}"
+            injection.contains("<mirri-skill-loaded"),
+            "injection 应包含 mirri-skill-loaded 标签: {injection}"
         );
         assert!(
             injection.contains("# Commit"),
@@ -474,8 +480,8 @@ mod tests {
             "injection 应包含 skill 正文: {injection}"
         );
         assert!(
-            injection.contains("args=\"-m \"fix bug\"\""),
-            "injection 应包含 args 属性: {injection}"
+            injection.contains(r#"args="-m &quot;fix bug&quot;""#),
+            "injection 应包含转义后的 args 属性: {injection}"
         );
     }
 
@@ -507,13 +513,13 @@ mod tests {
         let message = output_text(&result);
         assert!(
             message.contains(
-                "<kimi-plugin-instructions plugin=\"demo\">\nAlways be helpful.\n</kimi-plugin-instructions>"
+                "<mirri-plugin-instructions plugin=\"demo\">\nAlways be helpful.\n</mirri-plugin-instructions>"
             ),
             "the rendered prompt must carry the instructions block: {message}"
         );
         let injection = result.injection.as_ref().expect("injection set");
         assert!(
-            injection.contains("<kimi-plugin-instructions plugin=\"demo\">"),
+            injection.contains("<mirri-plugin-instructions plugin=\"demo\">"),
             "the injection must carry the instructions block: {injection}"
         );
     }
@@ -529,8 +535,8 @@ mod tests {
         assert!(!result.is_error);
         let injection = result.injection.as_ref().expect("injection 字段应被设置");
         assert!(
-            injection.contains("<kimi-skill-loaded>"),
-            "injection 应包含无 args 的 kimi-skill-loaded 标签: {injection}"
+            injection.contains("<mirri-skill-loaded>"),
+            "injection 应包含无 args 的 mirri-skill-loaded 标签: {injection}"
         );
         assert!(
             !injection.contains("args="),
@@ -735,7 +741,7 @@ mod tests {
         let injection = result.injection.as_ref().expect("injection set");
         assert!(
             injection.contains(&format!(
-                "<kimi-skill-loaded>\n{body}\n</kimi-skill-loaded>"
+                "<mirri-skill-loaded>\n{body}\n</mirri-skill-loaded>"
             )),
             "the full embedded body rides the current turn: {injection}"
         );

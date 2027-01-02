@@ -965,7 +965,7 @@ body {
 }
 .md :not(pre) > code,
 .md .inline-code,
-.a-msg code,
+.a-msg :not(pre) > code,
 .qopt-desc,
 .srow-label {
   font-size: var(--ui-font-size-sm);

@@ -40,8 +40,12 @@ const props = withDefaults(
      *  where a row belongs. Omitted inside a group (the header right above
      *  already says it). */
     workspaceName?: string;
+    /** When true with a workspace name, show the owning workspace as a second
+     *  line under the title (the global pinned section) instead of a hover-only
+     *  hint. */
+    showWorkspaceSubtitle?: boolean;
   }>(),
-  { approvalCount: 0, questionCount: 0, unread: false, workspaceName: '' },
+  { approvalCount: 0, questionCount: 0, unread: false, workspaceName: '', showWorkspaceSubtitle: false },
 );
 
 // SDR-002: per-row work-facts (badges/spinner/outcome), read from the
@@ -96,7 +100,12 @@ const time = computed(() => {
 // element that disappears whenever a pointer is over the row — a hint there
 // would never show. The title is the row's stable, always-visible target.
 const workspaceHint = computed(() =>
-  props.workspaceName ? t('sidebar.workspaceOfSession', { name: props.workspaceName }) : null,
+  props.showWorkspaceSubtitle || !props.workspaceName
+    ? null
+    : t('sidebar.workspaceOfSession', { name: props.workspaceName }),
+);
+const showWorkspaceLine = computed(
+  () => props.showWorkspaceSubtitle && Boolean(props.workspaceName) && !renaming.value,
 );
 
 /** The indicator's accessible name: it names the SESSION, so a screen reader
@@ -327,7 +336,7 @@ if (typeof window !== 'undefined') {
     @keydown.enter="onRowEnter"
     @mouseleave="disarm"
   >
-      <div class="row">
+      <div class="row" :class="{ 'row--with-ws': showWorkspaceLine }">
         <!-- The row's whole state rides ONE indicator in the gutter the sidebar
              already had (SDR-022): running / pinned / pin colour / unread, with
              the pin colour palette hanging off it. See SessionLeadIndicator. -->
@@ -347,7 +356,7 @@ if (typeof window !== 'undefined') {
           />
         </span>
 
-        <div class="left">
+        <div class="left" :class="{ 'left--stacked': showWorkspaceLine }">
           <!-- Inline rename input -->
           <input
             v-if="renaming"
@@ -367,6 +376,11 @@ if (typeof window !== 'undefined') {
             <span class="t" @dblclick.stop="startRename">{{ session.title }}</span>
           </Tooltip>
           <span v-else class="t" @dblclick.stop="startRename">{{ session.title }}</span>
+          <span
+            v-if="showWorkspaceLine"
+            class="ws-sub"
+            data-test-id="session-workspace-subtitle"
+          >{{ workspaceName }}</span>
         </div>
 
       <!-- Pending tags — coloured per kind, shown even when the row isn't
@@ -593,6 +607,36 @@ if (typeof window !== 'undefined') {
   align-items: center;
   flex: 1;
   min-width: 0;
+}
+.left--stacked {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 1px;
+}
+.left--stacked .t {
+  flex: none;
+  width: 100%;
+}
+.ws-sub {
+  font-size: var(--text-xs);
+  line-height: 1.25;
+  color: var(--color-text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.row--with-ws {
+  align-items: flex-start;
+  min-height: 34px;
+  padding-top: 3px;
+  padding-bottom: 3px;
+}
+.row--with-ws .lead {
+  margin-top: 2px;
+}
+.row--with-ws .act {
+  margin-top: 2px;
 }
 
 .t {

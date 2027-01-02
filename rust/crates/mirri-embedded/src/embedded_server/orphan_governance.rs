@@ -189,13 +189,13 @@ impl EmbeddedServer {
                 // index-refresh driver's cadence is gone entirely (the
                 // reaper only fires on tombstones; an empty set is a no-op).
                 if let Some(index) = self.session_index() {
-                    let sessions_root =
-                        self.manager.persistence().sessions_dir().to_path_buf();
+                    let sessions_root = self.manager.persistence().sessions_dir().to_path_buf();
                     let index = Arc::clone(&index);
                     tokio::task::spawn_blocking(move || {
                         let reaped =
                             crate::embedded_server::existence_reaper::reap_tombstoned_directories(
-                                &sessions_root, &index,
+                                &sessions_root,
+                                &index,
                             );
                         if reaped > 0 {
                             tracing::info!(

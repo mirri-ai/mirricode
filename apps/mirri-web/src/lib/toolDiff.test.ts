@@ -111,8 +111,11 @@ describe('buildEditDiffLines (legacy fallback)', () => {
     ]);
   });
 
-  it('should return null when a legacy replace_all edit has no representable diff', () => {
-    expect(edit({ old_string: 'x', new_string: 'y', replace_all: true })).toBeNull();
+  it('should emit a replace-all marker row when replace_all is true', () => {
+    expect(edit({ old_string: 'x', new_string: 'y', replace_all: true })).toEqual([
+      { type: 'hunk', text: '__REPLACE_ALL__' },
+    ]);
+    expect(edit({ replace_all: true })).toBeNull();
   });
 });
 

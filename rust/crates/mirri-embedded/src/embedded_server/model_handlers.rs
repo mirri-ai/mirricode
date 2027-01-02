@@ -236,23 +236,25 @@ impl EmbeddedServer {
                             .and_then(toml::Value::as_table)
                             .cloned()
                     })
-                    .map(|table| -> Result<serde_json::Map<String, Value>, EngineError> {
-                        let mut record = serde_json::Map::new();
-                        for (key, value) in table {
-                            let normalized = mirri_core::camel_to_snake(&key);
-                            // Fail loud instead of silently nulling a key
-                            // that cannot round-trip: a dropped value would
-                            // clear a user setting.
-                            let json_value = serde_json::to_value(value).map_err(|_| {
+                    .map(
+                        |table| -> Result<serde_json::Map<String, Value>, EngineError> {
+                            let mut record = serde_json::Map::new();
+                            for (key, value) in table {
+                                let normalized = mirri_core::camel_to_snake(&key);
+                                // Fail loud instead of silently nulling a key
+                                // that cannot round-trip: a dropped value would
+                                // clear a user setting.
+                                let json_value = serde_json::to_value(value).map_err(|_| {
                                 invalid_params(format!(
                                     "provider {} key {normalized} cannot be converted for storage",
                                     alias.provider
                                 ))
                             })?;
-                            record.insert(normalized, json_value);
-                        }
-                        Ok(record)
-                    })
+                                record.insert(normalized, json_value);
+                            }
+                            Ok(record)
+                        },
+                    )
                     .transpose()?
                     .unwrap_or_default();
                 let mut removed: Vec<String> = raw_entry
@@ -522,7 +524,11 @@ impl EmbeddedServer {
                 {
                     Some(url) => url.to_string(),
                     None => {
-                        let wire_type = if is_kimi_vendor { "kimi" } else { wire_protocol };
+                        let wire_type = if is_kimi_vendor {
+                            "kimi"
+                        } else {
+                            wire_protocol
+                        };
                         match env_value_of(&provider, Some(base_url_env_name(wire_type))) {
                             Some(url) => url,
                             None => first_party_default_base_url(&provider_id, wire_type)
@@ -552,31 +558,28 @@ impl EmbeddedServer {
                 // catalog's `has_api_key` faces on one spelling.
                 let credential_type =
                     credential_type_for_wire(&provider_type, wire_protocol).to_string();
-                let resolved =
-                    tokio::task::spawn_blocking(move || {
-                        resolve_provider_credential(
-                            credentials.as_ref(),
-                            &provider_id_for_task,
-                            &provider,
-                            &credential_type,
-                        )
-                    })
-                    .await
-                    .map_err(|e| {
-                        invalid_params(format!("credential resolution task failed: {e}"))
-                    })?;
+                let resolved = tokio::task::spawn_blocking(move || {
+                    resolve_provider_credential(
+                        credentials.as_ref(),
+                        &provider_id_for_task,
+                        &provider,
+                        &credential_type,
+                    )
+                })
+                .await
+                .map_err(|e| invalid_params(format!("credential resolution task failed: {e}")))?;
                 let api_key = match resolved {
                     // The external source failed with guidance — surface
                     // it verbatim as the provider credential error (never
                     // a configuration face).
                     Err(guidance) => {
-                        return Err(engine_error(CoreEngineError::ProviderError(guidance)))
+                        return Err(engine_error(CoreEngineError::ProviderError(guidance)));
                     }
                     Ok(Some(key)) => key,
                     Ok(None) => {
                         return Err(engine_error(CoreEngineError::ProviderError(
                             missing_credential_error(&provider_id),
-                        )))
+                        )));
                     }
                 };
                 (api_key, base_url, model_name, system_prompt)

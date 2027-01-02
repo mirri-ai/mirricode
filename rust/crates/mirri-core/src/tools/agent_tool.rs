@@ -1195,15 +1195,13 @@ mod tests {
                     .lock()
                     .unwrap()
                     .insert(agent_id.clone(), request.run_in_background);
-                Ok(
-                    SubagentHandle::from_result(
-                        agent_id,
-                        request.profile_name,
-                        request.model,
-                        "done".into(),
-                    )
-                    .with_run_in_background(request.run_in_background),
+                Ok(SubagentHandle::from_result(
+                    agent_id,
+                    request.profile_name,
+                    request.model,
+                    "done".into(),
                 )
+                .with_run_in_background(request.run_in_background))
             }
             fn resume(&self, request: ResumeRequest) -> EngineResult<SubagentHandle> {
                 // The production host answers from the child's stored
@@ -1215,15 +1213,13 @@ mod tests {
                     .get(&request.agent_id)
                     .copied()
                     .unwrap_or(false);
-                Ok(
-                    SubagentHandle::from_result(
-                        request.agent_id,
-                        "coder".to_string(),
-                        None,
-                        "resumed".into(),
-                    )
-                    .with_run_in_background(remembered),
+                Ok(SubagentHandle::from_result(
+                    request.agent_id,
+                    "coder".to_string(),
+                    None,
+                    "resumed".into(),
                 )
+                .with_run_in_background(remembered))
             }
         }
 
@@ -1248,7 +1244,10 @@ mod tests {
             }),
         )
         .await;
-        assert!(!spawned.is_error, "the background spawn must succeed: {spawned:?}");
+        assert!(
+            !spawned.is_error,
+            "the background spawn must succeed: {spawned:?}"
+        );
 
         // When: the subagent is resumed the documented way — no repeat of
         // `run_in_background`.
@@ -1875,7 +1874,7 @@ mod tests {
                     model: None,
                     description: Some("Writes and reviews code".to_string()),
                     when_to_use: Some("when implementation work is needed".to_string()),
-                    tools: Some(vec!["Read".to_string(), "Edit".to_string()]),
+                    tools: Some(vec!["Read".to_string(), "StrReplace".to_string()]),
                     disallowed_tools: None,
                     model_capabilities: Vec::new(),
                     available_models: Vec::new(),
@@ -1927,7 +1926,7 @@ mod tests {
             "description and when_to_use join after the name: {desc}"
         );
         assert!(
-            desc.contains("\n  Tools: Read, Edit\n"),
+            desc.contains("\n  Tools: Read, StrReplace\n"),
             "an explicit whitelist renders as a Tools line: {desc}"
         );
         assert!(

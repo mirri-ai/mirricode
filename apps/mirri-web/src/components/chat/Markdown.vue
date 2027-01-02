@@ -6,6 +6,7 @@ import {
   MarkdownRender,
   enableKatex,
   enableMermaid,
+  preloadCodeBlockRuntime,
   setKaTeXWorker,
   clearKaTeXWorker,
   setMermaidWorker,
@@ -15,7 +16,10 @@ import type { MarkdownIt } from 'markstream-vue';
 import { useIsDark } from '../../composables/useIsDark';
 import type { FilePreviewRequest } from '../../types';
 import { collectFilePathAliases, findFilePathLinks } from '../../lib/filePathLinks';
-import { markdownRenderPlanFor } from '../../lib/markdownPerformance';
+import {
+  markdownCodeBlockShowLineNumbers,
+  markdownRenderPlanFor,
+} from '../../lib/markdownPerformance';
 import { copyTextToClipboard } from '../../lib/clipboard';
 import * as katexWorkerModule from 'markstream-vue/workers/katexRenderer.worker?worker&type=module';
 import * as mermaidWorkerModule from 'markstream-vue/workers/mermaidParser.worker?worker&type=module';
@@ -299,6 +303,9 @@ watch(() => props.streaming, scheduleFileLinkProcessing);
 
 let observer: MutationObserver | null = null;
 onMounted(() => {
+  // markstream code blocks need the optional stream-diffs peer; preload Monaco
+  // workers early so the first settled block can upgrade from plain fallback.
+  void preloadCodeBlockRuntime();
   scheduleFileLinkProcessing();
   if (mdRef.value) {
     observer = new MutationObserver(scheduleFileLinkProcessing);
@@ -309,10 +316,9 @@ onUnmounted(() => {
   observer?.disconnect();
 });
 
-// Shiki themes for code blocks: github-light on the light surface,
-// github-dark when the app colour scheme is dark.
-const CODE_LIGHT_THEME = 'github-light';
-const CODE_DARK_THEME = 'github-dark';
+// Shiki themes — Vitesse (IDE-like token colours; markstream default).
+const CODE_LIGHT_THEME = 'vitesse-light';
+const CODE_DARK_THEME = 'vitesse-dark';
 
 // Props forwarded to each code block. markstream's CodeBlock ships its own
 // header with a copy button + language label, so we keep the header + copy
@@ -329,15 +335,19 @@ const CODE_DARK_THEME = 'github-dark';
 // the block renders its plain-text fallback immediately and shiki upgrades it to
 // the highlighted version when the highlighter is ready. Streaming blocks are
 // unaffected (their `stream` is true, so the skeleton gate was already false).
-const codeBlockProps = {
+const codeBlockProps = computed(() => ({
   showHeader: true,
   showCopyButton: true,
+  showLineNumbers: markdownCodeBlockShowLineNumbers(
+    props.streaming,
+    renderPlan.value.codeRenderer,
+  ),
   showExpandButton: false,
   showPreviewButton: false,
   showCollapseButton: false,
   showFontSizeButtons: false,
   loading: false,
-};
+}));
 
 function copyCodeBlockFallback(code: string): void {
   // markstream emits `copy` even when it skipped the write because the
@@ -499,6 +509,8 @@ function copyDiff(code: string, idx: number) {
   --code-fg: var(--color-text);
   --code-border: var(--color-line);
   --code-header-bg: var(--color-surface);
+  --code-line-number: var(--color-text-muted);
+  --markstream-code-line-number-align: right;
   --code-action-fg: var(--color-text-muted);
   --code-action-hover-fg: var(--color-accent);
   --markstream-code-fallback-bg: var(--color-surface-sunken);
@@ -613,6 +625,35 @@ function copyDiff(code: string, idx: number) {
   color: var(--color-text-muted);
   font: var(--text-xs) var(--font-mono);
 }
+/* markstream stacks `.code-header-title` (lang) + `.code-header-caption` (path)
+   on two lines; the lang icon already signals the language — keep one row. */
+.md :deep(.code-header-copy) {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 0;
+  min-width: 0;
+  overflow: hidden;
+  line-height: 1.35;
+}
+.md :deep(.code-header-title),
+.md :deep(.code-header-caption) {
+  margin: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.md :deep(.code-header-copy:has(.code-header-caption) .code-header-title) {
+  display: none;
+}
+.md :deep(.code-header-copy:not(:has(.code-header-caption)) .code-header-title) {
+  flex: 1;
+  min-width: 0;
+}
+.md :deep(.code-header-caption) {
+  flex: 1;
+  min-width: 0;
+}
 /* Copy button — mirrors the §03 IconButton: muted glyph, sunken hover, soft
    radius, and the shared focus ring. markstream renders its own button, so we
    restyle it in place instead of swapping in the IconButton primitive. */
@@ -651,18 +692,49 @@ function copyDiff(code: string, idx: number) {
   overflow-x: auto;
   font: var(--text-sm)/1.65 var(--font-mono);
 }
-.md :deep(.code-block-container pre code) {
+/* Shiki — preserve per-token colours; only skin layout/background. */
+.md :deep(.code-block-container pre.shiki),
+.md :deep(.code-block-content pre.shiki) {
+  margin: 0;
+  padding: 12px 14px;
+  overflow-x: auto;
+  font: var(--text-sm)/1.65 var(--font-mono);
+  background: var(--color-surface-sunken) !important;
+}
+.md :deep(pre.shiki code) {
   font: inherit;
-  color: var(--color-text);
   background: none;
   border: none;
   padding: 0;
   border-radius: 0;
 }
+.md :deep(pre.shiki .line-number) {
+  color: var(--color-text-muted);
+  user-select: none;
+}
+/* markstream only pads `.markstream-pre__code` for line numbers on non-fallback
+   blocks. Plain `code-pre-fallback` (streaming, heavy messages, or shiki load
+   failures) must not show a gutter or numbers overlap the text. */
+.md :deep(pre.code-pre-fallback.markstream-pre--line-numbers .markstream-pre__line-numbers) {
+  display: none;
+}
+.md :deep(pre.code-pre-fallback.markstream-pre--line-numbers) {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 12px 14px;
+}
+.md :deep(pre.markstream-pre--line-numbers:not(.code-pre-fallback) .markstream-pre__line-numbers-text),
+.md :deep(pre.markstream-pre--line-numbers:not(.code-pre-fallback) .markstream-pre__line-number) {
+  color: var(--color-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+/* Plain pre fallback (streaming / heavy messages) — no Shiki yet. */
+.md :deep(.code-block-container pre:not(.shiki) code),
 .md :deep(.markstream-pre),
 .md :deep(.code-pre-fallback),
 .md :deep(.code-block-content pre:not(.shiki)),
 .md :deep(.code-block-content pre:not(.shiki) code) {
+  font: var(--text-sm)/1.65 var(--font-mono);
   color: var(--color-text);
 }
 

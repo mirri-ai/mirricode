@@ -42,8 +42,8 @@ pub use wait_registry::{
     OwnerVerdict, TurnWaitState, WaitGuard, WaitKind, WaitRegistry, WaitSubject,
 };
 
-use crate::turn_flow::hooks::TurnFlowHooksParts;
 use crate::loop_engine::run_turn::RunTurnInputs;
+use crate::turn_flow::hooks::TurnFlowHooksParts;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -533,10 +533,7 @@ struct LoadWriteback {
 }
 
 impl LoadWriteback {
-    fn take(
-        turn_registry: Option<&TurnToolHandles>,
-        agent: Option<&ToolHandleSource>,
-    ) -> Self {
+    fn take(turn_registry: Option<&TurnToolHandles>, agent: Option<&ToolHandleSource>) -> Self {
         let turn_registry = turn_registry.map(Arc::clone);
         // A turn running on its own view has something to replay; skip the
         // agent resolution entirely otherwise (it may be a resolver that
@@ -1267,9 +1264,7 @@ impl TurnFlow {
     /// per-turn record of permission outcomes (which operation, what
     /// result). Hosts that need the trace (the workspace cron run spawner)
     /// clone this handle and drain it after the turn.
-    pub fn asked_ops_handle(
-        &self,
-    ) -> std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>> {
+    pub fn asked_ops_handle(&self) -> std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>> {
         std::sync::Arc::clone(&self.asked_ops)
     }
 
@@ -1277,12 +1272,7 @@ impl TurnFlow {
     /// collected so far. Called by the run spawner at the turn's settle —
     /// the record's `asked_ops` slot.
     pub fn take_asked_ops(&self) -> Vec<serde_json::Value> {
-        std::mem::take(
-            &mut *self
-                .asked_ops
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()),
-        )
+        std::mem::take(&mut *self.asked_ops.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// Share another flow's asked-ops ledger (V15 / D.2 review m3): the
@@ -1377,7 +1367,9 @@ impl TurnFlow {
     /// truncator is wired (`None` when truncation is off). Test/inspection
     /// seam — production code configures via [`Self::set_tool_result_truncator`].
     pub fn tool_result_truncator_dir(&self) -> Option<&std::path::Path> {
-        self.tool_result_truncator.as_ref().map(|t| t.home_dir.as_path())
+        self.tool_result_truncator
+            .as_ref()
+            .map(|t| t.home_dir.as_path())
     }
 
     /// Update the compaction window on the live flow (model switch) —
@@ -1608,24 +1600,37 @@ impl TurnFlow {
     /// skill list attached to THIS user prompt's in-memory `ContextMessage`
     /// (product-record only — never projected to the model). `None` leaves
     /// the field absent, exactly like every non-inline turn.
-    pub async fn run_one_turn(&mut self, inputs: RunOneTurnInputs<'_>) -> EngineResult<TurnEndResult> {
-        let RunOneTurnInputs { prompt, origin, memory, tools, llm_resolver, cancel, validators, live_callback, with_skills } = inputs;
+    pub async fn run_one_turn(
+        &mut self,
+        inputs: RunOneTurnInputs<'_>,
+    ) -> EngineResult<TurnEndResult> {
+        let RunOneTurnInputs {
+            prompt,
+            origin,
+            memory,
+            tools,
+            llm_resolver,
+            cancel,
+            validators,
+            live_callback,
+            with_skills,
+        } = inputs;
         // The turn-boundary write-back: a load is session state, so whatever
         // this turn's registry loaded must reach the agent's registry even if
         // the turn is cancelled or fails mid-flight — hence a guard, not a
         // trailing statement.
         let _load_writeback = self.load_writeback_guard();
         self.run_one_turn_inner(RunOneTurnInnerInputs {
-        prompt: Some(prompt),
-        origin,
-        memory,
-        tools,
-        llm_resolver,
-        cancel,
-        validators,
-        live_callback,
-        with_skills: Some(with_skills), // `Some` tri-state only inside run_one_turn_inner; here the caller picked the append shape, so `None` means "no stamp"
-    })
+            prompt: Some(prompt),
+            origin,
+            memory,
+            tools,
+            llm_resolver,
+            cancel,
+            validators,
+            live_callback,
+            with_skills: Some(with_skills), // `Some` tri-state only inside run_one_turn_inner; here the caller picked the append shape, so `None` means "no stamp"
+        })
         .await
     }
 
@@ -1646,16 +1651,16 @@ impl TurnFlow {
         // Same turn-boundary write-back as `run_one_turn` (see there).
         let _load_writeback = self.load_writeback_guard();
         self.run_one_turn_inner(RunOneTurnInnerInputs {
-        prompt: None,
-        origin: PromptOrigin::SystemTrigger, // unused when no prompt rides along (UserPromptSubmit only fires for `User` origins); SystemTrigger mirrors the subagent spawn face
-        memory,
-        tools,
-        llm_resolver,
-        cancel,
-        validators,
-        live_callback,
-        with_skills: None, // retry shape: no new user message to stamp — the last message already carries (or lacks) its admission stamp
-    })
+            prompt: None,
+            origin: PromptOrigin::SystemTrigger, // unused when no prompt rides along (UserPromptSubmit only fires for `User` origins); SystemTrigger mirrors the subagent spawn face
+            memory,
+            tools,
+            llm_resolver,
+            cancel,
+            validators,
+            live_callback,
+            with_skills: None, // retry shape: no new user message to stamp — the last message already carries (or lacks) its admission stamp
+        })
         .await
     }
 
@@ -1665,8 +1670,21 @@ impl TurnFlow {
     /// is identical. `with_skills` is tri-state: the outer `Option` is
     /// `None` exactly when `prompt` is `None` (retry — nothing to stamp);
     /// when the prompt rides along, it is the ADR-006 stamp itself.
-    async fn run_one_turn_inner(&mut self, inputs: RunOneTurnInnerInputs<'_>) -> EngineResult<TurnEndResult> {
-        let RunOneTurnInnerInputs { prompt, origin, memory, tools, llm_resolver, cancel, validators, live_callback, with_skills } = inputs;
+    async fn run_one_turn_inner(
+        &mut self,
+        inputs: RunOneTurnInnerInputs<'_>,
+    ) -> EngineResult<TurnEndResult> {
+        let RunOneTurnInnerInputs {
+            prompt,
+            origin,
+            memory,
+            tools,
+            llm_resolver,
+            cancel,
+            validators,
+            live_callback,
+            with_skills,
+        } = inputs;
         // Buffer phase (TS parity: `promptService.startNext` defers while a
         // full compaction is in flight): wait for any in-flight manual
         // compaction to settle before the turn appends its prompt. The
@@ -1954,17 +1972,17 @@ impl TurnFlow {
         // Run step loop.
         let result = self
             .run_step_loop(StepLoopInputs {
-        turn_id,
-        memory: memory.clone(),
-        tools,
-        llm_resolver,
-        cancel,
-        validators,
-        live_callback: live_ref,
-        cache_root_id: self.cache_root_id.clone(),
-        wait_registry,
-        turn_origin,
-    })
+                turn_id,
+                memory: memory.clone(),
+                tools,
+                llm_resolver,
+                cancel,
+                validators,
+                live_callback: live_ref,
+                cache_root_id: self.cache_root_id.clone(),
+                wait_registry,
+                turn_origin,
+            })
             .await;
 
         let duration_ms = started_at.elapsed().as_millis() as u64;
@@ -2211,7 +2229,18 @@ impl TurnFlow {
     /// `ContextOverflow` error, the compaction orchestrator learns the max
     /// context and the loop retries.
     async fn run_step_loop(&mut self, inputs: StepLoopInputs<'_>) -> EngineResult<TurnResult> {
-        let StepLoopInputs { turn_id, memory, tools, llm_resolver, cancel, validators, live_callback, cache_root_id, wait_registry, turn_origin } = inputs;
+        let StepLoopInputs {
+            turn_id,
+            memory,
+            tools,
+            llm_resolver,
+            cancel,
+            validators,
+            live_callback,
+            cache_root_id,
+            wait_registry,
+            turn_origin,
+        } = inputs;
         let deduper = Arc::new(Mutex::new(ToolCallDeduplicator::new()));
 
         // Resolve ONCE for the turn-level reads: the capability-gap
@@ -2585,10 +2614,7 @@ impl TurnFlow {
                 asked_ops_recorder: Some(std::sync::Arc::new({
                     let ledger = std::sync::Arc::clone(&self.asked_ops);
                     move |entry: serde_json::Value| {
-                        ledger
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .push(entry);
+                        ledger.lock().unwrap_or_else(|e| e.into_inner()).push(entry);
                     }
                 })),
                 approval_wait_hook: self.approval_wait_hook.clone(),
@@ -2596,31 +2622,31 @@ impl TurnFlow {
             };
 
             let turn_flow_hooks = TurnFlowHooks::new(TurnFlowHooksParts {
-        memory: memory.clone(),
-        compaction: self.compaction.clone(),
-        steer_buffer: self.steer_buffer.clone(),
-        deduper: deduper.clone(),
-        injection: injection.clone(),
-        config: hooks_config,
-        llm: llm.clone(),
-        permission_manager: self.permission_manager.clone(),
-        goal_manager: self.goal_manager.clone(),
-        telemetry: self.telemetry.clone(),
-        reverse_rpc_callback: self.reverse_rpc_callback.clone(),
-        tool_result_truncator: self.tool_result_truncator.clone(),
-        task_manager: self.task_manager.clone(),
-        event_bus: self.event_bus.clone(),
-        activity: Arc::clone(&self.activity),
-        wait_registry: Some(Arc::clone(&wait_registry)),
-        // P-006 M1: the fence's allow-root count for this session, read
-        // once per turn so the finalize hook completes an auto-mode command
-        // run's bypass marker without a second policy consultation per call.
-        command_fence_roots: self.command_fence_roots(),
-        tools: self.tools.clone(),
-        // The turn's own registry: a mid-turn compaction must clear the view
-        // the model is still reading, not only the agent's.
-        turn_registry: self.turn_registry.clone(),
-    });
+                memory: memory.clone(),
+                compaction: self.compaction.clone(),
+                steer_buffer: self.steer_buffer.clone(),
+                deduper: deduper.clone(),
+                injection: injection.clone(),
+                config: hooks_config,
+                llm: llm.clone(),
+                permission_manager: self.permission_manager.clone(),
+                goal_manager: self.goal_manager.clone(),
+                telemetry: self.telemetry.clone(),
+                reverse_rpc_callback: self.reverse_rpc_callback.clone(),
+                tool_result_truncator: self.tool_result_truncator.clone(),
+                task_manager: self.task_manager.clone(),
+                event_bus: self.event_bus.clone(),
+                activity: Arc::clone(&self.activity),
+                wait_registry: Some(Arc::clone(&wait_registry)),
+                // P-006 M1: the fence's allow-root count for this session, read
+                // once per turn so the finalize hook completes an auto-mode command
+                // run's bypass marker without a second policy consultation per call.
+                command_fence_roots: self.command_fence_roots(),
+                tools: self.tools.clone(),
+                // The turn's own registry: a mid-turn compaction must clear the view
+                // the model is still reading, not only the agent's.
+                turn_registry: self.turn_registry.clone(),
+            });
 
             let external_bridge = self.external_hooks.as_ref().map(|engine| {
                 ExternalHooksBridge::new(Arc::clone(engine), self.external_hook_env.clone())
@@ -2647,22 +2673,22 @@ impl TurnFlow {
             // resets the watchdog's classic window).
             let _in_step_guard = wait_registry.enter(WaitKind::InStep, WaitSubject::None);
             let result = crate::loop_engine::run_turn(RunTurnInputs {
-        config,
-        llm_resolver: llm_resolver.as_ref(),
-        hooks: &hooks,
-        tools,
-        // The declared turn registry rides along so the steps resolve on it
-        // and the calls are bound to it — see `set_turn_registry`.
-        turn_registry: self.turn_registry.clone(),
-        validators,
-        memory: memory.clone(),
-        cancel,
-        message_builders: &message_builders,
-        live_callback,
-        record_step_usage: record_step_usage.as_ref(),
-        wire_recorder: self.wire_recorder.as_deref(),
-        usage_sink: self.usage_sink.clone(),
-    })
+                config,
+                llm_resolver: llm_resolver.as_ref(),
+                hooks: &hooks,
+                tools,
+                // The declared turn registry rides along so the steps resolve on it
+                // and the calls are bound to it — see `set_turn_registry`.
+                turn_registry: self.turn_registry.clone(),
+                validators,
+                memory: memory.clone(),
+                cancel,
+                message_builders: &message_builders,
+                live_callback,
+                record_step_usage: record_step_usage.as_ref(),
+                wire_recorder: self.wire_recorder.as_deref(),
+                usage_sink: self.usage_sink.clone(),
+            })
             .await;
             // The turn ran — the next one is never the session's first, even
             // when this one aborted or failed (its request was already sent
@@ -2974,7 +3000,10 @@ mod turn_origin_tests {
     fn should_default_to_interactive_when_a_flow_is_created() {
         // Given a fresh flow, the origin slot starts Interactive — every
         // existing flow (main, subagent, standalone tests) sees no change.
-        assert_eq!(flow().turn_origin(), crate::permission::TurnOriginContext::Interactive);
+        assert_eq!(
+            flow().turn_origin(),
+            crate::permission::TurnOriginContext::Interactive
+        );
     }
 
     #[test]
@@ -2982,7 +3011,7 @@ mod turn_origin_tests {
         // Given a flow whose dispatch set a Cron origin
         let mut f = flow();
         f.set_turn_origin(crate::permission::TurnOriginContext::Cron {
-                        reject_asks: true,
+            reject_asks: true,
             workspace: false,
             readonly: false,
             task_id: "cron-1".to_string(),
@@ -2993,7 +3022,7 @@ mod turn_origin_tests {
         assert_eq!(
             f.turn_origin(),
             crate::permission::TurnOriginContext::Cron {
-                                reject_asks: true,
+                reject_asks: true,
                 workspace: false,
                 readonly: false,
                 task_id: "cron-1".to_string()
@@ -3011,7 +3040,7 @@ mod turn_origin_tests {
         // snapshot, the slot is clean.
         let mut f = flow();
         f.set_turn_origin(crate::permission::TurnOriginContext::Cron {
-                        reject_asks: true,
+            reject_asks: true,
             workspace: false,
             readonly: false,
             task_id: "cron-2".to_string(),
@@ -3025,7 +3054,7 @@ mod turn_origin_tests {
         assert_eq!(
             taken,
             crate::permission::TurnOriginContext::Cron {
-                                reject_asks: true,
+                reject_asks: true,
                 workspace: false,
                 readonly: false,
                 task_id: "cron-2".to_string()
@@ -3033,6 +3062,9 @@ mod turn_origin_tests {
         );
         // …and the slot is back to Interactive for the next dispatch —
         // no path through the turn can leak the origin onward.
-        assert_eq!(f.turn_origin(), crate::permission::TurnOriginContext::Interactive);
+        assert_eq!(
+            f.turn_origin(),
+            crate::permission::TurnOriginContext::Interactive
+        );
     }
 }

@@ -160,9 +160,7 @@ pub trait LoopHooks: Send + Sync {
     /// delegated member records its permission outcomes into the ledger
     /// the run spawner drains. Default `None` — hooks implementations
     /// without a ledger keep their spawns' traces local.
-    fn asked_ops_handle(
-        &self,
-    ) -> Option<std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>> {
+    fn asked_ops_handle(&self) -> Option<std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>> {
         None
     }
 

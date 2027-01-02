@@ -1,6 +1,7 @@
 //! `ReadTool` — read a file's contents with line numbers.
 //!
-//! Mirrors the TypeScript `ReadTool`: reads a text file, renders the
+//! Wire API: top-level `path`, optional `offset` / `limit` (legacy shapes are
+//! hoisted in the tool pipeline). Reads a text file, renders the
 //! requested line range with 1-based line numbers, refuses binary files
 //! (NUL bytes) and non-UTF-8 content up front, and signals truncation on the
 //! `note` side channel plus the `truncated` flag so the loop engine can
@@ -13,41 +14,34 @@ use mirri_os::DynFileSystem;
 use sha2::{Digest, Sha256};
 
 use crate::error::EngineResult;
-use crate::tools::file_io_meta::{
-    append_read_meta_capped, read_batch_meta, read_item_meta, read_meta_block_len,
-};
-use crate::tools::file_revision::{content_revision_hex, finalize_sha256_hex};
 use crate::tool::{
     AccessKind, AccessOperation, ExecutionPlan, Tool, ToolAccess, ToolExecution, ToolInputDisplay,
     ToolOutput, ToolResult,
 };
+use crate::tools::file_io_meta::{
+    append_read_meta_capped, read_batch_meta, read_item_meta, read_meta_block_len,
+};
+use crate::tools::file_revision::{content_revision_hex, finalize_sha256_hex};
 use crate::tools::tool_execution_error;
 use crate::tools::{PathClassification, WorkspacePaths};
 
-/// Default number of lines to show when the model does not specify `n_lines`.
-/// Equal to [`MAX_LINES`]: the per-call cap is the default, so a whole-file
-/// read returns the first 1000 lines and reports itself truncated.
+/// Default line window when the model omits `limit`. Same as [`MAX_LINES`].
 const DEFAULT_N_LINES: u64 = MAX_LINES;
 
 /// Maximum line length: longer lines are truncated with a `... (truncated)`
 /// suffix so a single pathological line cannot blow up the output.
 const MAX_LINE_LENGTH: usize = 2000;
 
-/// Maximum number of lines returned per call, regardless of `n_lines`.
+/// Maximum number of lines returned per call, regardless of `limit`.
 const MAX_LINES: u64 = 1000;
 
-/// Maximum file size Read accepts for a whole-file read (100 KiB, the spec
-/// limit — the rendered-window cap, applied here to the input only when the
-/// model did not explicitly narrow the request). Explicit `line_offset` /
-/// `n_lines` requests stream through files of any size.
+/// Maximum file size Read accepts for a whole-file read (100 KiB). Explicit
+/// `offset` / `limit` requests stream through files of any size.
 const MAX_FILE_BYTES: u64 = 100 * 1024;
 
 /// Stream chunk size for range reads: keeps memory bounded by the requested
 /// line window instead of the file size while paging through large files.
 const READ_CHUNK_BYTES: usize = 64 * 1024;
-
-/// Maximum files per batch Read (`files` array).
-const MAX_BATCH_FILES: usize = 32;
 
 /// Image/video extensions that Read redirects to `ReadMediaFile`.
 const IMAGE_VIDEO_EXTENSIONS: &[&str] = &[
@@ -94,12 +88,13 @@ impl Tool for ReadTool {
     }
 
     fn description(&self) -> &str {
-        "Read UTF-8 text files with 1-based line numbers. \
-         (1) Always use 'reads' — one or more paths (a single file is reads.length === 1). \
-         (2) After each call, parse the <<<read_meta>>> JSON footer for 'revision' and continuation fields. \
-         (3) Do not use shell cat/head/tail for known paths. \
-         Each read entry: 'path', optional 'from_line' (1-based, default 1, never 0), optional 'max_lines' (default 1000). \
-         Copy 'revision' into Edit.revision. Continuation: 'next_from_line' and 'pending_from_index'."
+        "Read plain UTF-8 text files with 1-based line numbers. \
+         Required: `path` (absolute path preferred; relative paths resolve against the workspace). \
+         Optional: `offset` (1-based from start; negative from end, -1 = last line), \
+         `limit` (max lines, default 1000). Examples: whole file `{ \"path\": \"/abs/README.md\" }`; \
+         lines 100-149 `{ \"path\": \"/abs/large.log\", \"offset\": 100, \"limit\": 50 }`; \
+         last 20 lines `{ \"path\": \"/abs/file.txt\", \"offset\": -20, \"limit\": 20 }`. \
+         Parse `<<<read_meta>>>` for `revision` and `next_from_line` when paging or calling Write."
     }
 
     fn parameters(&self) -> &serde_json::Value {
@@ -108,34 +103,21 @@ impl Tool for ReadTool {
             serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "reads": {
-                        "type": "array",
-                        "minItems": 1,
-                        "maxItems": 32,
-                        "description": "One or more file reads. A single file is a one-element array.",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "path": {
-                                    "type": "string",
-                                    "description": "File path inside the workspace sandbox (working directory or authorized additional directory); paths outside require user authorization."
-                                },
-                                "from_line": {
-                                    "type": "integer",
-                                    "description": "1-based first line; default 1. Negative reads from EOF. Never 0."
-                                },
-                                "max_lines": {
-                                    "type": "integer",
-                                    "minimum": 1,
-                                    "description": "Max lines to return; default 1000 (per-call cap)."
-                                }
-                            },
-                            "required": ["path"],
-                            "additionalProperties": false
-                        }
+                    "path": {
+                        "type": "string",
+                        "description": "File path to read (absolute path preferred; relative paths resolve against the workspace sandbox). Outside paths require user authorization."
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "description": "1-based line to start from (default 1). Negative counts from the end (-1 is the last line)."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Maximum lines to return (default 1000 per-call cap)."
                     }
                 },
-                "required": ["reads"],
+                "required": ["path"],
                 "additionalProperties": false
             })
         })
@@ -190,9 +172,7 @@ impl Tool for ReadTool {
 
         Ok(ToolExecution::Runnable {
             plan,
-            execute: Box::new(move |_ctx| {
-                Box::pin(read_files_batch(fs, specs, batch_budget))
-            }),
+            execute: Box::new(move |_ctx| Box::pin(read_files_batch(fs, specs, batch_budget))),
         })
     }
 }
@@ -202,39 +182,106 @@ impl ReadTool {
         &self,
         input: &serde_json::Value,
     ) -> Result<Vec<ReadBatchEntry>, String> {
-        if input.get("path").is_some() || input.get("files").is_some() {
-            return Err(
-                "Read requires 'reads': [{ \"path\": \"...\", \"from_line\": 1, \"max_lines\": 200 }]; \
-                 top-level 'path' or 'files' are invalid here (legacy shapes are normalized before schema validation)"
-                    .to_string(),
-            );
+        if let Some(reads) = input.get("reads").and_then(|v| v.as_array()) {
+            if reads.is_empty() {
+                return Err("Read requires a non-empty path (legacy 'reads' is normalized before validation)".to_string());
+            }
+            if reads.len() > 1 {
+                return Err(
+                    "Read accepts one file per call: use {\"path\": \"...\", optional \"offset\", \"limit\"}; \
+                     multi-file 'reads' batches are no longer supported"
+                        .to_string(),
+                );
+            }
+            return Ok(vec![parse_read_spec_entry(
+                self.workspace_paths.as_deref(),
+                &self.fs,
+                &reads[0],
+            )?]);
         }
 
-        let Some(reads) = input.get("reads").and_then(|v| v.as_array()) else {
+        let Some(raw_path) = input.get("path").and_then(serde_json::Value::as_str) else {
             return Err(
-                "Read requires 'reads': [{ \"path\": \"...\", optional \"from_line\", \"max_lines\" }]"
+                "Read requires 'path' (absolute file path); optional 'offset' and 'limit' for partial reads"
                     .to_string(),
             );
         };
-        let entries: Vec<&serde_json::Value> = reads.iter().collect();
 
-        if entries.is_empty() {
-            return Err("Read 'reads' must contain at least one entry".to_string());
-        }
-        if entries.len() > MAX_BATCH_FILES {
-            return Err(format!("Read allows at most {MAX_BATCH_FILES} entries"));
-        }
-
-        let mut specs = Vec::with_capacity(entries.len());
-        for item in entries {
-            specs.push(parse_read_spec_entry(
-                self.workspace_paths.as_deref(),
-                &self.fs,
-                item,
-            )?);
-        }
-        Ok(specs)
+        Ok(vec![parse_read_spec_from_top_level(
+            self.workspace_paths.as_deref(),
+            &self.fs,
+            raw_path,
+            input,
+        )?])
     }
+}
+
+fn canonicalize_read_path(
+    workspace_paths: Option<&WorkspacePaths>,
+    fs: &Arc<dyn DynFileSystem>,
+    raw_path: &str,
+) -> Result<String, String> {
+    let file_path = match crate::tools::classify_tool_path(workspace_paths, fs, raw_path) {
+        PathClassification::Inside(canonical) | PathClassification::Outside(canonical) => canonical,
+        PathClassification::Escape { reason } => {
+            return Err(crate::tools::escape_tool_error("Read", raw_path, &reason));
+        }
+    };
+    Ok(file_path.to_string_lossy().into_owned())
+}
+
+fn read_range_fields(
+    values: &serde_json::Value,
+) -> Result<(i64, u64, bool), String> {
+    let line_offset = values
+        .get("offset")
+        .or_else(|| values.get("from_line"))
+        .or_else(|| values.get("line_offset"))
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(1);
+    if line_offset == 0 {
+        return Err("Read 'offset' is 1-based; 0 is invalid".to_string());
+    }
+    let n_lines = if values.get("limit").is_some()
+        || values.get("max_lines").is_some()
+        || values.get("n_lines").is_some()
+    {
+        let raw = values
+            .get("limit")
+            .or_else(|| values.get("max_lines"))
+            .or_else(|| values.get("n_lines"))
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| "Read 'limit' must be a positive integer".to_string())?;
+        if raw == 0 {
+            return Err("Read 'limit' must be at least 1".to_string());
+        }
+        raw
+    } else {
+        DEFAULT_N_LINES
+    };
+    let explicit_range = values.get("limit").is_some()
+        || values.get("max_lines").is_some()
+        || values.get("n_lines").is_some()
+        || values.get("offset").is_some()
+        || values.get("from_line").is_some()
+        || values.get("line_offset").is_some();
+    Ok((line_offset, n_lines, explicit_range))
+}
+
+fn parse_read_spec_from_top_level(
+    workspace_paths: Option<&WorkspacePaths>,
+    fs: &Arc<dyn DynFileSystem>,
+    raw_path: &str,
+    input: &serde_json::Value,
+) -> Result<ReadBatchEntry, String> {
+    let path = canonicalize_read_path(workspace_paths, fs, raw_path)?;
+    let (line_offset, n_lines, explicit_range) = read_range_fields(input)?;
+    Ok(ReadBatchEntry {
+        path,
+        line_offset,
+        n_lines,
+        explicit_range,
+    })
 }
 
 fn parse_read_spec_entry(
@@ -245,40 +292,7 @@ fn parse_read_spec_entry(
     let Some(raw_path) = item.get("path").and_then(serde_json::Value::as_str) else {
         return Err("Each read entry requires a string 'path'".to_string());
     };
-    let file_path = match crate::tools::classify_tool_path(workspace_paths, fs, raw_path) {
-        PathClassification::Inside(canonical) | PathClassification::Outside(canonical) => {
-            canonical
-        }
-        PathClassification::Escape { reason } => {
-            return Err(crate::tools::escape_tool_error("Read", raw_path, &reason));
-        }
-    };
-    let path = file_path.to_string_lossy().into_owned();
-    let line_offset = item
-        .get("from_line")
-        .or_else(|| item.get("line_offset"))
-        .or_else(|| item.get("offset"))
-        .and_then(serde_json::Value::as_i64)
-        .unwrap_or(1);
-    if line_offset == 0 {
-        return Err("Read 'from_line' is 1-based; 0 is invalid".to_string());
-    }
-    let n_lines = item
-        .get("max_lines")
-        .or_else(|| item.get("n_lines"))
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(DEFAULT_N_LINES);
-    let explicit_range = item.get("max_lines").is_some()
-        || item.get("n_lines").is_some()
-        || item.get("from_line").is_some()
-        || item.get("line_offset").is_some()
-        || item.get("offset").is_some();
-    Ok(ReadBatchEntry {
-        path,
-        line_offset,
-        n_lines,
-        explicit_range,
-    })
+    parse_read_spec_from_top_level(workspace_paths, fs, raw_path, item)
 }
 
 /// One file entry in a batch Read call.
@@ -361,12 +375,16 @@ async fn read_file_range_outcome(
             return Err(format!(
                 "Read refused '{path}': file is {} bytes, which exceeds the \
                  whole-file read limit of {MAX_FILE_BYTES} bytes (100 KB). Re-read \
-                 with 'from_line' or 'max_lines' to page through the file.",
+                 with 'offset' or 'limit' to page through the file.",
                 stat.size
             ));
         }
         Err(error) => {
-            return Err(format!("Read failed to stat '{path}': {error}"));
+            return Err(crate::tools::fs_read_error::read_text_failure(
+                "Read",
+                &path,
+                &error,
+            ));
         }
         _ => {}
     }
@@ -389,7 +407,11 @@ async fn read_file_range_outcome(
         {
             Ok(chunk) => chunk,
             Err(error) => {
-                return Err(format!("Read failed to read '{path}': {error}"));
+                return Err(crate::tools::fs_read_error::read_text_failure(
+                    "Read",
+                    &path,
+                    &error,
+                ));
             }
         };
         if chunk.is_empty() {
@@ -535,7 +557,7 @@ async fn read_file_range_outcome(
         // addresses the whole file, so every truncation points there and the
         // model decides which span it still needs (SDR-007 / ADR-9).
         format!(
-            "Read truncated: showing {range_clause}; re-read with 'from_line': 1 in reads[] to page through the file"
+            "Read truncated: showing {range_clause}; re-read with 'offset': 1 to page through the file"
         )
     } else if last_line_no < sink.total() {
         format!("Read {range_clause}.")
@@ -584,25 +606,12 @@ async fn read_file_range(
     byte_budget: usize,
 ) -> ToolResult {
     let path_for_meta = path.clone();
-    match read_file_range_outcome(
-        fs,
-        path,
-        line_offset,
-        n_lines,
-        explicit_range,
-        byte_budget,
-    )
-    .await
+    match read_file_range_outcome(fs, path, line_offset, n_lines, explicit_range, byte_budget).await
     {
         Err(message) => ToolResult::error(message),
-        Ok(outcome) => tool_result_from_read_outcome(
-            &path_for_meta,
-            outcome,
-            None,
-            true,
-            None,
-            byte_budget,
-        ),
+        Ok(outcome) => {
+            tool_result_from_read_outcome(&path_for_meta, outcome, None, true, None, byte_budget)
+        }
     }
 }
 
@@ -724,7 +733,14 @@ async fn read_files_batch(
                     outcome.complete,
                     outcome.next_from_line,
                 ));
-                if outcome.truncated || !outcome.complete {
+                if outcome.truncated {
+                    // A truncation (byte budget, line cap, or clipped lines)
+                    // means the continuation state is complex — the batch
+                    // stops at this entry so the model can resume it before
+                    // anything else. A fully delivered range that stops short
+                    // of EOF is *not* a stop condition: its complete/
+                    // next_from_line metadata is a passive hint the model
+                    // may follow or ignore (SDR-013).
                     pending_from = Some(i);
                 }
             }
@@ -735,11 +751,19 @@ async fn read_files_batch(
     }
 
     if let Some(from) = pending_from {
-        note_parts.push(format!(
-            "Batch incomplete from index {from}: use pending_from_index in <<<read_meta>>>; \
-             if items[] already has that path with complete=false, set from_line to next_from_line, \
-             else slice reads[] from this index with original from_line/max_lines"
-        ));
+        if specs.len() == 1 {
+            note_parts.push(
+                "Read incomplete: use <<<read_meta>>>; if complete is false, set offset to next_from_line, \
+                 else re-read the same path with offset: 1 to page"
+                    .to_string(),
+            );
+        } else {
+            note_parts.push(format!(
+                "Batch incomplete from index {from}: use pending_from_index in <<<read_meta>>>; \
+                 if items[] already has that path with complete=false, set offset to next_from_line, \
+                 else re-call with the path at this index and original offset/limit"
+            ));
+        }
     }
 
     let batch_complete = pending_from.is_none();
@@ -869,12 +893,12 @@ mod tests {
         Arc::new(mirri_os::LocalFs::new())
     }
 
-    fn read_call(path: impl Into<String>, from_line: Option<i64>) -> serde_json::Value {
-        let mut entry = serde_json::json!({ "path": path.into() });
-        if let Some(from_line) = from_line {
-            entry["from_line"] = serde_json::json!(from_line);
+    fn read_call(path: impl Into<String>, offset: Option<i64>) -> serde_json::Value {
+        let mut args = serde_json::json!({ "path": path.into() });
+        if let Some(offset) = offset {
+            args["offset"] = serde_json::json!(offset);
         }
-        serde_json::json!({ "reads": [entry] })
+        args
     }
 
     fn full_output_text(result: &ToolResult) -> String {
@@ -908,15 +932,11 @@ mod tests {
     fn parse_read_meta_json(full: &str) -> serde_json::Value {
         let start_marker = crate::tools::file_io_meta::READ_META_START;
         let end_marker = crate::tools::file_io_meta::READ_META_END;
-        let start = full
-            .find(start_marker)
-            .expect("read meta start") + start_marker.len();
+        let start = full.find(start_marker).expect("read meta start") + start_marker.len();
         let json_start = full[start..]
             .strip_prefix('\n')
             .expect("newline after read meta start");
-        let json_end = json_start
-            .find(end_marker)
-            .expect("read meta end");
+        let json_end = json_start.find(end_marker).expect("read meta end");
         serde_json::from_str(json_start[..json_end].trim()).expect("read meta json")
     }
 
@@ -996,8 +1016,15 @@ mod tests {
     async fn should_start_at_the_requested_line_when_reading_with_a_line_offset() {
         let tmp = tempfile::tempdir().unwrap();
         let path = write_fixture(tmp.path(), "c.txt", "a\nb\nc\nd\ne\n");
-        let result =
-            read_file_range(local_fs(), path.to_string_lossy().into_owned(), 3, 2, false, crate::tool_result_truncation::MAX_BYTES).await;
+        let result = read_file_range(
+            local_fs(),
+            path.to_string_lossy().into_owned(),
+            3,
+            2,
+            false,
+            crate::tool_result_truncation::MAX_BYTES,
+        )
+        .await;
         assert!(!result.is_error);
         assert_eq!(output_text(&result), "3\tc\n4\td\n");
     }
@@ -1007,8 +1034,15 @@ mod tests {
         // Given a five-line file and an explicit request for lines 1-2
         let tmp = tempfile::tempdir().unwrap();
         let path = write_fixture(tmp.path(), "d.txt", "1\n2\n3\n4\n5\n");
-        let result =
-            read_file_range(local_fs(), path.to_string_lossy().into_owned(), 1, 2, true, crate::tool_result_truncation::MAX_BYTES).await;
+        let result = read_file_range(
+            local_fs(),
+            path.to_string_lossy().into_owned(),
+            1,
+            2,
+            true,
+            crate::tool_result_truncation::MAX_BYTES,
+        )
+        .await;
 
         // Then the model gets exactly what it asked for and no truncation
         // signal, only a factual line-range note
@@ -1055,7 +1089,7 @@ mod tests {
         let note = result.note.clone().expect("truncation note");
         assert!(
             note.starts_with(
-                "Read truncated: showing lines 1-1000 of 1200; re-read with 'from_line': 1 in reads[] to page through the file"
+                "Read truncated: showing lines 1-1000 of 1200; re-read with 'offset': 1 to page through the file"
             )
         );
         assert_eq!(output_text(&result).lines().count(), 1000);
@@ -1143,7 +1177,7 @@ mod tests {
         )
         .await;
         assert!(result.is_error);
-        assert!(output_text(&result).contains("failed"));
+        assert!(output_text(&result).contains("does not exist"));
     }
 
     #[tokio::test]
@@ -1229,7 +1263,10 @@ mod tests {
             local_fs(),
         );
         let execution = tool
-            .resolve_execution(read_call(tmp.path().join("leak.txt").to_string_lossy(), None))
+            .resolve_execution(read_call(
+                tmp.path().join("leak.txt").to_string_lossy(),
+                None,
+            ))
             .expect("resolve");
 
         let ToolExecution::Error(result) = execution else {
@@ -1379,7 +1416,15 @@ mod tests {
         let display = path.to_string_lossy().into_owned();
 
         // The legacy `offset` name must behave identically to `line_offset`.
-        let via_alias = read_file_range(local_fs(), display.clone(), 2, 10, false, crate::tool_result_truncation::MAX_BYTES).await;
+        let via_alias = read_file_range(
+            local_fs(),
+            display.clone(),
+            2,
+            10,
+            false,
+            crate::tool_result_truncation::MAX_BYTES,
+        )
+        .await;
         assert!(!via_alias.is_error);
         assert_eq!(output_text(&via_alias), "2\tb\n3\tc\n4\td\n5\te\n");
 
@@ -1387,12 +1432,12 @@ mod tests {
 
         let alias_exec = tool
             .resolve_execution(read_call(display.clone(), Some(2)))
-            .expect("resolve from_line");
+            .expect("resolve offset");
         let ToolExecution::Runnable {
             execute: alias_run, ..
         } = alias_exec
         else {
-            panic!("expected a runnable execution for from_line");
+            panic!("expected a runnable execution for offset");
         };
         let alias_result = alias_run(crate::tool::ExecutableToolContext {
             approval_metadata: None,
@@ -1671,8 +1716,8 @@ mod tests {
             output.contains("exceeds the whole-file read limit"),
             "output was: {output}"
         );
-        assert!(output.contains("max_lines"), "output was: {output}");
-        assert!(output.contains("from_line"), "output was: {output}");
+        assert!(output.contains("limit"), "output was: {output}");
+        assert!(output.contains("offset"), "output was: {output}");
     }
 
     #[tokio::test]
@@ -1724,7 +1769,7 @@ mod tests {
             "the note must name the delivered window, got: {note}"
         );
         assert!(
-            note.contains("re-read with 'from_line': 1 in reads[] to page through the file"),
+            note.contains("re-read with 'offset': 1 to page through the file"),
             "the note must point at paging from line 1, got: {note}"
         );
         assert!(output.starts_with("1\t0001"), "output was: {output}");
@@ -1744,8 +1789,15 @@ mod tests {
         bytes[75_000] = 0;
         let path = tmp.path().join("nul.txt");
         std::fs::write(&path, bytes).unwrap();
-        let result =
-            read_file_range(local_fs(), path.to_string_lossy().into_owned(), 1, 10, true, crate::tool_result_truncation::MAX_BYTES).await;
+        let result = read_file_range(
+            local_fs(),
+            path.to_string_lossy().into_owned(),
+            1,
+            10,
+            true,
+            crate::tool_result_truncation::MAX_BYTES,
+        )
+        .await;
 
         // Then even the paged read is refused — binary detection covers the
         // whole file, not just the returned window
@@ -1768,8 +1820,15 @@ mod tests {
         bytes[149_000] = 0xFF;
         let path = tmp.path().join("bad-utf8.txt");
         std::fs::write(&path, bytes).unwrap();
-        let result =
-            read_file_range(local_fs(), path.to_string_lossy().into_owned(), 1, 10, true, crate::tool_result_truncation::MAX_BYTES).await;
+        let result = read_file_range(
+            local_fs(),
+            path.to_string_lossy().into_owned(),
+            1,
+            10,
+            true,
+            crate::tool_result_truncation::MAX_BYTES,
+        )
+        .await;
 
         // Then the paged read is refused for non-UTF-8 content
         assert!(result.is_error);
@@ -1782,42 +1841,31 @@ mod tests {
     #[test]
     fn should_state_the_sandbox_constraint_in_the_path_parameter_description() {
         let tool = ReadTool::new(None, local_fs());
-        let description = tool.parameters()["properties"]["reads"]["items"]["properties"]
-            ["path"]["description"]
+        let description = tool.parameters()["properties"]["path"]["description"]
             .as_str()
-            .expect("reads[].path description present");
+            .expect("path description present");
         assert!(description.contains("workspace sandbox"), "{description}");
-        assert!(description.contains("user authorization"), "{description}");
+        assert!(description.contains("authorization"), "{description}");
     }
 
     #[test]
-    fn should_state_the_per_call_line_cap_consistently_in_the_description_and_schema() {
+    fn should_state_offset_and_limit_in_the_schema() {
         let tool = ReadTool::new(None, local_fs());
+        let params = tool.parameters();
+        let props = params["properties"].as_object().expect("properties");
+        assert_eq!(params["required"], serde_json::json!(["path"]));
+        assert!(props.contains_key("path") && props.contains_key("offset") && props.contains_key("limit"));
         let description = tool.description();
-
-        // The default and the cap are the same number, stated once.
         assert!(
-            description.contains("default 1000"),
-            "the description must state the real default: {description}"
+            description.contains("offset") && description.contains("limit"),
+            "the description must document paging: {description}"
         );
         assert!(
-            !description.contains("default 2000"),
-            "the default must not contradict the per-call cap: {description}"
+            description.contains("offset\": 100") && description.contains("offset\": -20"),
+            "the description must show forward and tail examples: {description}"
         );
-        // The line-range idiom is claimed as Read's own job.
-        assert!(
-            description.contains("cat/head"),
-            "the description must steer away from shell reads: {description}"
-        );
-
-        let max_lines = tool.parameters()["properties"]["reads"]["items"]["properties"]
-            ["max_lines"]["description"]
-            .as_str()
-            .expect("max_lines description present");
-        assert!(
-            max_lines.contains("1000") || description.contains("default 1000"),
-            "the schema or description must state the 1000-line cap: {max_lines}"
-        );
+        let limit = props["limit"]["description"].as_str().expect("limit description");
+        assert!(limit.contains("1000"), "the schema must state the line cap: {limit}");
     }
 
     /// Given a file whose first 1000 lines are far larger than the context
@@ -1856,7 +1904,7 @@ mod tests {
         );
         let note = result.note.as_deref().expect("truncation note");
         assert!(
-            note.contains("from_line"),
+            note.contains("offset"),
             "the note must give the paging field, got: {note}"
         );
         let full = full_output_text(&result);
@@ -1906,7 +1954,7 @@ mod tests {
             "the note must name the delivered window, got: {note}"
         );
         assert!(
-            note.contains("re-read with 'from_line': 1 in reads[] to page through the file"),
+            note.contains("re-read with 'offset': 1 to page through the file"),
             "the note must point at paging from line 1, got: {note}"
         );
         assert!(
@@ -2021,7 +2069,7 @@ mod tests {
             "the note must name the delivered suffix, got: {note}"
         );
         assert!(
-            note.contains("re-read with 'from_line': 1 in reads[] to page through the file"),
+            note.contains("re-read with 'offset': 1 to page through the file"),
             "the note must point at paging from line 1, got: {note}"
         );
         // The note must not hand back a page chain: naming the line just
@@ -2070,7 +2118,7 @@ mod tests {
         assert_eq!(delivered.last(), Some(&1000));
         let note = result.note.as_deref().expect("truncation note");
         assert!(note.starts_with(
-            "Read truncated: showing lines 1-1000 of 5000; re-read with 'from_line': 1 in reads[] to page through the file"
+            "Read truncated: showing lines 1-1000 of 5000; re-read with 'offset': 1 to page through the file"
         ));
     }
 
@@ -2138,7 +2186,7 @@ mod tests {
         // Every truncation points at page-one paging: the note neither walks
         // past EOF nor anchors the next read just above the window.
         assert!(
-            note.contains("re-read with 'from_line': 1 in reads[] to page through the file"),
+            note.contains("re-read with 'offset': 1 to page through the file"),
             "the note must point at paging from line 1, got: {note}"
         );
         assert!(
@@ -2187,7 +2235,7 @@ mod tests {
         );
         let note = first_read.note.as_deref().expect("truncation note");
         assert!(
-            note.contains("re-read with 'from_line': 1 in reads[] to page through the file"),
+            note.contains("re-read with 'offset': 1 to page through the file"),
             "the note must point at paging from line 1, got: {note}"
         );
 
@@ -2217,18 +2265,33 @@ mod tests {
     }
 
     #[test]
-    fn should_reject_when_reads_has_more_than_32_entries() {
+    fn should_reject_when_limit_is_zero_on_direct_execution() {
         let tool = ReadTool::new(None, Arc::new(mirri_os::LocalFs::new()));
-        let reads: Vec<_> = (0..33)
+        let execution = tool
+            .resolve_execution(serde_json::json!({
+                "path": "/tmp/x.txt",
+                "limit": 0
+            }))
+            .expect("resolve");
+        let crate::tool::ToolExecution::Error(err) = execution else {
+            panic!("expected synthetic error for limit 0");
+        };
+        assert!(err.message.contains("limit"));
+    }
+
+    #[test]
+    fn should_reject_when_legacy_reads_has_more_than_one_entry() {
+        let tool = ReadTool::new(None, Arc::new(mirri_os::LocalFs::new()));
+        let reads: Vec<_> = (0..2)
             .map(|i| serde_json::json!({ "path": format!("f{i}.txt") }))
             .collect();
         let execution = tool
             .resolve_execution(serde_json::json!({ "reads": reads }))
             .expect("resolve");
         let crate::tool::ToolExecution::Error(err) = execution else {
-            panic!("expected synthetic error for >32 reads");
+            panic!("expected synthetic error for multi-file reads");
         };
-        assert!(err.message.contains("32"));
+        assert!(err.message.contains("one file"));
     }
 
     #[tokio::test]
@@ -2258,11 +2321,8 @@ mod tests {
 
     #[test]
     fn should_reserve_meta_block_bytes_in_batch_body_limit() {
-        let body_limit = batch_body_byte_limit(
-            crate::tool_result_truncation::MAX_BYTES,
-            &[],
-            Some(1),
-        );
+        let body_limit =
+            batch_body_byte_limit(crate::tool_result_truncation::MAX_BYTES, &[], Some(1));
         assert!(body_limit < crate::tool_result_truncation::MAX_BYTES);
         assert!(
             body_limit > crate::tool_result_truncation::MAX_BYTES - 4096,
@@ -2280,12 +2340,7 @@ mod tests {
             .collect::<String>();
         let path = write_fixture(tmp.path(), "in-file.txt", &content);
         let budget = crate::tool_result_truncation::MAX_BYTES;
-        let result = read_files_batch(
-            local_fs(),
-            vec![batch_entry(&path, 600)],
-            budget,
-        )
-        .await;
+        let result = read_files_batch(local_fs(), vec![batch_entry(&path, 600)], budget).await;
         assert!(!result.is_error, "{}", full_output_text(&result));
         assert!(result.truncated, "fixture must truncate inside the file");
         let meta = parse_read_meta_json(&full_output_text(&result));
@@ -2296,7 +2351,10 @@ mod tests {
         let next = item["next_from_line"]
             .as_u64()
             .expect("next_from_line for in-file continuation");
-        assert!(next > 1, "continuation must advance past line 1, got {next}");
+        assert!(
+            next > 1,
+            "continuation must advance past line 1, got {next}"
+        );
     }
 
     /// Branch B (spec §3): batch budget exhausted before starting file at index 1 →
@@ -2315,10 +2373,7 @@ mod tests {
             let path = write_fixture(tmp.path(), "fill.txt", &(line.repeat(n_lines)));
             let result = read_files_batch(
                 Arc::clone(&fs),
-                vec![
-                    batch_entry(&path, n_lines as u64),
-                    batch_entry(&tail, 10),
-                ],
+                vec![batch_entry(&path, n_lines as u64), batch_entry(&tail, 10)],
                 budget,
             )
             .await;
@@ -2340,6 +2395,160 @@ mod tests {
         assert!(
             chosen.is_some(),
             "expected a fill size that completes file 0 but blocks file 1"
+        );
+    }
+
+    /// Given two entries whose requested ranges are fully delivered but
+    /// stop short of EOF, When batch reading them together, Then both
+    /// sections are delivered in one call — an undelivered remainder
+    /// beyond a requested range is a passive per-item hint, not a paging
+    /// trigger.
+    #[tokio::test]
+    async fn should_deliver_all_entries_when_requested_ranges_stop_short_of_eof() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = write_fixture(
+            tmp.path(),
+            "a.txt",
+            &(1..=30).map(|n| format!("a{n:02}\n")).collect::<String>(),
+        );
+        let b = write_fixture(
+            tmp.path(),
+            "b.txt",
+            &(1..=30).map(|n| format!("b{n:02}\n")).collect::<String>(),
+        );
+        let result = read_files_batch(
+            local_fs(),
+            vec![batch_entry(&a, 5), batch_entry(&b, 5)],
+            crate::tool_result_truncation::MAX_BYTES,
+        )
+        .await;
+        assert!(!result.is_error, "{}", full_output_text(&result));
+
+        let full = full_output_text(&result);
+        let meta = parse_read_meta_json(&full);
+        assert_eq!(
+            meta["batch_complete"], true,
+            "a batch whose requested ranges were fully delivered must report complete"
+        );
+        assert_eq!(meta["pending_from_index"], serde_json::Value::Null);
+        let items = meta["items"].as_array().expect("items");
+        assert_eq!(items.len(), 2, "both entries must be delivered in one call");
+        for item in items {
+            assert_eq!(item["to_line"], 5);
+            assert_eq!(item["total_lines"], 30);
+            assert_eq!(
+                item["complete"], false,
+                "a window short of EOF keeps the passive hint"
+            );
+            assert_eq!(item["next_from_line"], 6);
+        }
+        assert!(!result.truncated);
+
+        let text = output_text(&result);
+        let a_pos = text.find("a01").expect("first file body");
+        let b_pos = text.find("b01").expect("second file body");
+        assert!(a_pos < b_pos, "sections must keep reads[] order");
+    }
+
+    /// Given a first entry that stops short of EOF and a second entry the
+    /// per-call line cap truncates, When batch reading them together,
+    /// Then the first entry no longer blocks the batch and the batch
+    /// stops at the truncated entry with its continuation metadata.
+    #[tokio::test]
+    async fn should_continue_past_an_entry_short_of_eof_and_stop_at_a_real_truncation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let head = write_fixture(
+            tmp.path(),
+            "head.txt",
+            &(1..=30)
+                .map(|n| format!("head{n:02}\n"))
+                .collect::<String>(),
+        );
+        let long = write_fixture(tmp.path(), "long.txt", &"line\n".repeat(1200));
+        let result = read_files_batch(
+            local_fs(),
+            vec![
+                batch_entry(&head, 5),
+                ReadBatchEntry {
+                    path: long.to_string_lossy().into_owned(),
+                    line_offset: 1,
+                    n_lines: DEFAULT_N_LINES,
+                    explicit_range: true,
+                },
+            ],
+            crate::tool_result_truncation::MAX_BYTES,
+        )
+        .await;
+        assert!(!result.is_error, "{}", full_output_text(&result));
+
+        let full = full_output_text(&result);
+        let meta = parse_read_meta_json(&full);
+        let items = meta["items"].as_array().expect("items");
+        assert_eq!(
+            items.len(),
+            2,
+            "an entry short of EOF must not block later entries"
+        );
+        assert_eq!(items[0]["to_line"], 5);
+        assert_eq!(items[0]["complete"], false);
+        assert_eq!(items[1]["to_line"], 1000);
+        assert_eq!(
+            meta["batch_complete"], false,
+            "the line-cap truncation must still page the batch"
+        );
+        assert_eq!(
+            meta["pending_from_index"], 1,
+            "the truncated entry is the pending one"
+        );
+        let next = items[1]["next_from_line"]
+            .as_u64()
+            .expect("next_from_line for the truncated entry");
+        assert_eq!(next, 1001);
+        assert!(result.truncated);
+    }
+
+    /// Given a whole-file entry the per-call line cap truncates followed
+    /// by another entry, When batch reading them together, Then the batch
+    /// stops at the truncated entry and the follower stays undelivered.
+    #[tokio::test]
+    async fn should_stop_the_batch_at_an_entry_the_line_cap_truncates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let long = write_fixture(tmp.path(), "long.txt", &"line\n".repeat(1200));
+        let follower = write_fixture(tmp.path(), "follower.txt", "after\n");
+        let result = read_files_batch(
+            local_fs(),
+            vec![
+                ReadBatchEntry {
+                    path: long.to_string_lossy().into_owned(),
+                    line_offset: 1,
+                    n_lines: DEFAULT_N_LINES,
+                    explicit_range: false,
+                },
+                batch_entry(&follower, 10),
+            ],
+            crate::tool_result_truncation::MAX_BYTES,
+        )
+        .await;
+        assert!(!result.is_error, "{}", full_output_text(&result));
+
+        let full = full_output_text(&result);
+        let meta = parse_read_meta_json(&full);
+        let items = meta["items"].as_array().expect("items");
+        assert_eq!(items.len(), 1, "the follower must not start");
+        assert_eq!(items[0]["to_line"], 1000);
+        let next = items[0]["next_from_line"]
+            .as_u64()
+            .expect("next_from_line for the truncated entry");
+        assert_eq!(next, 1001);
+        assert_eq!(meta["batch_complete"], false);
+        assert_eq!(
+            meta["pending_from_index"], 0,
+            "the truncated entry itself is the pending one"
+        );
+        assert!(result.truncated);
+        assert!(
+            !output_text(&result).contains("after"),
+            "the follower body must stay undelivered"
         );
     }
 }

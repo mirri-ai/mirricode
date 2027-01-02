@@ -1630,15 +1630,21 @@ data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
     #[test]
     fn should_send_none_when_off_is_requested_on_a_reasoning_effort_endpoint() {
         // Given an adapter whose intent resolves to reasoning_effort
-        let llm = OpenAILlm::new("k", "https://api.example.test/v1", "m", "", Some(ThinkingEffort::None))
-            .with_thinking_intent(ThinkingIntent::resolve(
-                &["thinking".to_string()],
-                false,
-                Some("reasoning_effort"),
-                None,
-                "https://api.example.test/v1",
-                "m",
-            ));
+        let llm = OpenAILlm::new(
+            "k",
+            "https://api.example.test/v1",
+            "m",
+            "",
+            Some(ThinkingEffort::None),
+        )
+        .with_thinking_intent(ThinkingIntent::resolve(
+            &["thinking".to_string()],
+            false,
+            Some("reasoning_effort"),
+            None,
+            "https://api.example.test/v1",
+            "m",
+        ));
 
         // When the request is built
         let request = llm
@@ -1652,15 +1658,21 @@ data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
     #[test]
     fn should_send_the_false_flag_when_off_is_requested_on_an_enable_thinking_endpoint() {
         // Given an adapter whose intent resolves to enable_thinking
-        let llm = OpenAILlm::new("k", "https://api.example.test/v1", "qwen", "", Some(ThinkingEffort::None))
-            .with_thinking_intent(ThinkingIntent::resolve(
-                &["thinking".to_string()],
-                false,
-                Some("enable_thinking"),
-                None,
-                "https://api.example.test/v1",
-                "qwen",
-            ));
+        let llm = OpenAILlm::new(
+            "k",
+            "https://api.example.test/v1",
+            "qwen",
+            "",
+            Some(ThinkingEffort::None),
+        )
+        .with_thinking_intent(ThinkingIntent::resolve(
+            &["thinking".to_string()],
+            false,
+            Some("enable_thinking"),
+            None,
+            "https://api.example.test/v1",
+            "qwen",
+        ));
 
         // When the request is built
         let request = llm
@@ -1674,15 +1686,21 @@ data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
     #[test]
     fn should_send_no_thinking_field_when_off_is_requested_but_the_model_forbids_it() {
         // Given a model declaring always_thinking
-        let llm = OpenAILlm::new("k", "https://api.deepseek.com", "deepseek-flash", "", Some(ThinkingEffort::None))
-            .with_thinking_intent(ThinkingIntent::resolve(
-                &["thinking".to_string(), "always_thinking".to_string()],
-                false,
-                None,
-                None,
-                "https://api.deepseek.com",
-                "deepseek-flash",
-            ));
+        let llm = OpenAILlm::new(
+            "k",
+            "https://api.deepseek.com",
+            "deepseek-flash",
+            "",
+            Some(ThinkingEffort::None),
+        )
+        .with_thinking_intent(ThinkingIntent::resolve(
+            &["thinking".to_string(), "always_thinking".to_string()],
+            false,
+            None,
+            None,
+            "https://api.deepseek.com",
+            "deepseek-flash",
+        ));
 
         // When the request is built
         let request = llm
@@ -1699,15 +1717,21 @@ data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
     fn should_send_a_sibling_effort_only_when_the_endpoint_documents_one() {
         // Given DeepSeek — a thinking-object endpoint that ALSO documents a
         // top-level effort field — with a model declaring tiers
-        let deepseek = OpenAILlm::new("k", "https://api.deepseek.com", "deepseek-flash", "", Some(ThinkingEffort::High))
-            .with_thinking_intent(ThinkingIntent::resolve(
-                &["thinking".to_string()],
-                true,
-                None,
-                None,
-                "https://api.deepseek.com",
-                "deepseek-flash",
-            ));
+        let deepseek = OpenAILlm::new(
+            "k",
+            "https://api.deepseek.com",
+            "deepseek-flash",
+            "",
+            Some(ThinkingEffort::High),
+        )
+        .with_thinking_intent(ThinkingIntent::resolve(
+            &["thinking".to_string()],
+            true,
+            None,
+            None,
+            "https://api.deepseek.com",
+            "deepseek-flash",
+        ));
         let request = deepseek
             .build_request(&chat_params_with(vec![Message::user("hi")], vec![]))
             .expect("request builds");
@@ -1717,15 +1741,21 @@ data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
 
         // Given MiMo — a thinking-object endpoint that documents NO sibling
         // effort field — with the same declared tiers
-        let mimo = OpenAILlm::new("k", "https://token-plan-cn.xiaomimimo.com/v1", "mimo-v2.6-flash", "", Some(ThinkingEffort::High))
-            .with_thinking_intent(ThinkingIntent::resolve(
-                &["thinking".to_string()],
-                true,
-                None,
-                None,
-                "https://token-plan-cn.xiaomimimo.com/v1",
-                "mimo-v2.6-flash",
-            ));
+        let mimo = OpenAILlm::new(
+            "k",
+            "https://token-plan-cn.xiaomimimo.com/v1",
+            "mimo-v2.6-flash",
+            "",
+            Some(ThinkingEffort::High),
+        )
+        .with_thinking_intent(ThinkingIntent::resolve(
+            &["thinking".to_string()],
+            true,
+            None,
+            None,
+            "https://token-plan-cn.xiaomimimo.com/v1",
+            "mimo-v2.6-flash",
+        ));
         let request = mimo
             .build_request(&chat_params_with(vec![Message::user("hi")], vec![]))
             .expect("request builds");
@@ -1738,7 +1768,13 @@ data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
     #[test]
     fn should_keep_the_legacy_omission_when_no_intent_is_attached() {
         // Given an adapter built without an intent (the legacy path)
-        let llm = OpenAILlm::new("k", "https://api.openai.com/v1", "gpt", "", Some(ThinkingEffort::None));
+        let llm = OpenAILlm::new(
+            "k",
+            "https://api.openai.com/v1",
+            "gpt",
+            "",
+            Some(ThinkingEffort::None),
+        );
 
         // When the request is built
         let request = llm

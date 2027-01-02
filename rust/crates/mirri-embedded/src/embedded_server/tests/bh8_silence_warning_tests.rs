@@ -459,9 +459,7 @@ async fn should_park_the_silence_warning_into_the_steer_buffer_when_busy() {
     };
     let parked_warnings = parked
         .iter()
-        .filter(|text| {
-            text.contains("<background-task-silence-warning") && text.contains(&task_id)
-        })
+        .filter(|text| text.contains("<background-task-silence-warning") && text.contains(&task_id))
         .count();
     assert_eq!(
         parked_warnings, 1,

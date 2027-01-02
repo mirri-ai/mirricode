@@ -148,7 +148,10 @@ pub fn parse_command_text(
 /// Load and parse a command markdown file — the TS `loadPluginCommand`
 /// mirror: a read failure or a frontmatter parse failure both drop the
 /// command silently (`undefined`), matching the TS catch-all.
-pub fn load_command_file(command_path: &Path, fallback_name: Option<&str>) -> Option<ParsedCommandFile> {
+pub fn load_command_file(
+    command_path: &Path,
+    fallback_name: Option<&str>,
+) -> Option<ParsedCommandFile> {
     let text = std::fs::read_to_string(command_path).ok()?;
     parse_command_text(&text, command_path, fallback_name).ok()
 }
@@ -440,8 +443,7 @@ pub(crate) fn is_md_file_name(path: &Path) -> bool {
 /// `.md` suffix stripped and platform separators replaced with `/`.
 pub(crate) fn command_name_from_file(file: &Path, root: &Path) -> String {
     let relative = file.strip_prefix(root).unwrap_or(file);
-    strip_md_suffix(&relative.to_string_lossy())
-        .replace(std::path::MAIN_SEPARATOR, "/")
+    strip_md_suffix(&relative.to_string_lossy()).replace(std::path::MAIN_SEPARATOR, "/")
 }
 
 #[cfg(test)]
@@ -450,7 +452,8 @@ mod tests {
 
     #[test]
     fn should_replace_arg_placeholder_when_body_contains_dollar_arguments() {
-        let expanded = expand_command_arguments("Read $ARGUMENTS and summarize.", "src/a.rs src/b.rs");
+        let expanded =
+            expand_command_arguments("Read $ARGUMENTS and summarize.", "src/a.rs src/b.rs");
         assert_eq!(expanded, "Read src/a.rs src/b.rs and summarize.");
     }
 
@@ -499,12 +502,8 @@ mod tests {
 
     #[test]
     fn should_fallback_description_to_first_body_line_when_frontmatter_description_is_missing() {
-        let parsed = parse_command_text(
-            "\nFirst line.\nSecond line.",
-            Path::new("/p/c.md"),
-            None,
-        )
-        .expect("parse should succeed");
+        let parsed = parse_command_text("\nFirst line.\nSecond line.", Path::new("/p/c.md"), None)
+            .expect("parse should succeed");
         // The body is trimmed before the first-line scan, so the leading
         // blank line does not become the description.
         assert_eq!(parsed.description, "First line.");
@@ -525,7 +524,10 @@ mod tests {
             .expect("parse should succeed");
         assert_eq!(parsed.description.chars().count(), 240);
         assert!(parsed.description.ends_with('…'));
-        assert_eq!(parsed.description.chars().filter(|&c| c == 'x').count(), 239);
+        assert_eq!(
+            parsed.description.chars().filter(|&c| c == 'x').count(),
+            239
+        );
     }
 
     #[test]

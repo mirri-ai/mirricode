@@ -341,9 +341,9 @@ pub fn assemble(
     let db_path = home.join("session-index.db");
     match mirri_session_index::SessionIndex::open_with_check(&db_path) {
         Ok(mirri_session_index::OpenOutcome::Ok(index)) => {
-            let _ = shared.metadata_store.set(Some(Arc::new(
-                mirri_session_index::SessionIndexPort(index),
-            )));
+            let _ = shared
+                .metadata_store
+                .set(Some(Arc::new(mirri_session_index::SessionIndexPort(index))));
         }
         // The recovery pyramid (ADR-006 Task 11): a corrupt library
         // recovers instead of refusing to boot — tier 1 restores the
@@ -383,9 +383,12 @@ pub fn assemble(
                     db_path.display()
                 )
             });
-            let _ = shared.metadata_store.set(Some(Arc::new(
-                mirri_session_index::SessionIndexPort(recovered),
-            )));
+            let _ =
+                shared
+                    .metadata_store
+                    .set(Some(Arc::new(mirri_session_index::SessionIndexPort(
+                        recovered,
+                    ))));
         }
         Ok(mirri_session_index::OpenOutcome::SchemaFloor { db_version }) => {
             panic!(
@@ -716,10 +719,7 @@ fn resolve_extra_skill_dir_from(
 /// The cross-module twin of [`resolve_extra_skill_dir`] — the skill
 /// watcher's listen-set computation needs the same resolution rule
 /// outside this module. Behaviorally identical by delegation.
-pub(crate) fn resolve_extra_skill_dir_pub(
-    entry: &str,
-    workspace_root: &Path,
-) -> PathBuf {
+pub(crate) fn resolve_extra_skill_dir_pub(entry: &str, workspace_root: &Path) -> PathBuf {
     resolve_extra_skill_dir(entry, workspace_root)
 }
 
@@ -935,9 +935,8 @@ pub(crate) fn build_workspace_runtime(
                     // The CronPersistence seam: wrap the shared connection
                     // in the embedded-layer adapter (the carrier crate stays
                     // out of mirri-core's dependency tree — zero-IO gate).
-                    std::sync::Arc::new(crate::cron_persistence::SqliteCronPersistence(
-                        index,
-                    )) as std::sync::Arc<dyn mirri_core::cron::CronPersistence + Send + Sync>,
+                    std::sync::Arc::new(crate::cron_persistence::SqliteCronPersistence(index))
+                        as std::sync::Arc<dyn mirri_core::cron::CronPersistence + Send + Sync>,
                 ))
             })
     });
@@ -3015,15 +3014,14 @@ api_key = "sk-from-config"
         let _ = parts; // (the assembly's own invariants are pinned elsewhere)
 
         // Then the key lives in the store, not the config file.
-        let store = mirri_credentials::CredentialStore::open(home.path())
-            .expect("the store opens");
+        let store = mirri_credentials::CredentialStore::open(home.path()).expect("the store opens");
         assert_eq!(
             store.reveal("openai").as_deref(),
             Some("sk-from-config"),
             "the assembly migrated the typed api_key into the store"
         );
-        let text = std::fs::read_to_string(home.path().join("config.toml"))
-            .expect("config re-read");
+        let text =
+            std::fs::read_to_string(home.path().join("config.toml")).expect("config re-read");
         assert!(
             !text.contains("sk-from-config"),
             "the compensating cleanup stripped the field: {text}"
@@ -3081,8 +3079,7 @@ api_key = "sk-from-config"
         std::fs::create_dir_all(os_home.path().join(".agents").join("agents"))
             .expect("generic agents root");
         // The legacy root must exist to appear (the chain filters on is_dir).
-        std::fs::create_dir_all(mirri_home.path().join("profiles"))
-            .expect("legacy profiles root");
+        std::fs::create_dir_all(mirri_home.path().join("profiles")).expect("legacy profiles root");
 
         let roots = profile_discovery_roots_from(
             Some(mirri_home.path()),
@@ -3111,10 +3108,8 @@ api_key = "sk-from-config"
     fn should_use_the_injected_os_home_when_resolving_the_mcp_home_base() {
         let fake_home = tempfile::tempdir().expect("fake home tempdir");
 
-        let base = resolve_mcp_home_base_from(
-            None,
-            Some(std::ffi::OsString::from(fake_home.path())),
-        );
+        let base =
+            resolve_mcp_home_base_from(None, Some(std::ffi::OsString::from(fake_home.path())));
 
         // Then the base is the fake os-home (the `$HOME` tier of the chain)
         assert_eq!(base, Some(fake_home.path().to_path_buf()));
@@ -3193,9 +3188,7 @@ api_key = "sk-from-config"
             "the emptied legacy root must be removed"
         );
         // And the index row was minted from the legacy state.json
-        let index = parts
-            .session_manager
-            .metadata_store();
+        let index = parts.session_manager.metadata_store();
         let record = index
             .get(&mirri_core::SessionId::new("sess-legacy-1"))
             .await

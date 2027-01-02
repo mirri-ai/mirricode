@@ -680,15 +680,17 @@ impl EmbeddedServer {
             // reaches the session's subscribers.
             let host = Arc::new(
                 mirri_core::SessionSubagentHost::new(SessionSubagentHostParts {
-        session: Arc::downgrade(&session),
-        profile_manager: Arc::clone(profile_manager),
-        parent_agent_id: AgentId::new(DEFAULT_MAIN_AGENT_ID),
-        parent_config: agent_config.clone(),
-        llm_factory: Arc::new(SubagentLlmAdapter(Arc::clone(llm_factory))),
-        turn_flow_config: self.turn_flow_config_for(&resolved_model_alias),
-        model_catalog: Some(Arc::new(crate::model_catalog::ConfigModelCatalog::new( Arc::clone(&self.config), ))),
-        event_bus,
-    })
+                    session: Arc::downgrade(&session),
+                    profile_manager: Arc::clone(profile_manager),
+                    parent_agent_id: AgentId::new(DEFAULT_MAIN_AGENT_ID),
+                    parent_config: agent_config.clone(),
+                    llm_factory: Arc::new(SubagentLlmAdapter(Arc::clone(llm_factory))),
+                    turn_flow_config: self.turn_flow_config_for(&resolved_model_alias),
+                    model_catalog: Some(Arc::new(crate::model_catalog::ConfigModelCatalog::new(
+                        Arc::clone(&self.config),
+                    ))),
+                    event_bus,
+                })
                 .with_nesting_limits(1, session.config().max_nesting_depth)
                 .with_turn_id_source(session_artifacts.as_ref().map(|a| a.turn_id_counter()))
                 .with_tool_result_home(self.home_dir().map(ToOwned::to_owned))
@@ -718,9 +720,9 @@ impl EmbeddedServer {
         // workspace has a cron store; a bucket-less runtime keeps the tool
         // out of the table.
         let creator = Arc::new(
-            super::scheduled_task_create_handlers::RegistryScheduledTaskCreator::new(
-                Arc::clone(&self.registry),
-            ),
+            super::scheduled_task_create_handlers::RegistryScheduledTaskCreator::new(Arc::clone(
+                &self.registry,
+            )),
         );
         if let Some(workspace_id) = params.workspace_id.as_deref() {
             if self
@@ -1070,9 +1072,9 @@ impl EmbeddedServer {
             // but the merged entry read the row through the same index,
             // so the assignment is idempotent either way.
             view.pinned = entry.pinned;
-            view.pinned_at = entry.pinned_at.map(|at| {
-                at.to_rfc3339_opts(chrono::SecondsFormat::Secs, false)
-            });
+            view.pinned_at = entry
+                .pinned_at
+                .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, false));
             view.pin_color = entry.pin_color.clone();
             // The halt flag's overlay — the restart carrier for a
             // persisted-only row (the live view above already read the
@@ -1678,15 +1680,17 @@ impl EmbeddedServer {
             let main_model_id = parent_config.model_id.clone();
             let host = Arc::new(
                 mirri_core::SessionSubagentHost::new(SessionSubagentHostParts {
-        session: Arc::downgrade(&session),
-        profile_manager: Arc::clone(profile_manager),
-        parent_agent_id: AgentId::new(DEFAULT_MAIN_AGENT_ID),
-        parent_config,
-        llm_factory: Arc::new(SubagentLlmAdapter(Arc::clone(llm_factory))),
-        turn_flow_config: flow_config,
-        model_catalog: Some(Arc::new(crate::model_catalog::ConfigModelCatalog::new( Arc::clone(&self.config), ))),
-        event_bus,
-    })
+                    session: Arc::downgrade(&session),
+                    profile_manager: Arc::clone(profile_manager),
+                    parent_agent_id: AgentId::new(DEFAULT_MAIN_AGENT_ID),
+                    parent_config,
+                    llm_factory: Arc::new(SubagentLlmAdapter(Arc::clone(llm_factory))),
+                    turn_flow_config: flow_config,
+                    model_catalog: Some(Arc::new(crate::model_catalog::ConfigModelCatalog::new(
+                        Arc::clone(&self.config),
+                    ))),
+                    event_bus,
+                })
                 .with_nesting_limits(1, session.config().max_nesting_depth)
                 .with_turn_id_source(turn_id_source)
                 .with_tool_result_home(self.home_dir().map(ToOwned::to_owned))
@@ -2531,15 +2535,17 @@ impl EmbeddedServer {
             let main_model_id = parent_config.model_id.clone();
             let host = Arc::new(
                 mirri_core::SessionSubagentHost::new(SessionSubagentHostParts {
-        session: Arc::downgrade(&new_session),
-        profile_manager: Arc::clone(profile_manager),
-        parent_agent_id: AgentId::new(DEFAULT_MAIN_AGENT_ID),
-        parent_config,
-        llm_factory: Arc::new(SubagentLlmAdapter(Arc::clone(llm_factory))),
-        turn_flow_config: flow_config,
-        model_catalog: Some(Arc::new(crate::model_catalog::ConfigModelCatalog::new( Arc::clone(&self.config), ))),
-        event_bus,
-    })
+                    session: Arc::downgrade(&new_session),
+                    profile_manager: Arc::clone(profile_manager),
+                    parent_agent_id: AgentId::new(DEFAULT_MAIN_AGENT_ID),
+                    parent_config,
+                    llm_factory: Arc::new(SubagentLlmAdapter(Arc::clone(llm_factory))),
+                    turn_flow_config: flow_config,
+                    model_catalog: Some(Arc::new(crate::model_catalog::ConfigModelCatalog::new(
+                        Arc::clone(&self.config),
+                    ))),
+                    event_bus,
+                })
                 .with_nesting_limits(1, new_session.config().max_nesting_depth)
                 .with_turn_id_source(turn_id_source)
                 .with_tool_result_home(self.home_dir().map(ToOwned::to_owned))
@@ -3153,15 +3159,17 @@ impl EmbeddedServer {
             let main_model_id = parent_config.model_id.clone();
             let host = Arc::new(
                 mirri_core::SessionSubagentHost::new(SessionSubagentHostParts {
-        session: Arc::downgrade(&new_session),
-        profile_manager: Arc::clone(profile_manager),
-        parent_agent_id: AgentId::new(DEFAULT_MAIN_AGENT_ID),
-        parent_config,
-        llm_factory: Arc::new(SubagentLlmAdapter(Arc::clone(llm_factory))),
-        turn_flow_config: flow_config,
-        model_catalog: Some(Arc::new(crate::model_catalog::ConfigModelCatalog::new( Arc::clone(&self.config), ))),
-        event_bus,
-    })
+                    session: Arc::downgrade(&new_session),
+                    profile_manager: Arc::clone(profile_manager),
+                    parent_agent_id: AgentId::new(DEFAULT_MAIN_AGENT_ID),
+                    parent_config,
+                    llm_factory: Arc::new(SubagentLlmAdapter(Arc::clone(llm_factory))),
+                    turn_flow_config: flow_config,
+                    model_catalog: Some(Arc::new(crate::model_catalog::ConfigModelCatalog::new(
+                        Arc::clone(&self.config),
+                    ))),
+                    event_bus,
+                })
                 .with_nesting_limits(1, new_session.config().max_nesting_depth)
                 .with_turn_id_source(turn_id_source)
                 .with_tool_result_home(self.home_dir().map(ToOwned::to_owned))
@@ -4884,10 +4892,22 @@ impl EmbeddedServer {
         }
         match (params.session_id.clone(), params.workspace_id.clone()) {
             // The stage-1 session flow, unchanged.
-            (Some(session_id), None) => self.add_session_cron_task(AddSessionCronTaskInputs { params: &params, session_id, }).await,
+            (Some(session_id), None) => {
+                self.add_session_cron_task(AddSessionCronTaskInputs {
+                    params: &params,
+                    session_id,
+                })
+                .await
+            }
             // The workspace arm (stage-2 T4 — A.1: 用户直建, origin User;
             // the structural validations live in the manager's add).
-            (None, Some(workspace_id)) => self.add_workspace_cron_task(AddWorkspaceCronTaskInputs { params: &params, workspace_id, }).await,
+            (None, Some(workspace_id)) => {
+                self.add_workspace_cron_task(AddWorkspaceCronTaskInputs {
+                    params: &params,
+                    workspace_id,
+                })
+                .await
+            }
             _ => Err(invalid_params(
                 "cron.add requires exactly one of sessionId or workspaceId",
             )),
@@ -4896,7 +4916,10 @@ impl EmbeddedServer {
 
     /// The session arm of `cron.add` — the stage-1 flow, extracted
     /// verbatim (T4: the entry split must not touch it).
-    async fn add_session_cron_task(&self, inputs: AddSessionCronTaskInputs<'_>) -> Result<Value, EngineError> {
+    async fn add_session_cron_task(
+        &self,
+        inputs: AddSessionCronTaskInputs<'_>,
+    ) -> Result<Value, EngineError> {
         let AddSessionCronTaskInputs { params, session_id } = inputs;
         let session = self
             .resolve_session(&session_id)
@@ -4956,8 +4979,14 @@ impl EmbeddedServer {
     /// builds on demand (A14: the aggregate list shows such workspaces, so
     /// their creation and management faces must address them); an unknown
     /// id answers not_found.
-    async fn add_workspace_cron_task(&self, inputs: AddWorkspaceCronTaskInputs<'_>) -> Result<Value, EngineError> {
-        let AddWorkspaceCronTaskInputs { params, workspace_id } = inputs;
+    async fn add_workspace_cron_task(
+        &self,
+        inputs: AddWorkspaceCronTaskInputs<'_>,
+    ) -> Result<Value, EngineError> {
+        let AddWorkspaceCronTaskInputs {
+            params,
+            workspace_id,
+        } = inputs;
         // A14: the form's workspace picker lists EVERY registered workspace
         // (the panel joins workspace.list), so a creation may target one
         // whose runtime was never built. A creation RPC is an explicit user
@@ -5370,7 +5399,9 @@ impl EmbeddedServer {
                 let Ok(body) = serde_json::from_str::<serde_json::Value>(&row.body) else {
                     continue;
                 };
-                let Some(task_value) = body.get("task") else { continue };
+                let Some(task_value) = body.get("task") else {
+                    continue;
+                };
                 // runs ride the body; cron_aggregate_row consumes (task, runs).
                 let runs: Vec<mirri_core::cron::RunRecord> = body
                     .get("runs")
@@ -5386,9 +5417,7 @@ impl EmbeddedServer {
         }
         let workspaces: Vec<Value> = workspaces_by_id
             .into_iter()
-            .map(|(workspace_id, tasks)| {
-                json!({ "workspaceId": workspace_id, "tasks": tasks })
-            })
+            .map(|(workspace_id, tasks)| json!({ "workspaceId": workspace_id, "tasks": tasks }))
             .collect();
         // Store the computed answer for the throttle window's verbatim
         // replay; a failed dispatch (an early error return above) leaves the
@@ -6513,9 +6542,14 @@ impl EmbeddedServer {
         // Rendered by the formal name the resolution produced (a
         // plugin-qualified reference is not itself a catalog key); the
         // unreadable-content error still echoes the original input name.
+        mirri_core::skill::mount_skill_package_dir(session.workspace_paths().as_ref(), &skill);
         let prompt_text = session
             .skill_catalog()
-            .render_user_slash_skill_prompt(&skill.name, &skill_args)
+            .render_user_slash_skill_prompt(
+                &skill.name,
+                &skill_args,
+                Some(params.session_id.as_str()),
+            )
             .ok_or_else(|| not_found(format!("skill content unreadable: {}", params.name)))?;
         let agent = resolve_session_agent(&session, None).await.ok_or_else(|| {
             not_found(format!("session '{}' has no agents yet", params.session_id))
@@ -6989,13 +7023,15 @@ impl EmbeddedServer {
             };
             let default_config = mirri_core::config::CommandFenceConfig::default();
             match session_workspace {
-                Some(workspace) => mirri_core::tools::fence_policy::CommandFencePolicy::resolve(
-                    &agent.permission_manager().mode(),
-                    &workspace,
-                    fence_config.as_deref().unwrap_or(&default_config),
-                    &mirri_os::os_home_dir().unwrap_or_default(),
-                )
-                .fence,
+                Some(workspace) => {
+                    mirri_core::tools::fence_policy::CommandFencePolicy::resolve(
+                        &agent.permission_manager().mode(),
+                        &workspace,
+                        fence_config.as_deref().unwrap_or(&default_config),
+                        &mirri_os::os_home_dir().unwrap_or_default(),
+                    )
+                    .fence
+                }
                 // No workspace sandbox → no defined allow roots → unfenced
                 // (the same input-presence rule the tool registration uses).
                 None => None,

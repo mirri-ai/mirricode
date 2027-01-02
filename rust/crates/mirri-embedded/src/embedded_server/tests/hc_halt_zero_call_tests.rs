@@ -38,7 +38,7 @@ use std::time::Duration;
 
 use serde_json::json;
 
-use super::hc_hang_settlement_tests::{next_event, HangingTool, HC_SETTLE_DEADLINE_ANCHOR};
+use super::hc_hang_settlement_tests::{HC_SETTLE_DEADLINE_ANCHOR, HangingTool, next_event};
 use super::*;
 
 /// This test file's external-hang fixture — the `mcp__<server>__<tool>`
@@ -664,7 +664,10 @@ async fn saw_halt_patch(
             Ok(None) | Err(_) => return false,
         };
         if notification.method == "event.session.meta.updated"
-            && notification.params.get("patch").and_then(|patch| patch.get("halted"))
+            && notification
+                .params
+                .get("patch")
+                .and_then(|patch| patch.get("halted"))
                 == Some(&serde_json::Value::Bool(halted))
         {
             return true;
@@ -714,10 +717,7 @@ async fn should_halt_an_idle_session_on_abort_and_survive_a_restart() {
         .get_session(&SessionId::new(&session_id))
         .await
         .expect("session stays live");
-    assert!(
-        session.is_halted(),
-        "an idle stop halts the live session"
-    );
+    assert!(session.is_halted(), "an idle stop halts the live session");
     drop(session);
 
     // And the row carries it — observed through a SECOND server over the
@@ -850,8 +850,7 @@ async fn should_revive_the_session_when_the_user_sends_a_message() {
     // (read the ending directly — `drain_started_frames` would consume
     // this turn's `turn.started`, and the ending must come from the SAME
     // subscription)
-    let ended = match next_event(&mut events, "event.turn.ended", HC_SETTLE_DEADLINE_ANCHOR).await
-    {
+    let ended = match next_event(&mut events, "event.turn.ended", HC_SETTLE_DEADLINE_ANCHOR).await {
         Some(ended) => ended,
         None => panic!(
             "the revived turn settles within the deadline (model calls before: \
@@ -912,10 +911,7 @@ async fn should_halt_a_freshly_created_session_on_the_row_creation_wrote() {
         .get_session(&SessionId::new(&session_id))
         .await
         .expect("session stays live");
-    assert!(
-        session.is_halted(),
-        "the stop halts the live session"
-    );
+    assert!(session.is_halted(), "the stop halts the live session");
     drop(session);
 
     // ... and the row carries the flag (the restart carrier)
@@ -959,7 +955,10 @@ async fn should_detain_an_overdue_session_cron_fire_when_the_session_is_halted()
         .get_session(&SessionId::new(&session_id))
         .await
         .expect("session stays live");
-    assert!(session.is_halted(), "precondition: the stop halted the session");
+    assert!(
+        session.is_halted(),
+        "precondition: the stop halted the session"
+    );
     drop(session);
     let mut events = server.subscribe_events().await.expect("subscribe events");
     let calls_before = llm.chat_call_count();
@@ -992,8 +991,10 @@ async fn should_detain_an_overdue_session_cron_fire_when_the_session_is_halted()
         .unwrap_or_default();
     let held_adds = ops
         .iter()
-        .filter(|op| matches!(op, WireOp::CronHeldAdd { task }
-            if task.get("task_id").and_then(|id| id.as_str()) == Some("halt-held-cron")))
+        .filter(|op| {
+            matches!(op, WireOp::CronHeldAdd { task }
+            if task.get("task_id").and_then(|id| id.as_str()) == Some("halt-held-cron"))
+        })
         .count();
     let held_clears = ops
         .iter()
@@ -1175,7 +1176,10 @@ async fn should_run_a_cron_run_now_and_revive_the_session_when_it_is_halted() {
         .get_session(&SessionId::new(&session_id))
         .await
         .expect("session stays live");
-    assert!(session.is_halted(), "precondition: the stop halted the session");
+    assert!(
+        session.is_halted(),
+        "precondition: the stop halted the session"
+    );
     drop(session);
     let mut events = server.subscribe_events().await.expect("subscribe events");
     let calls_before = llm.chat_call_count();
@@ -1272,11 +1276,11 @@ async fn drive_background_answer_turn(server: &EmbeddedServer, session_id: &str)
         .get_agent(&AgentId::new("main"))
         .await
         .expect("main agent live");
-    let artifacts = match super::session_routing::resolve_artifacts_via(&server.registry, session_id)
-    {
-        Ok(artifacts) => artifacts,
-        Err(_) => session.adopt_reverse_rpc_slot(),
-    };
+    let artifacts =
+        match super::session_routing::resolve_artifacts_via(&server.registry, session_id) {
+            Ok(artifacts) => artifacts,
+            Err(_) => session.adopt_reverse_rpc_slot(),
+        };
     let llm: Arc<dyn mirri_core::llm::Llm> = Arc::new(ErroringLlm);
     let resources = server.goal_chain_resources();
     let delivery = super::task_driver::InjectionPrompt {
@@ -1313,7 +1317,9 @@ async fn drive_background_answer_turn(server: &EmbeddedServer, session_id: &str)
         None,
     )
     .await;
-    let ops = read_wire_ops_opt(server, session_id).await.unwrap_or_default();
+    let ops = read_wire_ops_opt(server, session_id)
+        .await
+        .unwrap_or_default();
     ops.iter()
         .rev()
         .find_map(|op| match op {
@@ -1351,7 +1357,9 @@ fn main_flow_has_halt_probe(server: &EmbeddedServer, session_id: &str) -> bool {
 
 /// The LAST `turn.ended` reason in the session's wire log.
 async fn last_turn_ended_reason(server: &EmbeddedServer, session_id: &str) -> Option<String> {
-    let ops = read_wire_ops_opt(server, session_id).await.unwrap_or_default();
+    let ops = read_wire_ops_opt(server, session_id)
+        .await
+        .unwrap_or_default();
     ops.iter().rev().find_map(|op| match op {
         WireOp::TurnEnded { reason, .. } => Some(reason.clone()),
         _ => None,
@@ -1375,8 +1383,8 @@ async fn last_turn_ended_reason(server: &EmbeddedServer, session_id: &str) -> Op
 /// mutation that skipped the driver's side too would otherwise leave no stale
 /// probe and let this test pass for the wrong reason.
 #[tokio::test]
-async fn should_let_a_user_turn_reach_the_model_when_it_runs_on_a_flow_that_served_a_halted_driver_turn(
-) {
+async fn should_let_a_user_turn_reach_the_model_when_it_runs_on_a_flow_that_served_a_halted_driver_turn()
+ {
     // Given a driver turn on the main flow: it installs `Some(probe)` on the
     // flow and settles failed (its provider always errors), writing only its
     // own bracket — no terminal notification is parked either

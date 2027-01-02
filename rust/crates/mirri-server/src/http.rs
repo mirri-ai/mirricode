@@ -248,7 +248,9 @@ async fn auth_summary(
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
-    let recent_auth_failures = state.auth_failures.load(std::sync::atomic::Ordering::Relaxed);
+    let recent_auth_failures = state
+        .auth_failures
+        .load(std::sync::atomic::Ordering::Relaxed);
     Json(ApiResponse::ok(
         project_auth_summary(&config, recent_auth_failures),
         &request_id,

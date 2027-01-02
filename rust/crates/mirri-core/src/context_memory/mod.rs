@@ -717,10 +717,9 @@ impl ContextMemory {
                     // minus the estimated tokens of the history this request
                     // actually covered. Saturating: a pathological estimator
                     // overshoot clamps at 0 rather than wrapping.
-                    self.request_overhead_tokens =
-                        total_usage.saturating_sub(token_estimator::estimate_messages_tokens(
-                            &self.history[..covered_count],
-                        ));
+                    self.request_overhead_tokens = total_usage.saturating_sub(
+                        token_estimator::estimate_messages_tokens(&self.history[..covered_count]),
+                    );
                 } else if covered_count > self.token_count_covered_message_count {
                     // Provider reported zero usage — add an estimate for newly
                     // covered messages so the invariant stays intact. Clamp the

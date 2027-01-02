@@ -170,7 +170,16 @@ impl AgentStatusPublisher {
     /// Create a publisher reading the given handles and publishing on
     /// `bus` under `agent_id`.
     pub fn new(inputs: AgentStatusPublisherParts) -> Self {
-        let AgentStatusPublisherParts { bus, agent_id, context_memory, compaction, usage, config, plan, swarm_mode } = inputs;
+        let AgentStatusPublisherParts {
+            bus,
+            agent_id,
+            context_memory,
+            compaction,
+            usage,
+            config,
+            plan,
+            swarm_mode,
+        } = inputs;
         Self {
             bus,
             agent_id,
@@ -268,15 +277,15 @@ mod publisher_tests {
         let bus = Arc::new(EventBus::new(DEFAULT_EVENT_BUS_CAPACITY));
         let rx = bus.subscribe();
         let publisher = AgentStatusPublisher::new(AgentStatusPublisherParts {
-        bus: Arc::clone(&bus),
-        agent_id: "main".to_string(),
-        context_memory: Arc::new(Mutex::new(ContextMemory::new())),
-        compaction,
-        usage: Arc::new(Mutex::new(AgentUsageService::new())),
-        config: Arc::new(RwLock::new(AgentScopeConfig::default())),
-        plan: Arc::new(PlanManager::new()),
-        swarm_mode: Arc::new(Mutex::new(SwarmModeService::new())),
-    });
+            bus: Arc::clone(&bus),
+            agent_id: "main".to_string(),
+            context_memory: Arc::new(Mutex::new(ContextMemory::new())),
+            compaction,
+            usage: Arc::new(Mutex::new(AgentUsageService::new())),
+            config: Arc::new(RwLock::new(AgentScopeConfig::default())),
+            plan: Arc::new(PlanManager::new()),
+            swarm_mode: Arc::new(Mutex::new(SwarmModeService::new())),
+        });
         (publisher, rx)
     }
 

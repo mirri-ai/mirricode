@@ -529,7 +529,8 @@ pub struct AgentScopeConfig {
     /// The host-side creation registration seam (C2): the
     /// embedded server's registry-backed sink. `None` keeps
     /// `CreateScheduledTask` unregistered.
-    pub scheduled_task_creator: Option<Arc<dyn crate::tools::create_scheduled_task::ScheduledTaskCreator>>,
+    pub scheduled_task_creator:
+        Option<Arc<dyn crate::tools::create_scheduled_task::ScheduledTaskCreator>>,
 }
 
 impl Default for AgentScopeConfig {

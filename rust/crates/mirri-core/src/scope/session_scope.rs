@@ -1949,23 +1949,23 @@ impl SessionScope {
             }
         }
         let agent = Arc::new(AgentScope::new(AgentScopeParts {
-        id: id.clone(),
-        config,
-        session_id: self.id.to_string(),
-        todo_list: Arc::clone(&self.todo_list),
-        tasks: Arc::clone(&self.tasks),
-        cron: Arc::clone(&self.cron),
-        goal: Arc::clone(&self.goal),
-        plan: Arc::clone(&self.plan),
-        collaboration: Arc::clone(&self.collaboration),
-        hook_engine: Arc::clone(&self.hook_engine),
-        swarm_mode: Arc::clone(&self.swarm_mode),
-        skill_catalog: Arc::clone(&self.skill_catalog),
-        workspace_paths: self.workspace_paths(),
-        wire_recorder: self.wire_recorder(),
-        command_fence_config: self.config.command_fence_config.clone(),
-        progressive_disclosure_config: Arc::clone(&self.config.progressive_disclosure_config),
-    }));
+            id: id.clone(),
+            config,
+            session_id: self.id.to_string(),
+            todo_list: Arc::clone(&self.todo_list),
+            tasks: Arc::clone(&self.tasks),
+            cron: Arc::clone(&self.cron),
+            goal: Arc::clone(&self.goal),
+            plan: Arc::clone(&self.plan),
+            collaboration: Arc::clone(&self.collaboration),
+            hook_engine: Arc::clone(&self.hook_engine),
+            swarm_mode: Arc::clone(&self.swarm_mode),
+            skill_catalog: Arc::clone(&self.skill_catalog),
+            workspace_paths: self.workspace_paths(),
+            wire_recorder: self.wire_recorder(),
+            command_fence_config: self.config.command_fence_config.clone(),
+            progressive_disclosure_config: Arc::clone(&self.config.progressive_disclosure_config),
+        }));
         agent.set_base_system_prompt(base_prompt);
         agents.insert(id, Arc::clone(&agent));
         Ok(agent)

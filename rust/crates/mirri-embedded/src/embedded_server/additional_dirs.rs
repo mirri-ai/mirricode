@@ -5,7 +5,7 @@
 //!
 //! The core defines the trait; this composition-root module implements the
 //! zero-IO boundary: applying a grant widens the session's shared
-//! [`WorkspacePaths`] (in memory, like
+//! [`mirri_core::tools::WorkspacePaths`] (in memory, like
 //! the non-persisted `addAdditionalDir` arm), and `persist` additionally
 //! writes `<projectRoot>/.mirri-code/local.toml`'s `workspace.additional_dir`
 //! — the exact list `seed_workspace_additional_dirs` re-reads on resume.

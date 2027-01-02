@@ -427,20 +427,20 @@ pub async fn execute_loop_step(deps: TurnStepDeps<'_>) -> EngineResult<StepResul
         Err(error) => {
             // --- 11. Media fallback chain ---
             match try_media_fallback(MediaFallbackInputs {
-        llm,
-        _tools: tools,
-        step_tools: &step_tools,
-        cancel,
-        message_builders,
-        max_retry_attempts,
-        live_callback,
-        turn_id,
-        step,
-        original_error: &error,
-        cache_root_id: cache_root_id.as_deref(),
-        wait_registry: wait_registry.as_ref(),
-        tool_choice,
-    })
+                llm,
+                _tools: tools,
+                step_tools: &step_tools,
+                cancel,
+                message_builders,
+                max_retry_attempts,
+                live_callback,
+                turn_id,
+                step,
+                original_error: &error,
+                cache_root_id: cache_root_id.as_deref(),
+                wait_registry: wait_registry.as_ref(),
+                tool_choice,
+            })
             .await
             {
                 Some((result, degraded, stripped)) => {
@@ -463,27 +463,27 @@ pub async fn execute_loop_step(deps: TurnStepDeps<'_>) -> EngineResult<StepResul
                     }
                     // Return early with media fallback flags.
                     return finalize_step(FinalizeStepInputs {
-        chat_result: result,
-        step_id,
-        step,
-        turn_id,
-        memory: memory.clone(),
-        cancel,
-        hooks,
-        validators,
-        tools,
-        step_tools: &step_tools,
-        turn_registry: turn_registry.clone(),
-        live_callback,
-        record_step_usage,
-        wire_recorder,
-        model_name: usage_model,
-        media_degraded_used: degraded,
-        media_stripped_used: stripped,
-        turn_abort_guard: turn_abort_guard.as_ref(),
-        wait_registry: wait_registry.as_ref(),
-        seen_tool_call_ids,
-    })
+                        chat_result: result,
+                        step_id,
+                        step,
+                        turn_id,
+                        memory: memory.clone(),
+                        cancel,
+                        hooks,
+                        validators,
+                        tools,
+                        step_tools: &step_tools,
+                        turn_registry: turn_registry.clone(),
+                        live_callback,
+                        record_step_usage,
+                        wire_recorder,
+                        model_name: usage_model,
+                        media_degraded_used: degraded,
+                        media_stripped_used: stripped,
+                        turn_abort_guard: turn_abort_guard.as_ref(),
+                        wait_registry: wait_registry.as_ref(),
+                        seen_tool_call_ids,
+                    })
                     .await;
                 }
                 None => return Err(error),
@@ -547,7 +547,21 @@ struct MediaFallbackInputs<'a> {
 /// Returns `Some((ChatResult, media_degraded_used, media_stripped_used))` if a
 /// fallback succeeded, or `None` if no fallback was applicable.
 async fn try_media_fallback(inputs: MediaFallbackInputs<'_>) -> Option<(ChatResult, bool, bool)> {
-    let MediaFallbackInputs { llm, _tools, step_tools, cancel, message_builders, max_retry_attempts, live_callback, turn_id, step, original_error, cache_root_id, wait_registry, tool_choice } = inputs;
+    let MediaFallbackInputs {
+        llm,
+        _tools,
+        step_tools,
+        cancel,
+        message_builders,
+        max_retry_attempts,
+        live_callback,
+        turn_id,
+        step,
+        original_error,
+        cache_root_id,
+        wait_registry,
+        tool_choice,
+    } = inputs;
     let error_msg = original_error.to_string();
 
     // Determine the fallback sequence based on the error type.
@@ -718,7 +732,28 @@ struct FinalizeStepInputs<'a> {
 /// mutex for a short synchronous critical section, never across `.await`
 /// points.
 async fn finalize_step(inputs: FinalizeStepInputs<'_>) -> EngineResult<StepResult> {
-    let FinalizeStepInputs { chat_result, step_id, step, turn_id, memory, cancel, hooks, validators, tools, step_tools, turn_registry, live_callback, record_step_usage, wire_recorder, model_name, media_degraded_used, media_stripped_used, turn_abort_guard, wait_registry, seen_tool_call_ids } = inputs;
+    let FinalizeStepInputs {
+        chat_result,
+        step_id,
+        step,
+        turn_id,
+        memory,
+        cancel,
+        hooks,
+        validators,
+        tools,
+        step_tools,
+        turn_registry,
+        live_callback,
+        record_step_usage,
+        wire_recorder,
+        model_name,
+        media_degraded_used,
+        media_stripped_used,
+        turn_abort_guard,
+        wait_registry,
+        seen_tool_call_ids,
+    } = inputs;
     let ChatResult {
         response,
         think_text,
@@ -967,18 +1002,18 @@ async fn finalize_step(inputs: FinalizeStepInputs<'_>) -> EngineResult<StepResul
         // such a call would credit the model with a reach it never had.
         let resolved_tools = tools.clone().with_frozen_table(step_tools.to_vec());
         let tool_results = execute_tool_calls(ExecuteToolCallsInputs {
-        tool_calls: &response.tool_calls,
-        tools: &resolved_tools,
-        validators,
-        turn_id,
-        step,
-        cancel,
-        live_callback,
-        hooks,
-        dispatch: &mut dispatch_tool_call,
-        wait_registry,
-        turn_registry,
-    })
+            tool_calls: &response.tool_calls,
+            tools: &resolved_tools,
+            validators,
+            turn_id,
+            step,
+            cancel,
+            live_callback,
+            hooks,
+            dispatch: &mut dispatch_tool_call,
+            wait_registry,
+            turn_registry,
+        })
         .await;
 
         // Persist the dispatched tool-call events (the memory appends
@@ -1273,13 +1308,10 @@ mod tests {
             }
         }
         fn chat(&self, params: LlmChatParams) -> EngineResult<LlmEventStream> {
-            self.sent_tool_names.lock().unwrap().push(
-                params
-                    .tools
-                    .iter()
-                    .map(|tool| tool.name.clone())
-                    .collect(),
-            );
+            self.sent_tool_names
+                .lock()
+                .unwrap()
+                .push(params.tools.iter().map(|tool| tool.name.clone()).collect());
             Ok(Box::pin(futures::stream::iter(vec![
                 LlmEvent::TextPart {
                     text: "done".to_string(),
@@ -1400,7 +1432,8 @@ mod tests {
         }
 
         async fn run_step(&self, llm: &dyn Llm, seen_ids: &mut ToolCallIdRegistry, step: u32) {
-            self.run_step_with_first_turn(llm, seen_ids, step, false).await;
+            self.run_step_with_first_turn(llm, seen_ids, step, false)
+                .await;
         }
 
         /// Run one step, choosing whether it belongs to the session's first
@@ -1551,7 +1584,7 @@ mod tests {
 
     #[tokio::test]
     async fn should_offer_deferred_mcp_tools_only_when_the_model_declares_a_native_disclosure_tier()
-     {
+    {
         let mut harness = StepHarness::new();
         harness.tools.register_mcp_tool(
             "s".to_string(),
@@ -1590,7 +1623,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn should_force_a_tool_call_on_the_first_step_when_the_session_opens_with_a_trailing_line() {
+    async fn should_force_a_tool_call_on_the_first_step_when_the_session_opens_with_a_trailing_line()
+     {
         // Given a step harness whose registry runs in disclosure mode with a
         // loadable MCP tool and the real `select_tools` entry point (the
         // production shape — the registry pins the entry point only for a
@@ -1605,10 +1639,14 @@ mod tests {
                 crate::reverse_rpc::ReverseRpcSlot::new(std::sync::RwLock::new(None)),
             )),
         );
-        harness.tools.register_builtin(Arc::new(crate::tools::SelectToolsTool::new(
-            std::sync::Weak::new(),
-            Arc::new(std::sync::Mutex::new(crate::tool_select::ToolSelectService::new())),
-        )));
+        harness
+            .tools
+            .register_builtin(Arc::new(crate::tools::SelectToolsTool::new(
+                std::sync::Weak::new(),
+                Arc::new(std::sync::Mutex::new(
+                    crate::tool_select::ToolSelectService::new(),
+                )),
+            )));
         harness.tools.set_disclosure(true);
         harness.tools.enable_all_registered();
         let llm = TrailingSystemLlm::default();
@@ -1720,7 +1758,10 @@ mod tests {
             ids[0], "call_Echo",
             "the first use of a provider id passes through unchanged"
         );
-        assert_ne!(ids[1], ids[0], "the reused id must be minted to a distinct one");
+        assert_ne!(
+            ids[1], ids[0],
+            "the reused id must be minted to a distinct one"
+        );
         assert!(
             seen_ids.contains(&ids[1]),
             "the minted id must be registered as seen"
@@ -1840,6 +1881,9 @@ mod tests {
             })
             .collect();
         assert!(texts.contains(&"first".to_string()), "texts were {texts:?}");
-        assert!(texts.contains(&"second".to_string()), "texts were {texts:?}");
+        assert!(
+            texts.contains(&"second".to_string()),
+            "texts were {texts:?}"
+        );
     }
 }

@@ -187,7 +187,24 @@ impl AgentScope {
     /// session's wire-log handle — the goal/plan tools persist their
     /// mutations through it (an empty-slot handle records nothing).
     pub fn new(inputs: AgentScopeParts) -> Self {
-        let AgentScopeParts { id, config, session_id, todo_list, tasks, cron, goal, plan, collaboration, hook_engine, swarm_mode, skill_catalog, workspace_paths, wire_recorder, command_fence_config, progressive_disclosure_config } = inputs;
+        let AgentScopeParts {
+            id,
+            config,
+            session_id,
+            todo_list,
+            tasks,
+            cron,
+            goal,
+            plan,
+            collaboration,
+            hook_engine,
+            swarm_mode,
+            skill_catalog,
+            workspace_paths,
+            wire_recorder,
+            command_fence_config,
+            progressive_disclosure_config,
+        } = inputs;
         // Build the shared tool manager FIRST (B1 D-50): the Agent tool's
         // background gate consults the live activation state, so it must
         // capture a handle to the same manager the tools register into.
@@ -200,7 +217,9 @@ impl AgentScope {
         // first registration (the tier is table-rebuild state, not a
         // per-registration instruction the five host registration sites
         // would each have to spell out).
-        tool_manager.write().apply_disclosure_tier(&progressive_disclosure_config);
+        tool_manager
+            .write()
+            .apply_disclosure_tier(&progressive_disclosure_config);
         let tool_select = Arc::new(Mutex::new(ToolSelectService::new()));
         let background_gate: Arc<dyn Fn() -> bool + Send + Sync> = {
             let weak = Arc::downgrade(&tool_manager);

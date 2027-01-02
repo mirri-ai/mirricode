@@ -279,12 +279,13 @@ Both `max_nesting_depth` and `max_swarm_items` are enforced at the spawn gate �
 
 ## `progressive-disclosure`
 
-`progressive-disclosure` controls how MCP tools are disclosed to the model: by default a tool does not enter the model's tool table directly — the model loads it on demand through `select_tools` (the table only grows, never re-sorts, so the cached prompt prefix stays stable). The section is read when a session is created, so a change applies to new sessions.
+`progressive-disclosure` controls how MCP tools are disclosed to the model: by default a tool does not enter the model's tool table directly — the model discovers tools through `GetDynamicTools` and invokes them through `CallDynamicTool` (the unified façade, see `mcpUnifiedFacade` below); with the façade off it falls back to loading on demand via `select_tools` (the table only grows, never re-sorts, so the cached prompt prefix stays stable). The section is read when a session is created, so a change applies to new sessions.
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `enabled` | `boolean` | `true` | Whether on-demand disclosure is on.<br>・`true`: MCP tools go into a deferred directory — the model sees one directory line per server plus `select_tools`, and loads what it needs<br>・`false`: every MCP tool ships whole in every request (the pre-disclosure behavior) |
+| `enabled` | `boolean` | `true` | Whether on-demand disclosure is on.<br>・`true`: MCP tools go into a deferred directory — the model only sees the discover/invoke entry points and retrieves what it needs<br>・`false`: every MCP tool ships whole in every request (the pre-disclosure behavior, which also forces the façade off) |
 | `resident_servers` | `array<string>` | `[]` | MCP servers whose tools stay resident (server names as declared in `mcp.json`).<br>・A resident server's tools join the tool table on registration instead of going into the deferred directory<br>・Residency does not bypass the `enabledTools` / `mcp.json` `disabledTools` filters<br>・Only meaningful while `enabled = true` |
+| `mcpUnifiedFacade` | `boolean` | `true` | Whether the MCP unified façade is on (`GetDynamicTools` + `CallDynamicTool` as the only entry points).<br>・`true`: the tool table carries no `mcp__…` qualified rows; when the model calls a bare or qualified MCP name anyway, the engine expands it to the equivalent `CallDynamicTool` call at preflight (ambiguous shared names and policy-blocked tools excepted)<br>・`false`: falls back to the F-25 behavior — the model loads tools by qualified name via `select_tools` and calls them directly<br>・Forced `false` when disclosure is off |
 
 ```toml
 [progressive-disclosure]

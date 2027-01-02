@@ -50,8 +50,8 @@ pub mod source;
 pub mod store;
 
 pub use commands::{
-    CommandEntry, CommandFile, CommandRegistry, CommandSpec, ParsedCommandFile,
-    RegisteredCommand, expand_command_arguments, load_command_file, parse_command_text,
+    CommandEntry, CommandFile, CommandRegistry, CommandSpec, ParsedCommandFile, RegisteredCommand,
+    expand_command_arguments, load_command_file, parse_command_text,
 };
 pub use error::{PluginError, PluginResult};
 pub use github::{GithubRef, GithubRefKind, GithubResolver, ReqwestGithubResolver, ResolverFuture};
@@ -64,7 +64,5 @@ pub use manifest::{
     ParsedManifest, PluginDiagnostic, PluginDiagnosticSeverity, PluginManifest, PluginManifestKind,
     PluginState,
 };
-pub use source::{
-    PluginSource, download_zip, extract_zip, install_from_source, parse_source,
-};
+pub use source::{PluginSource, download_zip, extract_zip, install_from_source, parse_source};
 pub use store::{InstalledPlugin, PluginMcpServerState, PluginStore};

@@ -1787,9 +1787,9 @@ mod tests {
         // And the prefix probe — the only reader the census uses for
         // non-candidates — agrees with the full deserialization on every
         // archive and answers within the head window.
-        for path in [&"task-pinned", &"task-completed", &"task-agent"].map(|id| {
-            tasks_dir.join(format!("{id}.json"))
-        }) {
+        for path in [&"task-pinned", &"task-completed", &"task-agent"]
+            .map(|id| tasks_dir.join(format!("{id}.json")))
+        {
             let text = fs::read_to_string(&path).unwrap();
             let full: AgentTask = serde_json::from_str(&text).unwrap();
             let discriminator = probe_candidate_discriminator(text.as_bytes());
@@ -1853,7 +1853,10 @@ mod tests {
         );
         // ...while every non-candidate costs no more than the head window.
         for (path, size) in stopped_paths {
-            assert!(size > HEAD_WINDOW_BYTES as u64, "fixture must exceed the head window");
+            assert!(
+                size > HEAD_WINDOW_BYTES as u64,
+                "fixture must exceed the head window"
+            );
             let read = recorder.bytes_read_from(&path);
             assert!(
                 read <= HEAD_WINDOW_BYTES as u64,

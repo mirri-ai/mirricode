@@ -155,9 +155,7 @@ mod tests {
             "OS temp dir allowed: {expanded:?}"
         );
         assert!(
-            expanded
-                .iter()
-                .any(|p| p == std::path::Path::new("/tmp")),
+            expanded.iter().any(|p| p == std::path::Path::new("/tmp")),
             "the unix /tmp spelling allowed: {expanded:?}"
         );
     }
@@ -425,9 +423,7 @@ mod integration_tests {
         let inside_marker = ws.path().join("grandchild-ran.txt");
         let _ = std::fs::remove_file(&target);
         let (code, stdout, stderr) = run_fenced(
-            &format!(
-                "( echo x > {target:?}; echo y > {inside_marker:?} ) & wait; echo rc=$?"
-            ),
+            &format!("( echo x > {target:?}; echo y > {inside_marker:?} ) & wait; echo rc=$?"),
             &[ws.path().to_path_buf()],
         )
         .await;

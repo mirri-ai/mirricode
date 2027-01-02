@@ -28,10 +28,12 @@ import { formatMessageTime } from '../../lib/formatMessageTime';
 import { useLiveElapsedMs } from '../../lib/workedMs';
 import {
   assistantRenderBlocks,
+  assistantRunAtIndex,
   assistantTurnRenderPlan,
   forkAnchorOf,
   formatDuration,
   formatTokens,
+  runFinalMarkdown,
   turnBlocks,
   turnFinalText,
   turnToMarkdown,
@@ -674,12 +676,16 @@ function isAssistantRunEnd(index: number): boolean {
 // One shared timer: copying B within 1.4s of copying A must not let A's stale
 // timer hide B's checkmark early. Cleared on unmount.
 let copiedTimer: ReturnType<typeof setTimeout> | null = null;
+function assistantRunMarkdownAt(index: number): string {
+  return runFinalMarkdown(assistantRunAtIndex(props.turns, index));
+}
+
 function copyAssistantRun(index: number): void {
   const turn = props.turns[index];
   if (!turn) return;
-  const text = assistantRunFinalText(index);
-  if (!text.trim()) return;
-  void copyTextToClipboard(text).then((ok) => {
+  const markdown = assistantRunMarkdownAt(index);
+  if (!markdown.trim()) return;
+  void copyTextToClipboard(markdown).then((ok) => {
     if (!ok) return;
     copiedTurn.value = turn.id;
     if (copiedTimer !== null) clearTimeout(copiedTimer);
@@ -1002,11 +1008,11 @@ function turnUsageFor(turn: ChatTurn): TurnUsage | undefined {
           {{ t('conversation.noTextOutput') }}
         </div>
         <div
-          v-if="turn.id !== streamingTurnId && isAssistantRunEnd(ti) && (assistantRunFinalText(ti).trim().length > 0 || turn.durationMs !== undefined || turnUsageFor(turn) !== undefined || turn.promptId !== undefined)"
+          v-if="turn.id !== streamingTurnId && isAssistantRunEnd(ti) && (assistantRunMarkdownAt(ti).trim().length > 0 || turn.durationMs !== undefined || turnUsageFor(turn) !== undefined || turn.promptId !== undefined)"
           class="a-msg-ft"
         >
           <button
-            v-if="assistantRunFinalText(ti).trim().length > 0"
+            v-if="assistantRunMarkdownAt(ti).trim().length > 0"
             class="a-cpbtn"
             :aria-label="t('filePreview.copy')"
             @click="copyAssistantRun(ti)"
@@ -1502,7 +1508,8 @@ function turnUsageFor(turn: ChatTurn): TurnUsage | undefined {
 .a-msg > :deep(.media-tool:first-child) {
   margin-top: 0;
 }
-.a-msg :deep(code) {
+/* Inline code only — block `pre code` (Shiki/markstream) must keep token colours. */
+.a-msg :deep(:not(pre) > code) {
   font: .9em var(--font-mono);
   background: var(--color-surface-sunken);
   border: 1px solid var(--color-line);

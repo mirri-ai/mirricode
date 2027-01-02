@@ -115,10 +115,7 @@ impl Drop for AsyncEnvGuard {
 /// Returns `None` when the lock is currently held (e.g. by a live
 /// [`EnvGuard`]). Mostly useful for asserting that the lock is held.
 pub fn try_lock() -> Option<MutexGuard<'static, ()>> {
-    ENV_LOCK
-        .get_or_init(|| Mutex::new(()))
-        .try_lock()
-        .ok()
+    ENV_LOCK.get_or_init(|| Mutex::new(())).try_lock().ok()
 }
 
 /// RAII guard that records env mutations and restores previous values on drop.
@@ -169,8 +166,7 @@ impl EnvGuard {
     }
 
     fn record(&mut self, key: &str) {
-        self.saved
-            .push((key.to_string(), std::env::var(key).ok()));
+        self.saved.push((key.to_string(), std::env::var(key).ok()));
     }
 }
 
@@ -254,7 +250,10 @@ mod tests {
         {
             let mut guard = EnvGuard::new();
             guard.set(UNSET_TEST_KEY, "temporarily-set");
-            assert_eq!(std::env::var(UNSET_TEST_KEY).as_deref(), Ok("temporarily-set"));
+            assert_eq!(
+                std::env::var(UNSET_TEST_KEY).as_deref(),
+                Ok("temporarily-set")
+            );
         }
         // Re-take the lock before observing the drop's effect: the guard
         // released it on drop, and another test in this binary may set the
@@ -289,6 +288,9 @@ mod tests {
         tokio::task::yield_now().await;
         drop(async_guard);
         // After release the sync lock is available again.
-        assert!(try_lock().is_some(), "async guard dropped but env lock still held");
+        assert!(
+            try_lock().is_some(),
+            "async guard dropped but env lock still held"
+        );
     }
 }

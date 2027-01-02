@@ -1,6 +1,6 @@
 //! Machine-readable footers for Read/Edit tool results (`<<<read_meta>>>` / `<<<edit_meta>>>`).
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 pub const READ_META_START: &str = "<<<read_meta>>>";
 pub const READ_META_END: &str = "<<<end>>>";
@@ -53,10 +53,7 @@ fn split_meta_suffix(text: &str, start_marker: &str) -> (String, Option<String>)
     let Some(idx) = text.find(start_marker) else {
         return (text.to_string(), None);
     };
-    (
-        text[..idx].to_string(),
-        Some(text[idx..].to_string()),
-    )
+    (text[..idx].to_string(), Some(text[idx..].to_string()))
 }
 
 /// Truncate `output` so `output.len() + meta_block.len() <= max_total`, then append the block.
@@ -140,7 +137,11 @@ pub fn read_item_meta(
     })
 }
 
-pub fn read_batch_meta(items: Vec<Value>, batch_complete: bool, pending_from_index: Option<usize>) -> Value {
+pub fn read_batch_meta(
+    items: Vec<Value>,
+    batch_complete: bool,
+    pending_from_index: Option<usize>,
+) -> Value {
     json!({
         "items": items,
         "batch_complete": batch_complete,

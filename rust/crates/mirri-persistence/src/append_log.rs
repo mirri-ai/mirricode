@@ -178,9 +178,7 @@ impl JsonlAppendLog {
                 .create(true)
                 .truncate(true)
                 .open(&path_owned)?;
-            std::fs::OpenOptions::new()
-                .append(true)
-                .open(&path_owned)
+            std::fs::OpenOptions::new().append(true).open(&path_owned)
         })
         .await??;
         Ok(Self {
@@ -733,11 +731,15 @@ mod tests {
             lines.len()
         );
         assert!(ends_with_newline);
-        assert!(lines.iter().all(|line| {
-            serde_json::from_str::<serde_json::Value>(line).is_ok()
-        }));
         assert!(
-            !std::fs::read_to_string(&path).unwrap().contains("stale contents"),
+            lines
+                .iter()
+                .all(|line| { serde_json::from_str::<serde_json::Value>(line).is_ok() })
+        );
+        assert!(
+            !std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("stale contents"),
             "the stale prefix must not survive create"
         );
     }

@@ -65,15 +65,12 @@ async fn create_task_from_draft(
             concurrency: draft.concurrency,
             title: draft.title.clone(),
             model: draft.model.clone(),
-            effort: draft
-                .effort
-                .as_deref()
-                .and_then(|effort| match effort {
-                    "low" => Some(mirri_core::profile::ThinkingEffort::Low),
-                    "medium" => Some(mirri_core::profile::ThinkingEffort::Medium),
-                    "high" => Some(mirri_core::profile::ThinkingEffort::High),
-                    _ => None,
-                }),
+            effort: draft.effort.as_deref().and_then(|effort| match effort {
+                "low" => Some(mirri_core::profile::ThinkingEffort::Low),
+                "medium" => Some(mirri_core::profile::ThinkingEffort::Medium),
+                "high" => Some(mirri_core::profile::ThinkingEffort::High),
+                _ => None,
+            }),
             ..CronCreateOptions::default()
         },
     )

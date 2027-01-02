@@ -537,17 +537,19 @@ mod tests {
         /// The ADR-006 production shape: the same fixture wired to an
         /// in-memory metadata store (the manager's builder threads one
         /// through, so the retention engine's revalidation reads the row).
-        fn with_row_store(self) -> (Self, std::sync::Arc<crate::session::metadata_port::InMemoryMetadataStore>) {
-            let store = std::sync::Arc::new(crate::session::metadata_port::InMemoryMetadataStore::new());
-            let persistence = self
-                .persistence
-                .clone()
-                .with_metadata_store(
-                    std::sync::Arc::clone(&store) as std::sync::Arc<
-                        dyn crate::session::metadata_port::MetadataStorePort,
-                    >,
-                    "ws-retention".to_string(),
-                );
+        fn with_row_store(
+            self,
+        ) -> (
+            Self,
+            std::sync::Arc<crate::session::metadata_port::InMemoryMetadataStore>,
+        ) {
+            let store =
+                std::sync::Arc::new(crate::session::metadata_port::InMemoryMetadataStore::new());
+            let persistence = self.persistence.clone().with_metadata_store(
+                std::sync::Arc::clone(&store)
+                    as std::sync::Arc<dyn crate::session::metadata_port::MetadataStorePort>,
+                "ws-retention".to_string(),
+            );
             (
                 Self {
                     persistence,
@@ -771,7 +773,11 @@ mod tests {
         use crate::session::metadata_port::MetadataPatch;
         // Given the fixture's wire log but NO state.json, and the archive
         // flag carried by the metadata row alone
-        let (fixture, store) = Fixture::new("row-only-compress").await.seed(50).await.with_row_store();
+        let (fixture, store) = Fixture::new("row-only-compress")
+            .await
+            .seed(50)
+            .await
+            .with_row_store();
         std::fs::remove_file(fixture.persistence.state_path(&fixture.session_id))
             .expect("the fixture's state.json is deletable");
         store
@@ -804,7 +810,10 @@ mod tests {
         assert!(pre_size > 0);
         assert!(!fixture.dir.join(WIRE_LOG_FILE).exists());
         assert!(fixture.dir.join(WIRE_LOG_GZ_FILE).is_file());
-        let record = store.get(&fixture.session_id).await.expect("the row exists");
+        let record = store
+            .get(&fixture.session_id)
+            .await
+            .expect("the row exists");
         assert!(record.compressed, "the row carries the compressed flag");
         assert!(record.compressed_at.is_some());
         assert_eq!(record.pre_compressed_size, Some(pre_size));
@@ -816,7 +825,11 @@ mod tests {
     #[tokio::test]
     async fn should_skip_with_revalidated_when_a_row_only_session_was_restored_before_the_lock() {
         use crate::session::metadata_port::MetadataPatch;
-        let (fixture, store) = Fixture::new("row-only-restored").await.seed(50).await.with_row_store();
+        let (fixture, store) = Fixture::new("row-only-restored")
+            .await
+            .seed(50)
+            .await
+            .with_row_store();
         std::fs::remove_file(fixture.persistence.state_path(&fixture.session_id)).unwrap();
         store
             .apply(
@@ -845,7 +858,11 @@ mod tests {
     #[tokio::test]
     async fn should_heal_the_row_marker_when_the_shape_is_compressed_for_a_row_only_session() {
         use crate::session::metadata_port::MetadataPatch;
-        let (fixture, store) = Fixture::new("row-only-heal").await.seed(50).await.with_row_store();
+        let (fixture, store) = Fixture::new("row-only-heal")
+            .await
+            .seed(50)
+            .await
+            .with_row_store();
         std::fs::remove_file(fixture.persistence.state_path(&fixture.session_id)).unwrap();
         // The row says not-compressed; the shape says compressed (a crash
         // between the atomic replacement and the stamp).
@@ -871,7 +888,10 @@ mod tests {
             .await
             .unwrap();
 
-        let record = store.get(&fixture.session_id).await.expect("the row exists");
+        let record = store
+            .get(&fixture.session_id)
+            .await
+            .expect("the row exists");
         assert!(record.compressed, "the row's marker converged to the shape");
         assert!(record.compressed_at.is_some());
         // No recorded pre_size existed → the current .gz size (the

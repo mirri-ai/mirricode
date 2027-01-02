@@ -16,8 +16,9 @@ const t = i18n.global.t;
 const TOOL_LABEL_KEYS: Record<string, string> = {
   read: 'tools.label.read',
   bash: 'tools.label.bash',
-  edit: 'tools.label.edit',
-  multi_edit: 'tools.label.edit',
+  edit: 'tools.label.str_replace',
+  str_replace: 'tools.label.str_replace',
+  multi_edit: 'tools.label.multi_edit',
   write: 'tools.label.write',
   grep: 'tools.label.grep',
   glob: 'tools.label.glob',
@@ -40,6 +41,7 @@ const TOOL_LABEL_KEYS: Record<string, string> = {
 // ---------------------------------------------------------------------------
 
 const NAME_ALIASES: Record<string, string> = {
+  strreplace: 'str_replace',
   multiedit: 'multi_edit',
   multiedits: 'multi_edit',
   shell: 'bash',
@@ -115,6 +117,7 @@ const TOOL_GLYPH: Record<string, IconName> = {
   read: 'file-text',
   bash: 'terminal',
   edit: 'pencil',
+  str_replace: 'pencil',
   multi_edit: 'pencil',
   write: 'file-plus',
   grep: 'search',
@@ -247,49 +250,38 @@ export function toolSummary(name: string, arg: string, full = false): string {
 
     switch (normalizeToolName(name)) {
       case 'read': {
-        // Canonical batch argument: `{ reads: [{ path, from_line?, max_lines? }] }`
-        // (a single-file read is a one-element array). Only parameters are read
-        // here — the authoritative delivered range lives in the result footer and
-        // belongs to the Read card, not to this parameter-only summary.
-        const reads = Array.isArray(d.reads) ? d.reads : undefined;
-        const entry = record(reads?.[0]);
-        const firstPath = entry ? str(entry.path) : undefined;
-        if (reads && firstPath && entry) {
-          const start = num(entry.from_line);
-          const count = num(entry.max_lines);
-          // A range is stated only when the entry asks for one with a usable
-          // value: `from_line` defaults to 1 and `max_lines` to the engine's
-          // per-call cap, so an entry carrying neither is a whole-file read —
-          // showing the implied defaults would invent a range the file may not
-          // even have. Non-positive values are rejected by the engine (1-based,
-          // `max_lines` ≥ 1), so they degrade to "unspecified" rather than
-          // rendering a nonsense range.
+        // Canonical: `{ path, offset?, limit? }`. Only parameters are summarized
+        // here — delivered ranges live in the Read result footer.
+        const formatReadRange = (path: string, start: number | undefined, count: number | undefined): string => {
           const from = start !== undefined && start >= 1 ? start : undefined;
           const len = count !== undefined && count >= 1 ? count : undefined;
-          // A negative `from_line` is a tail window: its first delivered line is
-          // only knowable after the read, so no range can be stated at all.
           const tailWindow = start !== undefined && start < 0;
           let range = '';
           if (!tailWindow && (from !== undefined || len !== undefined)) {
             const first = from ?? 1;
-            // `max_lines` is a count, not an end line, so the end is derived
-            // (`from + count - 1`). Without it the range is open-ended.
             range = `:${first}-${len !== undefined ? first + len - 1 : ''}`;
           }
-          // Clip `path:range` first and append the remaining-file count after,
-          // so a long path can never eat the `· +N` segment (spec 决策摘要 2).
-          const head = c(`${firstPath}${range}`);
+          return c(`${path}${range}`);
+        };
+
+        const path = filePath(d);
+        if (path) {
+          const start = num(d.offset) ?? num(d.from_line) ?? num(d.line_offset);
+          const count = num(d.limit) ?? num(d.max_lines) ?? num(d.n_lines);
+          return formatReadRange(path, start, count);
+        }
+
+        // Legacy batch `reads[]` (older sessions).
+        const reads = Array.isArray(d.reads) ? d.reads : undefined;
+        const entry = record(reads?.[0]);
+        const firstPath = entry ? str(entry.path) : undefined;
+        if (reads && firstPath && entry) {
+          const start = num(entry.from_line) ?? num(entry.offset);
+          const count = num(entry.max_lines) ?? num(entry.limit);
+          const head = formatReadRange(firstPath, start, count);
           return reads.length > 1 ? `${head} · +${reads.length - 1}` : head;
         }
-        // Legacy single-file keys: old sessions and pre-canonical transcripts.
-        const path = filePath(d);
-        if (!path) return fallback();
-        const start = num(d.offset) ?? num(d.line_start) ?? num(d.start_line);
-        const len = num(d.limit) ?? num(d.length);
-        const end = num(d.line_end) ?? num(d.end_line) ?? (start !== undefined && len !== undefined ? start + len : undefined);
-        if (start !== undefined && end !== undefined) return c(`${path}:${start}-${end}`);
-        if (start !== undefined) return c(`${path}:${start}`);
-        return c(path);
+        return fallback();
       }
       case 'write': {
         // Path only: whether the call creates, overwrites or appends cannot be
@@ -301,6 +293,7 @@ export function toolSummary(name: string, arg: string, full = false): string {
         return path ? c(path) : fallback();
       }
       case 'edit':
+      case 'str_replace':
       case 'multi_edit': {
         const path = filePath(d);
         return path ? c(path) : fallback();

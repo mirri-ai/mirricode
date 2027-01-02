@@ -87,9 +87,7 @@ static PROCESS_START: OnceLock<Instant> = OnceLock::new();
 /// approximation). The silence-anchor clamp: a back-derived anchor can
 /// never read older than the process itself.
 fn process_runtime() -> Duration {
-    PROCESS_START
-        .get_or_init(Instant::now)
-        .elapsed()
+    PROCESS_START.get_or_init(Instant::now).elapsed()
 }
 
 /// Status of a background task.
@@ -869,9 +867,8 @@ impl TaskManager {
                     // (bare `Instant::now() − huge` underflows).
                     let mut task = task;
                     if !task.status.is_terminal()
-                        && let Some(mtime) = persistence
-                            .output_mtime(&task.id)
-                            .unwrap_or_else(|error| {
+                        && let Some(mtime) =
+                            persistence.output_mtime(&task.id).unwrap_or_else(|error| {
                                 tracing::warn!(
                                     task_id = %task.id,
                                     %error,
@@ -5219,7 +5216,9 @@ mod tests {
             start_ticks: 1,
         });
         persistence.save_task(&task).unwrap();
-        persistence.append_output("task-silence", "hello\n").unwrap();
+        persistence
+            .append_output("task-silence", "hello\n")
+            .unwrap();
         // Pin the log's mtime 2s into the past (the pinned-mtime technique
         // the session-index backup tests use): the distance predates the
         // restore call but is well within the injected clamp bound, so the
@@ -5227,10 +5226,8 @@ mod tests {
         let age_secs: u64 = 2;
         set_log_mtime(&dir.join("task-silence").join("output.log"), age_secs);
 
-        let manager = TaskManager::with_persistence_and_clamp(
-            persistence,
-            Duration::from_secs(3_600),
-        );
+        let manager =
+            TaskManager::with_persistence_and_clamp(persistence, Duration::from_secs(3_600));
         let restored = manager.get("task-silence").expect("task restored");
 
         let silent_for = restored
@@ -5276,16 +5273,16 @@ mod tests {
             start_ticks: 1,
         });
         persistence.save_task(&task).unwrap();
-        persistence.append_output("task-degenerate", "hello\n").unwrap();
+        persistence
+            .append_output("task-degenerate", "hello\n")
+            .unwrap();
         set_log_mtime(&dir.join("task-degenerate").join("output.log"), 2);
 
         // The degenerate bound: a per-manager `started_at.elapsed()` minted
         // inside the constructor is ms-level, clamping every wall age
         // down to ≈ 0.
-        let manager = TaskManager::with_persistence_and_clamp(
-            persistence,
-            Duration::from_millis(1),
-        );
+        let manager =
+            TaskManager::with_persistence_and_clamp(persistence, Duration::from_millis(1));
         let restored = manager.get("task-degenerate").expect("task restored");
 
         let silent_for = restored
@@ -5320,7 +5317,9 @@ mod tests {
             start_ticks: 1,
         });
         persistence.save_task(&task).unwrap();
-        persistence.append_output("task-clamp", "old output\n").unwrap();
+        persistence
+            .append_output("task-clamp", "old output\n")
+            .unwrap();
         // Pin the log's mtime 56 years into the past — unambiguously
         // before this process started (the restore normal case: the
         // previous writer died with the previous run).
@@ -5328,10 +5327,8 @@ mod tests {
 
         // A long-lived process's runtime as the clamp bound (the real
         // path's shape): the ~56-year wall age must clamp down to it.
-        let manager = TaskManager::with_persistence_and_clamp(
-            persistence,
-            Duration::from_secs(3_600),
-        );
+        let manager =
+            TaskManager::with_persistence_and_clamp(persistence, Duration::from_secs(3_600));
         let restored = manager.get("task-clamp").expect("task restored");
 
         // No panic happened above; the anchor must exist and read as
@@ -5342,8 +5339,7 @@ mod tests {
             .expect("the clamped path still mints an anchor")
             .elapsed();
         assert!(
-            silent_for >= Duration::from_secs(3_599)
-                && silent_for <= Duration::from_secs(3_601),
+            silent_for >= Duration::from_secs(3_599) && silent_for <= Duration::from_secs(3_601),
             "the clamped anchor must read as the 3600s process runtime, got {silent_for:?}"
         );
     }
@@ -5370,10 +5366,8 @@ mod tests {
         persistence.save_task(&task).unwrap();
         // No append_output: the task never wrote a log.
 
-        let manager = TaskManager::with_persistence_and_clamp(
-            persistence,
-            Duration::from_secs(3_600),
-        );
+        let manager =
+            TaskManager::with_persistence_and_clamp(persistence, Duration::from_secs(3_600));
 
         // The restore-moment anchor reads as freshly minted (~0s elapsed).
         let silent_for = manager
@@ -5428,7 +5422,8 @@ mod tests {
         // The wall-clock distance is ~56 years; the clamp must pin the age
         // to the 10s process runtime (± tolerance for the elapsed call).
         assert!(
-            age >= Duration::from_secs(10) && age <= Duration::from_secs(10) + Duration::from_secs(2),
+            age >= Duration::from_secs(10)
+                && age <= Duration::from_secs(10) + Duration::from_secs(2),
             "an old log is clamped to the process runtime, got {age:?}"
         );
     }

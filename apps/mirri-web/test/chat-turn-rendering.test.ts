@@ -10,10 +10,12 @@ import {
   forkAnchorOf,
   formatDuration,
   formatTokens,
+  assistantRunAtIndex,
   groupAssistantRuns,
   rendersToolCard,
   renderBlockKey,
   renderBlocksFromBlocks,
+  runFinalMarkdown,
   runFinalText,
   toolStackPosition,
   turnBlocks,
@@ -328,6 +330,44 @@ describe('groupAssistantRuns', () => {
   it('should return no runs when the transcript has no assistant turns', () => {
     expect(groupAssistantRuns([userTurn('u1')])).toEqual([]);
     expect(groupAssistantRuns([])).toEqual([]);
+  });
+});
+
+describe('assistantRunAtIndex', () => {
+  it('should bound the consecutive assistant run that ends at the given index', () => {
+    const turns = [
+      userTurn('u1'),
+      assistantTurn([textBlock('a1')], { id: 'a1' }),
+      assistantTurn([textBlock('a2')], { id: 'a2' }),
+      userTurn('u2'),
+      assistantTurn([textBlock('b1')], { id: 'b1' }),
+    ];
+    expect(assistantRunAtIndex(turns, 2)).toEqual({
+      turns: [turns[1], turns[2]],
+      startIndex: 1,
+      endIndex: 2,
+    });
+    expect(assistantRunAtIndex(turns, 4)).toEqual({
+      turns: [turns[4]],
+      startIndex: 4,
+      endIndex: 4,
+    });
+  });
+});
+
+describe('runFinalMarkdown', () => {
+  it('should wrap only the run-end terminal text as assistant markdown, not intermediate text', () => {
+    const turns = [
+      assistantTurn([textBlock('intermediate')], { id: 'a1' }),
+      assistantTurn([{ kind: 'thinking', thinking: 'plan' }, textBlock('final')], { id: 'a2' }),
+    ];
+    const run = assistantRunAtIndex(turns, 1);
+    expect(runFinalMarkdown(run)).toBe('**Assistant**\n\nfinal');
+  });
+
+  it('should return empty when the run has no terminal text block', () => {
+    const run = runOf([assistantTurn([textBlock('x'), toolBlock('t')], { id: 'a1' })]);
+    expect(runFinalMarkdown(run)).toBe('');
   });
 });
 

@@ -89,7 +89,6 @@ pub enum McpError {
 pub type McpResult<T> = Result<T, McpError>;
 
 impl McpError {
-
     /// Convert a `reqwest::Error` into the most specific `McpError`.
     ///
     /// HTTP 401/403 surfaces that reach reqwest as error are mapped to

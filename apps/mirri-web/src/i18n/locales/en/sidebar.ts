@@ -23,6 +23,8 @@ export default {
   archive: 'Archive',
   pinned: 'Pinned',
   pinnedSection: 'Pinned',
+  collapsePinnedSection: 'Collapse pinned section',
+  expandPinnedSection: 'Expand pinned section',
   workspaceOfSession: 'Workspace: {name}',
   pin: 'Pin to top',
   pinToTop: 'Pin to top',

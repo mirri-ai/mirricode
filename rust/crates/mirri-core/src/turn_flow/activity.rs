@@ -770,16 +770,20 @@ mod tests {
             crate::session::events::DEFAULT_EVENT_BUS_CAPACITY,
         ));
         let rx = bus.subscribe();
-        let publisher = Arc::new(crate::session::agent_status::AgentStatusPublisher::new(AgentStatusPublisherParts {
-        bus,
-        agent_id: "main".to_string(),
-        context_memory: Arc::new(Mutex::new(crate::context_memory::ContextMemory::new())),
-        compaction,
-        usage: Arc::new(Mutex::new(crate::usage::AgentUsageService::new())),
-        config: Arc::new(std::sync::RwLock::new( crate::scope::config::AgentScopeConfig::default(), )),
-        plan: Arc::new(crate::plan::PlanManager::new()),
-        swarm_mode: Arc::new(Mutex::new(crate::swarm::SwarmModeService::new())),
-    }));
+        let publisher = Arc::new(crate::session::agent_status::AgentStatusPublisher::new(
+            AgentStatusPublisherParts {
+                bus,
+                agent_id: "main".to_string(),
+                context_memory: Arc::new(Mutex::new(crate::context_memory::ContextMemory::new())),
+                compaction,
+                usage: Arc::new(Mutex::new(crate::usage::AgentUsageService::new())),
+                config: Arc::new(std::sync::RwLock::new(
+                    crate::scope::config::AgentScopeConfig::default(),
+                )),
+                plan: Arc::new(crate::plan::PlanManager::new()),
+                swarm_mode: Arc::new(Mutex::new(crate::swarm::SwarmModeService::new())),
+            },
+        ));
         (publisher, rx)
     }
 

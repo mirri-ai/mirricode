@@ -2661,15 +2661,25 @@ mod tests {
         let params = grep_params("x", tmp.path().to_path_buf(), "content");
         let rendered = render_content_blocks(&refs, &params, &[tmp.path().to_path_buf()], false, 1);
         match rendered {
-            RenderedContent::Blocks { text, footer, truncated } => {
+            RenderedContent::Blocks {
+                text,
+                footer,
+                truncated,
+            } => {
                 assert!(
                     text.len() < 3000,
                     "oversized row must be truncated, got {} bytes",
                     text.len()
                 );
                 assert!(truncated, "row truncation must set the truncated flag");
-                assert!(text.contains("... (truncated)"), "truncation marker missing");
-                assert!(footer.is_some(), "row truncation must produce a footer note");
+                assert!(
+                    text.contains("... (truncated)"),
+                    "truncation marker missing"
+                );
+                assert!(
+                    footer.is_some(),
+                    "row truncation must produce a footer note"
+                );
             }
             RenderedContent::Text(t) => panic!("expected Blocks, got Text: {t}"),
         }
@@ -2692,7 +2702,11 @@ mod tests {
         let params = grep_params("beta", tmp.path().to_path_buf(), "content");
         let rendered = render_content_blocks(&refs, &params, &[tmp.path().to_path_buf()], false, 1);
         match rendered {
-            RenderedContent::Blocks { text, footer, truncated } => {
+            RenderedContent::Blocks {
+                text,
+                footer,
+                truncated,
+            } => {
                 assert!(text.contains("beta"));
                 assert!(!truncated);
                 assert!(footer.is_none());

@@ -1155,8 +1155,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn should_close_a_signed_thought_block_before_the_function_call_when_the_call_part_carries_no_thinking(
-    ) {
+    async fn should_close_a_signed_thought_block_before_the_function_call_when_the_call_part_carries_no_thinking()
+     {
         // Given a mock Google endpoint whose thinking arrives in a THOUGHT
         // part with the signature, and whose functionCall arrives in a
         // SEPARATE part with no thinking at all — the real Gemini shape, so
@@ -1297,8 +1297,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn should_keep_closed_and_unclosed_thinking_blocks_separate_when_the_stream_ends_without_a_stop_event(
-    ) {
+    async fn should_keep_closed_and_unclosed_thinking_blocks_separate_when_the_stream_ends_without_a_stop_event()
+     {
         // Given a signed thought block that closes at its own boundary,
         // followed by a second block whose deltas arrive but never close
         // (no second thought part, no finishReason — a truncated stream)

@@ -62,7 +62,7 @@ pub(crate) fn question_to_elicitation_params(session_id: &str, questions: &[Valu
         {
             property["description"] = json!(body);
         }
-        if question.get("multiSelect").and_then(Value::as_bool) == Some(true) {
+        if is_multi_select(question) {
             let options = titled_enum_options(question);
             property.as_object_mut().unwrap().remove("oneOf");
             property["type"] = json!("array");
@@ -114,6 +114,18 @@ fn titled_enum_options(question: &Value) -> Value {
     )
 }
 
+/// Whether the question asks for multiple selections. The engine's ask
+/// payload spells it `multi_select` (the `AskUserQuestion` parameter name);
+/// the klient-normalized snapshot spelling is `multiSelect`. Read both so a
+/// question keeps its checkbox semantics whichever surface delivered it.
+fn is_multi_select(question: &Value) -> bool {
+    question
+        .get("multiSelect")
+        .or_else(|| question.get("multi_select"))
+        .and_then(Value::as_bool)
+        == Some(true)
+}
+
 /// Map the client's `elicitation/create` response back into the
 /// engine-side answer payload `{"answers": {question: answer}}` (TS
 /// `elicitationResponseToQuestionAnswers`): `accept` with usable content
@@ -142,7 +154,7 @@ pub(crate) fn elicitation_response_to_answers(questions: &[Value], response: &Va
                         .collect()
                 })
                 .unwrap_or_default();
-            if question.get("multiSelect").and_then(Value::as_bool) == Some(true) {
+            if is_multi_select(question) {
                 let Some(picked) = value.as_array() else {
                     continue;
                 };
@@ -346,8 +358,38 @@ mod tests {
         }
     }
 
-    // --- degraded permission surface ---------------------------------------
+    /// Given an ask whose question carries the tool's own `multi_select`
+    /// spelling — the shape the engine actually puts on the wire — when it is
+    /// mapped to a form-mode elicitation request and back, then the question
+    /// is a multi-select `array` and the reply joins in declared order. The
+    /// camelCase fixture above must not be the only spelling covered.
+    #[test]
+    fn should_map_multi_select_questions_when_the_ask_carries_the_tool_spelling() {
+        let questions = vec![json!({
+            "question": "Which features?",
+            "multi_select": true,
+            "options": [{"label": "a"}, {"label": "b"}],
+        })];
 
+        let params = question_to_elicitation_params("session-1", &questions);
+
+        assert_eq!(
+            params["requestedSchema"]["properties"]["q0"]["type"],
+            json!("array")
+        );
+        assert_eq!(
+            params["requestedSchema"]["properties"]["q0"]["items"],
+            json!({"anyOf": [{"const": "a", "title": "a"}, {"const": "b", "title": "b"}]})
+        );
+
+        let reply = json!({"action": "accept", "content": {"q0": ["b", "a"]}});
+        assert_eq!(
+            elicitation_response_to_answers(&questions, &reply),
+            json!({"answers": {"Which features?": "a, b"}})
+        );
+    }
+
+    // --- degraded permission surface ---------------------------------------
     /// Given a client without the elicitation capability, when the ask is
     /// mapped, then only the first question is asked as a single-select
     /// permission surface with the `q0_opt_*` id namespace and a trailing

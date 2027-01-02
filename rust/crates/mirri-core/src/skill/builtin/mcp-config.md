@@ -123,7 +123,7 @@ For changes, the flow is:
    surface the error verbatim and stop — silently overwriting a broken
    file could destroy work. Then show the user the target path, what's
    currently in it, and the entry you're about to write or delete. This
-   is for transparency, not a confirmation gate — the Edit/Write
+   is for transparency, not a confirmation gate — the StrReplace/Write
    permission prompt is the real gate, and your message is what gives
    the user context when that prompt appears. In yolo / auto modes there
    is no prompt, which is those modes' explicit contract.

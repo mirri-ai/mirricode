@@ -523,9 +523,11 @@ pub async fn download_zip(url: &str) -> PluginResult<Vec<u8>> {
         .timeout(std::time::Duration::from_secs(5 * 60))
         .build()
         .map_err(|e| PluginError::InstallFailed(format!("failed to build HTTP client: {e}")))?;
-    let response = client.get(url).send().await.map_err(|e| {
-        PluginError::InstallFailed(format!("Failed to download zip: {e}"))
-    })?;
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| PluginError::InstallFailed(format!("Failed to download zip: {e}")))?;
     if !response.status().is_success() {
         let status = response.status();
         return Err(PluginError::InstallFailed(format!(
@@ -579,20 +581,19 @@ pub fn extract_zip(buffer: &[u8], dest_dir: &Path) -> PluginResult<PathBuf> {
             .map_err(|e| PluginError::InstallFailed(format!("Failed to open zip: {e}")))?
             .into_owned();
         let mode = entry.unix_mode();
-        let dest_path = resolve_zip_entry_path(&dest_dir_resolved, &file_name).ok_or_else(|| {
-            PluginError::InstallFailed(format!(
-                "Path traversal detected in zip entry: {file_name}"
-            ))
-        })?;
+        let dest_path =
+            resolve_zip_entry_path(&dest_dir_resolved, &file_name).ok_or_else(|| {
+                PluginError::InstallFailed(format!(
+                    "Path traversal detected in zip entry: {file_name}"
+                ))
+            })?;
         if entry.is_dir() || file_name.ends_with('/') {
             std::fs::create_dir_all(&dest_path)?;
             continue;
         }
         let mut contents = Vec::new();
         std::io::Read::read_to_end(&mut entry, &mut contents).map_err(|e| {
-            PluginError::InstallFailed(format!(
-                "Failed to read {file_name} from archive: {e}"
-            ))
+            PluginError::InstallFailed(format!("Failed to read {file_name} from archive: {e}"))
         })?;
         if let Some(parent) = dest_path.parent() {
             std::fs::create_dir_all(parent)?;

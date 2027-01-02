@@ -100,8 +100,13 @@ function titlesIn(wrapper: VueWrapper, selector: string): string[] {
 }
 
 const pinnedSection = (wrapper: VueWrapper) => wrapper.find('[data-test-id="pinned-section"]');
-const sectionTitles = (wrapper: VueWrapper) =>
-  wrapper.findAll('.side-section-title').map((el) => el.text());
+function sectionTitles(wrapper: VueWrapper): string[] {
+  const titles: string[] = [];
+  const pinnedLabel = wrapper.find('.pinned-section-label');
+  if (pinnedLabel.exists()) titles.push(pinnedLabel.text());
+  titles.push(...wrapper.findAll('.side-section-title').map((el) => el.text()));
+  return titles;
+}
 
 describe('global pinned section (SDR-019)', () => {
   it('should list pinned sessions in a global section above the workspace groups', () => {
@@ -121,7 +126,7 @@ describe('global pinned section (SDR-019)', () => {
     // 分区标题在「工作区」之上，置顶行整体排在第一个 workspace 组之前。
     expect(sectionTitles(wrapper)).toEqual(['已置顶', '工作区']);
     const section = pinnedSection(wrapper).element;
-    const workspaceLabel = wrapper.findAll('.side-section-label')[1]!.element;
+    const workspaceLabel = wrapper.find('.side-section-label').element;
     expect(
       section.compareDocumentPosition(workspaceLabel) & Node.DOCUMENT_POSITION_FOLLOWING,
       '置顶分区应排在「工作区」分区之上',
@@ -232,7 +237,7 @@ describe('global pinned section (SDR-019)', () => {
     wrapper.unmount();
   });
 
-  it('should name the owning workspace of a pinned row from another workspace', () => {
+  it('should show the owning workspace under a pinned row title', () => {
     const wrapper = mountSidebar({
       groups: [
         groupOf('ws-1', '主工作区', []),
@@ -243,12 +248,35 @@ describe('global pinned section (SDR-019)', () => {
       ],
     });
 
-    // 置顶行离开了所属工作区组，行本身要能回答「我属于哪个工作区」。
-    // Tooltip 的气泡经 body teleport 渲染（未悬停时 v-show 隐藏但文本已在 DOM）。
-    const hints = Array.from(document.querySelectorAll('.ui-tip__bubble')).map(
-      (el) => el.textContent?.trim() ?? '',
+    const subtitle = wrapper.find(
+      '[data-test-id="pinned-section"] [data-test-id="session-workspace-subtitle"]',
     );
-    expect(hints, '置顶行应给出所属工作区').toContain('工作区：副工作区');
+    expect(subtitle.exists(), '置顶行应在标题下展示所属工作区').toBe(true);
+    expect(subtitle.text()).toBe('副工作区');
+    wrapper.unmount();
+  });
+
+  it('should collapse and expand the global pinned section from its header', async () => {
+    const wrapper = mountSidebar({
+      groups: [groupOf('ws-1', '主工作区', [])],
+      pinnedSessions: [
+        pinned(row({ id: 'pin-1', title: '置顶会话', pinned: true, pinnedAt: '2026-11-01T00:00:00.000Z' })),
+      ],
+    });
+
+    const body = wrapper.find('#pinned-section-list');
+    const toggle = wrapper.find('[data-test-id="pinned-section-toggle"]');
+    expect(toggle.attributes('aria-expanded'), '初始应展开').toBe('true');
+    expect(body.classes(), '展开时不带 collapsed').not.toContain('collapsed');
+    expect(wrapper.find('[data-test-id="pinned-section"] .se').exists(), '展开时可见行').toBe(true);
+
+    await toggle.trigger('click');
+    expect(toggle.attributes('aria-expanded'), '点击后应收起').toBe('false');
+    expect(body.classes(), '应收起列表').toContain('collapsed');
+
+    await toggle.trigger('click');
+    expect(toggle.attributes('aria-expanded'), '再次点击应展开').toBe('true');
+    expect(body.classes()).not.toContain('collapsed');
     wrapper.unmount();
   });
 

@@ -22,16 +22,6 @@ use crate::tools::file_revision::content_revision_hex;
 use crate::tools::tool_execution_error;
 use crate::tools::{PathClassification, WorkspacePaths};
 
-/// Maximum hunks per Edit call.
-const MAX_EDITS: usize = 100;
-
-/// One literal replacement hunk.
-struct EditHunk {
-    old_string: String,
-    new_string: String,
-    replace_all: bool,
-}
-
 /// `Edit` — replace an exact string within a file.
 ///
 /// When constructed with a workspace sandbox ([`EditTool::new`]), every path
@@ -61,16 +51,16 @@ impl EditTool {
 
 impl Tool for EditTool {
     fn name(&self) -> &str {
-        "Edit"
+        crate::tool_registry::STR_REPLACE_TOOL_NAME
     }
 
     fn description(&self) -> &str {
-        "Apply exact substring replacements to one file. \
-         (1) Always Read first; pass 'revision' from <<<read_meta>>> for that path. \
-         (2) Put all hunks in 'changes' in one call; do not chain Edits without re-Read. \
-         (3) On revision_mismatch, re-Read and retry. \
-         'changes[]' uses 'old'/'new' and optional 'all' for replace-all. \
-         'revision': \"any\" skips CAS (unsafe). 'dry_run': true previews without writing."
+        "Perform exact string replacements in a UTF-8 text file. \
+         Refuses binary content (NUL bytes), same as Read. \
+         `old_string` must be unique in the file unless `replace_all` is true, \
+         otherwise the edit fails — include more surrounding context to make it unique. \
+         Preserve exact indentation (spaces or tabs) as it appears in the file. \
+         `new_string` must differ from `old_string`."
     }
 
     fn parameters(&self) -> &serde_json::Value {
@@ -83,35 +73,20 @@ impl Tool for EditTool {
                         "type": "string",
                         "description": "Path of the file to edit. Paths must be inside the workspace sandbox (the working directory or an authorized additional directory); paths outside it require user authorization."
                     },
-                    "revision": {
+                    "old_string": {
                         "type": "string",
-                        "description": "sha256 hex from <<<read_meta>>> items[].revision. Use \"any\" to skip CAS (unsafe)."
+                        "description": "The exact text to replace."
                     },
-                    "changes": {
-                        "type": "array",
-                        "minItems": 1,
-                        "maxItems": 100,
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "old": { "type": "string" },
-                                "new": { "type": "string" },
-                                "all": {
-                                    "type": "boolean",
-                                    "description": "When true, replace every occurrence of 'old'. Default false."
-                                }
-                            },
-                            "required": ["old", "new"],
-                            "additionalProperties": false
-                        },
-                        "description": "Atomic hunks applied in order."
+                    "new_string": {
+                        "type": "string",
+                        "description": "The replacement text (must differ from old_string)."
                     },
-                    "dry_run": {
+                    "replace_all": {
                         "type": "boolean",
-                        "description": "When true, validate and preview without writing. Defaults to false."
+                        "description": "Replace all occurrences of old_string (default false)."
                     }
                 },
-                "required": ["path", "changes"],
+                "required": ["path", "old_string", "new_string"],
                 "additionalProperties": false
             })
         })
@@ -119,28 +94,41 @@ impl Tool for EditTool {
 
     fn resolve_execution(&self, input: serde_json::Value) -> EngineResult<ToolExecution> {
         let Some(path) = input.get("path").and_then(serde_json::Value::as_str) else {
-            return Ok(tool_execution_error("Edit requires a string 'path' argument"));
+            return Ok(tool_execution_error(
+                "StrReplace requires a string 'path' argument",
+            ));
         };
         let path = path.to_string();
 
-        let hunks = match parse_edit_hunks(&input) {
-            Ok(h) => h,
-            Err(message) => return Ok(tool_execution_error(&message)),
+        let Some(old_string) = input.get("old_string").and_then(serde_json::Value::as_str) else {
+            return Ok(tool_execution_error(
+                "StrReplace requires a string 'old_string' argument",
+            ));
         };
+        let old_string = old_string.to_string();
 
-        let expected_revision = input
-            .get("revision")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string);
-        let dry_run = input
-            .get("dry_run")
+        let Some(new_string) = input.get("new_string").and_then(serde_json::Value::as_str) else {
+            return Ok(tool_execution_error(
+                "StrReplace requires a string 'new_string' argument",
+            ));
+        };
+        let new_string = new_string.to_string();
+
+        let replace_all = input
+            .get("replace_all")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false);
 
-        let (old_string, new_string) = (
-            hunks[0].old_string.clone(),
-            hunks[0].new_string.clone(),
-        );
+        if old_string.is_empty() {
+            return Ok(tool_execution_error(
+                "StrReplace failed: 'old_string' must not be empty",
+            ));
+        }
+        if old_string == new_string {
+            return Ok(tool_execution_error(
+                "StrReplace failed: 'new_string' must differ from 'old_string'",
+            ));
+        }
 
         // Classify against the workspace sandbox before any I/O (issue 15D,
         // plan 2026-10-10-sandbox-path-permission D1). Inside and Outside
@@ -157,7 +145,9 @@ impl Tool for EditTool {
             }
             PathClassification::Escape { reason } => {
                 return Ok(tool_execution_error(crate::tools::escape_tool_error(
-                    "Edit", &path, &reason,
+                    crate::tool_registry::STR_REPLACE_TOOL_NAME,
+                    &path,
+                    &reason,
                 )));
             }
         };
@@ -174,7 +164,7 @@ impl Tool for EditTool {
                 before: old_string.clone(),
                 after: new_string.clone(),
             },
-            approval_rule: "Edit".to_string(),
+            approval_rule: crate::tool_registry::STR_REPLACE_TOOL_NAME.to_string(),
             stop_batch_after_this: false,
         };
 
@@ -183,87 +173,26 @@ impl Tool for EditTool {
         Ok(ToolExecution::Runnable {
             plan,
             execute: Box::new(move |_ctx| {
-                Box::pin(edit_file(
-                    fs,
-                    path,
-                    hunks,
-                    expected_revision,
-                    dry_run,
-                ))
+                Box::pin(edit_file(fs, path, old_string, new_string, replace_all))
             }),
         })
     }
 }
 
-fn hunk_from_change_item(item: &serde_json::Value) -> Result<EditHunk, String> {
-    let old_string = item
-        .get("old")
-        .or_else(|| item.get("old_string"))
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| "Each change requires 'old' (or legacy 'old_string')".to_string())?
-        .to_string();
-    let new_string = item
-        .get("new")
-        .or_else(|| item.get("new_string"))
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| "Each change requires 'new' (or legacy 'new_string')".to_string())?
-        .to_string();
-    let replace_all = item
-        .get("all")
-        .or_else(|| item.get("replace_all"))
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    Ok(EditHunk {
-        old_string,
-        new_string,
-        replace_all,
-    })
-}
-
-fn parse_edit_hunks(input: &serde_json::Value) -> Result<Vec<EditHunk>, String> {
-    if input.get("old_string").is_some()
-        || input.get("new_string").is_some()
-        || input.get("edits").is_some()
-    {
-        return Err(
-            "Edit requires 'changes': [{ \"old\": \"...\", \"new\": \"...\" }]; \
-             top-level old_string/new_string or 'edits' are invalid here (legacy shapes are normalized before schema validation)"
-                .to_string(),
-        );
-    }
-    let Some(array) = input.get("changes").and_then(serde_json::Value::as_array) else {
-        return Err(
-            "Edit requires 'changes': [{ \"old\": \"...\", \"new\": \"...\", optional \"all\": true }]"
-                .to_string(),
-        );
-    };
-    if array.is_empty() {
-        return Err("Edit 'changes' must contain at least one hunk".to_string());
-    }
-    if array.len() > MAX_EDITS {
-        return Err(format!("Edit allows at most {MAX_EDITS} hunks in 'changes'"));
-    }
-    let mut hunks = Vec::with_capacity(array.len());
-    for item in array {
-        hunks.push(hunk_from_change_item(item)?);
-    }
-    Ok(hunks)
-}
-
 async fn edit_file(
     fs: Arc<dyn DynFileSystem>,
     path: String,
-    hunks: Vec<EditHunk>,
-    expected_revision: Option<String>,
-    dry_run: bool,
+    old_string: String,
+    new_string: String,
+    replace_all: bool,
 ) -> ToolResult {
-    if hunks.is_empty() {
-        return ToolResult::error("Edit failed: no hunks to apply");
+    if old_string.is_empty() {
+        return ToolResult::error("StrReplace failed: 'old_string' must not be empty");
     }
-    if hunks.iter().all(|h| h.old_string == h.new_string) {
-        return ToolResult::success(format!(
-            "Edit skipped: all hunks are identical; no change was made to '{path}'"
-        ));
+    if old_string == new_string {
+        return ToolResult::error(
+            "StrReplace failed: 'new_string' must differ from 'old_string'",
+        );
     }
 
     let file_path = Path::new(&path);
@@ -275,25 +204,23 @@ async fn edit_file(
         .await
     {
         Ok(guard) => guard,
-        Err(message) => return ToolResult::error(format!("Edit failed for '{path}': {message}")),
+        Err(message) => return ToolResult::error(format!("StrReplace failed for '{path}': {message}")),
     };
 
     let raw_text = match fs.read_text(file_path).await {
         Ok(text) => text,
         Err(error) => {
-            return ToolResult::error(format!("Edit failed to read '{path}': {error}"));
+            return ToolResult::error(crate::tools::fs_read_error::read_text_failure(
+                "StrReplace",
+                &path,
+                &error,
+            ));
         }
     };
-
-    let current_revision = content_revision_hex(raw_text.as_bytes());
-    if let Some(expected) = expected_revision
-        && expected != "any"
-        && expected != current_revision
+    if let Some(message) =
+        crate::tools::text_file_guard::refuse_nul_in_text("StrReplace", &path, &raw_text)
     {
-        return ToolResult::error(format!(
-            "revision_mismatch: Edit failed for '{path}' (revision {expected}, \
-             current {current_revision}). Re-Read and copy revision from <<<read_meta>>>."
-        ));
+        return ToolResult::error(message);
     }
 
     // CRLF awareness: when the file uses `\r\n` line endings, matching is done
@@ -301,71 +228,39 @@ async fn edit_file(
     // matches the file, and vice versa), and the result is converted back to
     // CRLF before writing so the file's line-ending style is preserved.
     let uses_crlf = raw_text.contains("\r\n");
-    let mut text = if uses_crlf {
+    let text = if uses_crlf {
         raw_text.replace("\r\n", "\n")
     } else {
         raw_text.clone()
     };
+    let (old_lf, new_lf) = if uses_crlf {
+        (
+            old_string.replace("\r\n", "\n"),
+            new_string.replace("\r\n", "\n"),
+        )
+    } else {
+        (old_string, new_string)
+    };
 
-    let mut total_replaced = 0usize;
-    let mut hunks_applied = 0usize;
-    for (index, hunk) in hunks.iter().enumerate() {
-        let (old_string, new_string) = if uses_crlf {
-            (
-                hunk.old_string.replace("\r\n", "\n"),
-                hunk.new_string.replace("\r\n", "\n"),
-            )
-        } else {
-            (hunk.old_string.clone(), hunk.new_string.clone())
-        };
-        if old_string == new_string {
-            continue;
-        }
-        let occurrence_count = text.matches(old_string.as_str()).count();
-        if occurrence_count == 0 {
-            return ToolResult::error(format!(
-                "Edit failed: hunk {} 'old_string' was not found in '{path}'",
-                index + 1
-            ));
-        }
-        if occurrence_count > 1 && !hunk.replace_all {
-            return ToolResult::error(format!(
-                "Edit failed: hunk {} 'old' occurs {occurrence_count} times in '{path}'; \
-                 pass \"all\": true on that change to replace every occurrence",
-                index + 1
-            ));
-        }
-        text = if hunk.replace_all {
-            text.replace(old_string.as_str(), new_string.as_str())
-        } else {
-            text.replacen(old_string.as_str(), new_string.as_str(), 1)
-        };
-        hunks_applied += 1;
-        total_replaced += if hunk.replace_all {
-            occurrence_count
-        } else {
-            1
-        };
+    let occurrence_count = text.matches(old_lf.as_str()).count();
+    if occurrence_count == 0 {
+        return ToolResult::error(format!(
+            "StrReplace failed: 'old_string' was not found in '{path}'"
+        ));
+    }
+    if occurrence_count > 1 && !replace_all {
+        return ToolResult::error(format!(
+            "StrReplace failed: 'old_string' occurs {occurrence_count} times in '{path}'; \
+             pass \"replace_all\": true to replace every occurrence, or include more surrounding context to make it unique"
+        ));
     }
 
-    let edited_lf = text;
-
-    if dry_run {
-        let mut text = format!(
-            "Edit dry run for '{path}': would replace {total_replaced} occurrence(s) \
-             across {hunks_applied} change(s); revision is {current_revision}"
-        );
-        crate::tools::file_io_meta::append_edit_meta_capped(
-            &mut text,
-            &crate::tools::file_io_meta::edit_success_meta(
-                &path,
-                &current_revision,
-                hunks_applied,
-            ),
-            crate::tool_result_truncation::MAX_BYTES,
-        );
-        return ToolResult::success(text);
-    }
+    let edited_lf = if replace_all {
+        text.replace(old_lf.as_str(), new_lf.as_str())
+    } else {
+        text.replacen(old_lf.as_str(), new_lf.as_str(), 1)
+    };
+    let total_replaced = if replace_all { occurrence_count } else { 1 };
 
     let edited = if uses_crlf {
         // Every newline is currently LF (the text was normalized) — restore
@@ -381,24 +276,23 @@ async fn edit_file(
     if let Err(message) =
         crate::tools::file_mutation_guard::verify_unchanged(fs.as_ref(), file_path, &raw_text).await
     {
-        return ToolResult::error(format!("Edit failed for '{path}': {message}"));
+        return ToolResult::error(format!("StrReplace failed for '{path}': {message}"));
     }
 
     match fs.write_text(file_path, &edited).await {
         Ok(()) => {
             let new_revision = content_revision_hex(edited.as_bytes());
             let mut text = format!(
-                "Edited '{path}': replaced {total_replaced} occurrence(s) in {} hunk(s)",
-                hunks.len()
+                "Replaced in '{path}': replaced {total_replaced} occurrence(s)"
             );
             crate::tools::file_io_meta::append_edit_meta_capped(
                 &mut text,
-                &edit_success_meta(&path, &new_revision, hunks_applied),
+                &edit_success_meta(&path, &new_revision, 1),
                 crate::tool_result_truncation::MAX_BYTES,
             );
             ToolResult::success(text)
         }
-        Err(error) => ToolResult::error(format!("Edit failed to write '{path}': {error}")),
+        Err(error) => ToolResult::error(format!("StrReplace failed to write '{path}': {error}")),
     }
 }
 
@@ -412,18 +306,7 @@ pub(crate) async fn edit_file_for_tests(
     new_string: String,
     replace_all: bool,
 ) -> ToolResult {
-    edit_file(
-        fs,
-        path,
-        vec![EditHunk {
-            old_string,
-            new_string,
-            replace_all,
-        }],
-        None,
-        false,
-    )
-    .await
+    edit_file(fs, path, old_string, new_string, replace_all).await
 }
 
 #[cfg(test)]
@@ -440,7 +323,8 @@ mod tests {
     fn edit_call(path: impl Into<String>, old: &str, new: &str) -> serde_json::Value {
         serde_json::json!({
             "path": path.into(),
-            "changes": [{ "old": old, "new": new }]
+            "old_string": old,
+            "new_string": new
         })
     }
 
@@ -451,141 +335,58 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn should_reject_edit_when_expected_revision_does_not_match_file() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("cas.txt");
-        std::fs::write(&path, "alpha\n").unwrap();
-        let result = edit_file(
-            local_fs(),
-            path.to_string_lossy().into_owned(),
-            vec![EditHunk {
-                old_string: "alpha".to_string(),
-                new_string: "beta".to_string(),
-                replace_all: false,
-            }],
-            Some("deadbeef".to_string()),
-            false,
-        )
-        .await;
-        assert!(result.is_error);
-        assert!(output_text(&result).contains("revision_mismatch"));
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "alpha\n");
-    }
-
     #[test]
-    fn should_succeed_when_changes_use_old_and_new_keys_with_replace_all() {
-        let input = serde_json::json!({
-            "changes": [{ "old": "a", "new": "b", "all": true }]
-        });
-        let hunks = parse_edit_hunks(&input).expect("changes parse");
-        assert_eq!(hunks[0].old_string, "a");
-        assert_eq!(hunks[0].new_string, "b");
-        assert!(hunks[0].replace_all);
-    }
-
-    #[tokio::test]
-    async fn should_skip_cas_when_revision_is_any() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("any.txt");
-        std::fs::write(&path, "keep\n").unwrap();
-        let result = edit_file(
-            local_fs(),
-            path.to_string_lossy().into_owned(),
-            vec![EditHunk {
-                old_string: "keep".to_string(),
-                new_string: "changed".to_string(),
-                replace_all: false,
-            }],
-            Some("any".to_string()),
-            false,
-        )
-        .await;
-        assert!(!result.is_error, "{}", output_text(&result));
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "changed\n");
-    }
-
-    #[tokio::test]
-    async fn should_append_edit_meta_when_dry_run_succeeds() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("dry.txt");
-        std::fs::write(&path, "old\n").unwrap();
-        let result = edit_file(
-            local_fs(),
-            path.to_string_lossy().into_owned(),
-            vec![EditHunk {
-                old_string: "old".to_string(),
-                new_string: "new".to_string(),
-                replace_all: false,
-            }],
-            None,
-            true,
-        )
-        .await;
-        assert!(!result.is_error);
-        let text = output_text(&result);
-        assert!(text.contains(crate::tools::file_io_meta::EDIT_META_START));
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old\n");
-    }
-
-    #[tokio::test]
-    async fn should_count_only_applied_changes_in_edit_meta_hunks_applied() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("noop.txt");
-        std::fs::write(&path, "aa\n").unwrap();
-        let result = edit_file(
-            local_fs(),
-            path.to_string_lossy().into_owned(),
-            vec![
-                EditHunk {
-                    old_string: "a".to_string(),
-                    new_string: "a".to_string(),
-                    replace_all: false,
-                },
-                EditHunk {
-                    old_string: "a".to_string(),
-                    new_string: "b".to_string(),
-                    replace_all: true,
-                },
-            ],
-            None,
-            false,
-        )
-        .await;
-        assert!(!result.is_error);
-        let text = output_text(&result);
-        assert!(
-            text.contains("\"hunks_applied\":1"),
-            "expected one applied change in meta, got: {text}"
+    fn should_expose_path_old_string_new_string_and_optional_replace_all_in_schema() {
+        let tool = EditTool::new(None, local_fs());
+        assert_eq!(tool.name(), crate::tool_registry::STR_REPLACE_TOOL_NAME);
+        let schema = tool.parameters();
+        let props = schema["properties"].as_object().expect("properties object");
+        assert!(props.contains_key("path"));
+        assert!(props.contains_key("old_string"));
+        assert!(props.contains_key("new_string"));
+        assert!(props.contains_key("replace_all"));
+        assert_eq!(props.len(), 4);
+        assert_eq!(
+            schema["required"],
+            serde_json::json!(["path", "old_string", "new_string"])
         );
     }
 
     #[tokio::test]
-    async fn should_apply_all_changes_atomically_when_multiple_hunks_in_one_call() {
+    async fn should_replace_all_occurrences_when_replace_all_is_true_in_resolve_execution() {
         let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("multi.txt");
-        std::fs::write(&path, "one two three\n").unwrap();
-        let result = edit_file(
+        let path = tmp.path().join("all.txt");
+        std::fs::write(&path, "foo bar foo\n").unwrap();
+
+        let tool = EditTool::new(
+            Some(Arc::new(WorkspacePaths::new(tmp.path().to_path_buf()))),
             local_fs(),
-            path.to_string_lossy().into_owned(),
-            vec![
-                EditHunk {
-                    old_string: "one".to_string(),
-                    new_string: "1".to_string(),
-                    replace_all: false,
-                },
-                EditHunk {
-                    old_string: "three".to_string(),
-                    new_string: "3".to_string(),
-                    replace_all: false,
-                },
-            ],
-            None,
-            false,
-        )
+        );
+        let execution = tool
+            .resolve_execution(serde_json::json!({
+                "path": path.to_string_lossy(),
+                "old_string": "foo",
+                "new_string": "baz",
+                "replace_all": true
+            }))
+            .expect("resolve");
+
+        let ToolExecution::Runnable { execute, .. } = execution else {
+            panic!("expected a runnable execution");
+        };
+        let result = execute(crate::tool::ExecutableToolContext {
+            approval_metadata: None,
+            wait_registry: None,
+            turn_id: "test".to_string(),
+            tool_call_id: "call-1".to_string(),
+            cancel: Default::default(),
+            progress: crate::tool::ToolProgressHandle::default(),
+            turn_origin: Default::default(),
+            turn_scope: None,
+        })
         .await;
-        assert!(!result.is_error);
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "1 two 3\n");
+        assert!(!result.is_error, "{}", output_text(&result));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "baz bar baz\n");
     }
 
     #[tokio::test]
@@ -644,6 +445,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn should_refuse_str_replace_when_file_contains_nul_bytes_and_leave_disk_unchanged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("bin.dat");
+        std::fs::write(&path, b"a\x00b\x00c").unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let result = edit_file_for_tests(
+            local_fs(),
+            path.to_string_lossy().into_owned(),
+            "a".to_string(),
+            "z".to_string(),
+            false,
+        )
+        .await;
+        assert!(result.is_error);
+        let text = output_text(&result);
+        assert!(text.contains("refused"), "{text}");
+        assert!(text.contains("NUL bytes"), "{text}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn should_refuse_str_replace_when_file_is_not_valid_utf8_and_leave_disk_unchanged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("bad.txt");
+        std::fs::write(&path, [0xC0, 0x80]).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let result = edit_file_for_tests(
+            local_fs(),
+            path.to_string_lossy().into_owned(),
+            "x".to_string(),
+            "y".to_string(),
+            false,
+        )
+        .await;
+        assert!(result.is_error);
+        let text = output_text(&result);
+        assert!(text.contains("not valid UTF-8"), "{text}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[tokio::test]
     async fn should_return_error_result_when_editing_an_absent_string() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("absent.txt");
@@ -674,7 +516,24 @@ mod tests {
         )
         .await;
         assert!(result.is_error);
-        assert!(output_text(&result).contains("failed to read"));
+        assert!(output_text(&result).contains("does not exist"));
+    }
+
+    #[tokio::test]
+    async fn should_return_a_directory_message_when_str_replace_targets_a_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("subdir");
+        std::fs::create_dir(&dir).unwrap();
+        let result = edit_file_for_tests(
+            local_fs(),
+            dir.to_string_lossy().into_owned(),
+            "x".to_string(),
+            "y".to_string(),
+            false,
+        )
+        .await;
+        assert!(result.is_error);
+        assert!(output_text(&result).contains("is a directory"));
     }
 
     #[tokio::test]
@@ -689,11 +548,7 @@ mod tests {
             local_fs(),
         );
         let execution = tool
-            .resolve_execution(edit_call(
-                outside_file.to_string_lossy(),
-                "old",
-                "pwned",
-            ))
+            .resolve_execution(edit_call(outside_file.to_string_lossy(), "old", "pwned"))
             .expect("resolve");
 
         // A clean absolute path outside the sandbox flows into the plan; the
@@ -857,7 +712,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn should_return_early_when_old_string_equals_new_string() {
+    async fn should_return_error_when_old_string_equals_new_string() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("noop.txt");
         std::fs::write(&path, "hello world\n").unwrap();
@@ -870,25 +725,16 @@ mod tests {
             false,
         )
         .await;
-        assert!(!result.is_error, "identical strings are not an error");
-        let text = output_text(&result);
-        assert!(
-            text.contains("no change was made"),
-            "message should explain the no-op: {text}"
-        );
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            "hello world\n",
-            "file must not be rewritten"
-        );
+        assert!(result.is_error);
+        assert!(output_text(&result).contains("must differ"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "hello world\n");
     }
 
     #[tokio::test]
-    async fn should_succeed_without_reading_when_old_string_equals_new_string_and_file_missing() {
+    async fn should_return_error_when_old_string_equals_new_string_and_file_is_missing() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("never_created.txt");
 
-        // old == new short-circuits before any read, so a missing file is fine.
         let result = edit_file_for_tests(
             local_fs(),
             path.to_string_lossy().into_owned(),
@@ -897,7 +743,8 @@ mod tests {
             true,
         )
         .await;
-        assert!(!result.is_error);
+        assert!(result.is_error);
+        assert!(output_text(&result).contains("must differ"));
     }
 
     // -------------------------------------------------------------------------

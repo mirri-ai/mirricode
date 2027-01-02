@@ -40,7 +40,6 @@ use crate::hooks::{
 use crate::tool::{
     ExecutableToolContext, ExecutionPlan, Tool, ToolFuture, ToolProgressHandle, ToolResult,
 };
-use crate::tool_registry::{OffTableReason, ToolManager};
 use crate::tool_registry::arg_converter::convert_tool_args;
 use crate::tool_registry::args_validator::ValidatorCache;
 use crate::tool_registry::cancellation::{
@@ -48,6 +47,7 @@ use crate::tool_registry::cancellation::{
     not_started_confession,
 };
 use crate::tool_registry::scheduler::{PendingToolTask, schedule_and_execute};
+use crate::tool_registry::{OffTableReason, ToolManager};
 
 // ---------------------------------------------------------------------------
 // Preflight types and function
@@ -59,6 +59,11 @@ pub enum PreflightResult {
     Valid(ValidatedToolCall),
     /// The tool call was rejected (tool not found, invalid args).
     Rejected(RejectedToolCall),
+    /// The call was expanded to the `CallDynamicTool` shape (SDR-016): a
+    /// bare or qualified MCP name under the active façade, rewritten to
+    /// the entry point before validation so it flows the same schema,
+    /// authorize, and execution path an explicit façade call takes.
+    ExpandedAsDynamic(ValidatedToolCall),
 }
 
 /// A validated tool call ready for the prepare phase.
@@ -109,6 +114,50 @@ pub fn preflight_tool_call(
     // under progressive disclosure it is usually a registered tool the model
     // has not loaded yet, and the rejection must say which of the two it is
     // (see `off_table_rejection`).
+    //
+    // Under the active façade, a bare local name or a qualified `mcp__…`
+    // name the model called directly (SDR-016) is expanded to the
+    // `CallDynamicTool` shape first: the misdirected call then flows the
+    // exact same validate → expand → authorize path an explicit façade call
+    // takes, instead of burning a turn on a rejection the model has to
+    // re-try. The gate is the NAME resolving to an MCP registration — not
+    // table membership: under the façade the model's table never carries MCP
+    // rows, so a live-registry hit for a qualified name is exactly the
+    // misdirected shape this expansion exists for (on the turn's frozen
+    // view the same call already misses `find_tool`). Ambiguous and
+    // policy-blocked names are NOT expanded — they fall through to the
+    // advised rejection.
+    if tools.mcp_unified_facade_active()
+        && tool_name != crate::tool_registry::CALL_DYNAMIC_TOOL_NAME
+        && let Some((namespace, local)) = facade_expandable_target(tools, tool_name)
+    {
+        let facade_args = serde_json::json!({
+            "namespace": namespace,
+            "toolName": local,
+            "arguments": args,
+        });
+        return match preflight_tool_call(
+            crate::tool_registry::CALL_DYNAMIC_TOOL_NAME,
+            &facade_args.to_string(),
+            tool_call_id,
+            tools,
+            validators,
+        ) {
+            PreflightResult::Valid(valid) => PreflightResult::ExpandedAsDynamic(valid),
+            // The façade tool's own schema rejection surfaces as a normal
+            // rejection under the ORIGINAL name: the model never asked for
+            // `CallDynamicTool`, so worded-for-façade errors would be
+            // confusing. Expansion failures of the target (unknown,
+            // policy-absent, not-in-turn) are deferred to prepare-time
+            // expansion, which reports them against the pair.
+            PreflightResult::Rejected(mut rejected) => {
+                rejected.tool_name = tool_name.to_string();
+                PreflightResult::Rejected(rejected)
+            }
+            PreflightResult::ExpandedAsDynamic(valid) => PreflightResult::ExpandedAsDynamic(valid),
+        };
+    }
+
     let tool = match tools.find_tool(tool_name) {
         Some(t) => t,
         None => {
@@ -167,9 +216,7 @@ fn off_table_rejection(tools: &ToolManager, tool_name: &str) -> String {
     }
     match tools.off_table_reason(tool_name) {
         Some(OffTableReason::NotLoaded) if tools.mcp_unified_facade_active() => {
-            if let Some((namespace, local)) =
-                facade_hint_for_qualified_name(tools, tool_name)
-            {
+            if let Some((namespace, local)) = facade_hint_for_qualified_name(tools, tool_name) {
                 format!(
                     "Tool \"{tool_name}\" is not in the model tool table. Use CallDynamicTool with \
                      namespace \"{namespace}\" and toolName \"{local}\"."
@@ -228,8 +275,38 @@ fn facade_hint_for_qualified_name(
     qualified: &str,
 ) -> Option<(String, String)> {
     let server = tools.mcp_server_for_qualified(qualified)?;
-    let local = qualified.rsplit_once("__").map(|(_, tail)| tail.to_string())?;
+    let local = qualified
+        .rsplit_once("__")
+        .map(|(_, tail)| tail.to_string())?;
     Some((server, local))
+}
+
+/// The `(namespace, local)` pair a misdirected call expands to under the
+/// façade (SDR-016), when it resolves unambiguously to one registered,
+/// non-Absent MCP tool.
+///
+/// A qualified `mcp__…` name is expandable when the registry holds it and the
+/// policy does not refuse it. A bare local name is expandable only when
+/// exactly one namespace serves it — a name two servers share stays
+/// rejected with its advised wording, because silently routing it would pick
+/// a server the model never named.
+fn facade_expandable_target(tools: &ToolManager, name: &str) -> Option<(String, String)> {
+    let (namespace, local) = if name.starts_with("mcp__") {
+        let server = tools.mcp_server_for_qualified(name)?;
+        let local = name.rsplit_once("__").map(|(_, tail)| tail.to_string())?;
+        (server, local)
+    } else {
+        let servers = tools.find_mcp_servers_for_local_tool(name);
+        if servers.len() != 1 {
+            return None;
+        }
+        (servers.into_iter().next()?, name.to_string())
+    };
+    let qualified = tools.resolve_mcp_qualified_name(&namespace, &local)?;
+    if tools.loadable_state(&qualified) == crate::tool_registry::LoadableState::Absent {
+        return None;
+    }
+    Some((namespace, local))
 }
 
 fn facade_hint_for_misnamed_call(tools: &ToolManager, name: &str) -> Option<(String, String)> {
@@ -445,7 +522,9 @@ async fn prepare_tool_call_in_turn(
     // way.
     let served = tools.is_tool_served(&tool_name)
         || (tools.mcp_unified_facade_active()
-            && tools.find_mcp_tool_for_facade_execution(&tool_name).is_some());
+            && tools
+                .find_mcp_tool_for_facade_execution(&tool_name)
+                .is_some());
     if !served {
         return Ok(PrepareResult::Synthetic(SyntheticToolCall {
             tool_call_id,
@@ -580,7 +659,18 @@ pub struct ExecuteToolBatchInputs<'a> {
 /// Returns `(tool_call_id, ToolResult)` pairs. The caller is responsible for
 /// re-ordering by matching `tool_call_id` against the original provider order.
 pub async fn execute_tool_batch(inputs: ExecuteToolBatchInputs<'_>) -> Vec<(String, ToolResult)> {
-    let ExecuteToolBatchInputs { ready, blocked, synthetic, turn_id, step, cancel, live_callback, hooks, wait_registry, turn_registry } = inputs;
+    let ExecuteToolBatchInputs {
+        ready,
+        blocked,
+        synthetic,
+        turn_id,
+        step,
+        cancel,
+        live_callback,
+        hooks,
+        wait_registry,
+        turn_registry,
+    } = inputs;
     let mut results: Vec<(String, ToolResult)> = Vec::new();
 
     // Collect blocked results (error results)
@@ -588,15 +678,15 @@ pub async fn execute_tool_batch(inputs: ExecuteToolBatchInputs<'_>) -> Vec<(Stri
         results.push((
             b.tool_call_id.clone(),
             finalize_unless_confession(FinalizeUnlessConfessionInputs {
-        tool_call_id: b.tool_call_id,
-        tool_name: b.tool_name,
-        args: b.args,
-        result: ToolResult::error(b.reason),
-        turn_id,
-        step,
-        cancel,
-        hooks,
-    })
+                tool_call_id: b.tool_call_id,
+                tool_name: b.tool_name,
+                args: b.args,
+                result: ToolResult::error(b.reason),
+                turn_id,
+                step,
+                cancel,
+                hooks,
+            })
             .await,
         ));
     }
@@ -606,15 +696,15 @@ pub async fn execute_tool_batch(inputs: ExecuteToolBatchInputs<'_>) -> Vec<(Stri
         results.push((
             s.tool_call_id.clone(),
             finalize_unless_confession(FinalizeUnlessConfessionInputs {
-        tool_call_id: s.tool_call_id,
-        tool_name: s.tool_name,
-        args: s.args,
-        result: s.result,
-        turn_id,
-        step,
-        cancel,
-        hooks,
-    })
+                tool_call_id: s.tool_call_id,
+                tool_name: s.tool_name,
+                args: s.args,
+                result: s.result,
+                turn_id,
+                step,
+                cancel,
+                hooks,
+            })
             .await,
         ));
     }
@@ -622,9 +712,8 @@ pub async fn execute_tool_batch(inputs: ExecuteToolBatchInputs<'_>) -> Vec<(Stri
     // Schedule and execute ready calls
     // The turn scope every call of this batch carries (see `TurnScope`):
     // resolved once, shared by the batch's calls.
-    let turn_scope: Option<std::sync::Arc<dyn crate::tool::TurnScope>> = turn_registry
-        .as_ref()
-        .map(|registry| {
+    let turn_scope: Option<std::sync::Arc<dyn crate::tool::TurnScope>> =
+        turn_registry.as_ref().map(|registry| {
             std::sync::Arc::new(crate::tool::TurnRegistry(std::sync::Arc::clone(registry)))
                 as std::sync::Arc<dyn crate::tool::TurnScope>
         });
@@ -685,15 +774,15 @@ pub async fn execute_tool_batch(inputs: ExecuteToolBatchInputs<'_>) -> Vec<(Stri
         results.push((
             tool_call_id.clone(),
             finalize_unless_confession(FinalizeUnlessConfessionInputs {
-        tool_call_id,
-        tool_name,
-        args,
-        result,
-        turn_id,
-        step,
-        cancel,
-        hooks,
-    })
+                tool_call_id,
+                tool_name,
+                args,
+                result,
+                turn_id,
+                step,
+                cancel,
+                hooks,
+            })
             .await,
         ));
     }
@@ -723,7 +812,16 @@ struct FinalizeUnlessConfessionInputs<'a> {
 /// ends. Every result-collection path of [`execute_tool_batch`] goes through
 /// this function, so no path can bypass the bypass.
 async fn finalize_unless_confession(inputs: FinalizeUnlessConfessionInputs<'_>) -> ToolResult {
-    let FinalizeUnlessConfessionInputs { tool_call_id, tool_name, args, result, turn_id, step, cancel, hooks } = inputs;
+    let FinalizeUnlessConfessionInputs {
+        tool_call_id,
+        tool_name,
+        args,
+        result,
+        turn_id,
+        step,
+        cancel,
+        hooks,
+    } = inputs;
     if result.note.as_deref() == Some(CANCELLED_BY_USER_STOP_NOTE) {
         return result;
     }
@@ -757,7 +855,16 @@ struct FinalizeResultInputs<'a> {
 /// If the hook returns an error, the result is replaced with an error result.
 /// If the hook returns `stop_turn: true`, the result's `stop_turn` flag is set.
 async fn finalize_result(inputs: FinalizeResultInputs<'_>) -> ToolResult {
-    let FinalizeResultInputs { tool_call_id, tool_name, args, mut result, turn_id, step, cancel, hooks } = inputs;
+    let FinalizeResultInputs {
+        tool_call_id,
+        tool_name,
+        args,
+        mut result,
+        turn_id,
+        step,
+        cancel,
+        hooks,
+    } = inputs;
     let finalize_ctx = FinalizeToolContext {
         turn_id: turn_id.to_string(),
         step,
@@ -847,7 +954,19 @@ pub struct RunToolBatchInputs<'a> {
 ///
 /// Returns `(tool_call_id, ToolResult)` pairs.
 pub async fn run_tool_batch(inputs: RunToolBatchInputs<'_>) -> Vec<(String, ToolResult)> {
-    let RunToolBatchInputs { tool_calls, tools, validators, turn_id, step, cancel, live_callback, hooks, mut dispatch, wait_registry, turn_registry } = inputs;
+    let RunToolBatchInputs {
+        tool_calls,
+        tools,
+        validators,
+        turn_id,
+        step,
+        cancel,
+        live_callback,
+        hooks,
+        mut dispatch,
+        wait_registry,
+        turn_registry,
+    } = inputs;
     // Preflight all tool calls
     let mut ready: Vec<PreparedToolCall> = Vec::new();
     let mut blocked: Vec<BlockedToolCall> = Vec::new();
@@ -874,11 +993,97 @@ pub async fn run_tool_batch(inputs: RunToolBatchInputs<'_>) -> Vec<(String, Tool
                 );
                 synthetic.push(s);
             }
+            // An expanded call flows the same prepare path as an explicit
+            // `CallDynamicTool` call: prepare's step 2b expands it to the
+            // target MCP tool (validating args against the target's schema)
+            // before authorization. The dispatch notification keeps the
+            // ORIGINAL misdirected name — the UI attributes the call to what
+            // the model asked for — while the settled result carries the
+            // engine's one account of where it actually ran.
+            PreflightResult::ExpandedAsDynamic(v) => {
+                let call_args = v.args.clone();
+                match prepare_tool_call_with_turn(
+                    v,
+                    turn_id,
+                    step,
+                    cancel,
+                    hooks,
+                    tools,
+                    turn_registry.clone(),
+                )
+                .await
+                {
+                    Ok(PrepareResult::Ready(mut p)) => {
+                        notify_dispatched(
+                            &mut dispatch,
+                            &DispatchedToolCall {
+                                tool_call_id: &p.tool_call_id,
+                                tool_name,
+                                args: &call_args,
+                            },
+                        );
+                        p.tool_name = tool_name.to_string();
+                        ready.push(p);
+                    }
+                    Ok(PrepareResult::Blocked(mut b)) => {
+                        notify_dispatched(
+                            &mut dispatch,
+                            &DispatchedToolCall {
+                                tool_call_id: &b.tool_call_id,
+                                tool_name,
+                                args: &call_args,
+                            },
+                        );
+                        b.tool_name = tool_name.to_string();
+                        blocked.push(b);
+                    }
+                    Ok(PrepareResult::Synthetic(mut s)) => {
+                        notify_dispatched(
+                            &mut dispatch,
+                            &DispatchedToolCall {
+                                tool_call_id: &s.tool_call_id,
+                                tool_name,
+                                args: &call_args,
+                            },
+                        );
+                        s.tool_name = tool_name.to_string();
+                        synthetic.push(s);
+                    }
+                    Err(e) => {
+                        // Hook error → synthetic error result
+                        let s = SyntheticToolCall {
+                            tool_call_id: tool_call_id.clone(),
+                            tool_name: tool_name.clone(),
+                            args: call_args,
+                            result: ToolResult::error(format!("Tool {} failed: {}", tool_name, e)),
+                        };
+                        notify_dispatched(
+                            &mut dispatch,
+                            &DispatchedToolCall {
+                                tool_call_id: &s.tool_call_id,
+                                tool_name: &s.tool_name,
+                                args: &s.args,
+                            },
+                        );
+                        synthetic.push(s);
+                    }
+                }
+            }
             PreflightResult::Valid(v) => {
                 // Keep a copy for the prepare-error path below — the
                 // prepare hook consumes the validated call.
                 let call_args = v.args.clone();
-                match prepare_tool_call_with_turn(v, turn_id, step, cancel, hooks, tools, turn_registry.clone()).await {
+                match prepare_tool_call_with_turn(
+                    v,
+                    turn_id,
+                    step,
+                    cancel,
+                    hooks,
+                    tools,
+                    turn_registry.clone(),
+                )
+                .await
+                {
                     Ok(PrepareResult::Ready(p)) => {
                         notify_dispatched(
                             &mut dispatch,
@@ -1117,18 +1322,22 @@ mod tests {
         let mut tools = ToolManager::new();
         tools.register_builtin(Arc::new(HangingTool::new("HangForFinalizeBypass", entered)));
         run_tool_batch(RunToolBatchInputs {
-        tool_calls: &[( "HangForFinalizeBypass".to_string(), "{}".to_string(), tool_call_id.to_string(), )],
-        tools: &tools,
-        validators: &mut ValidatorCache::new(),
-        turn_id: "test-turn",
-        step: 1,
-        cancel: &cancel,
-        live_callback: None,
-        hooks,
-        dispatch: None,
-        wait_registry: None,
-        turn_registry: None,
-    })
+            tool_calls: &[(
+                "HangForFinalizeBypass".to_string(),
+                "{}".to_string(),
+                tool_call_id.to_string(),
+            )],
+            tools: &tools,
+            validators: &mut ValidatorCache::new(),
+            turn_id: "test-turn",
+            step: 1,
+            cancel: &cancel,
+            live_callback: None,
+            hooks,
+            dispatch: None,
+            wait_registry: None,
+            turn_registry: None,
+        })
         .await
     }
 
@@ -1182,7 +1391,7 @@ mod tests {
             &tools,
             &mut ValidatorCache::new(),
         ) {
-            PreflightResult::Valid(v) => v,
+            PreflightResult::Valid(v) | PreflightResult::ExpandedAsDynamic(v) => v,
             PreflightResult::Rejected(r) => {
                 panic!("the fixture tool must pass preflight: {}", r.error)
             }
@@ -1258,28 +1467,32 @@ mod tests {
             let cancel = cancel.clone();
             async move {
                 run_tool_batch(RunToolBatchInputs {
-        // A non-conflicting success leg — the second task that makes the
-        // batch take the concurrent path (the only one with the mid-flight
-        // race).
-        tool_calls: &[
-            ("HangMidflight".to_string(), "{}".to_string(), "call-hang".to_string()),
-            (
-                "HangMidflight".to_string(),
-                "{\"leg\":\"second\"}".to_string(),
-                "call-sibling".to_string(),
-            ),
-        ],
-        tools: &tools,
-        validators: &mut ValidatorCache::new(),
-        turn_id: "test-turn",
-        step: 1,
-        cancel: &cancel,
-        live_callback: None,
-        hooks: &hooks,
-        dispatch: None,
-        wait_registry: None,
-        turn_registry: None,
-    })
+                    // A non-conflicting success leg — the second task that makes the
+                    // batch take the concurrent path (the only one with the mid-flight
+                    // race).
+                    tool_calls: &[
+                        (
+                            "HangMidflight".to_string(),
+                            "{}".to_string(),
+                            "call-hang".to_string(),
+                        ),
+                        (
+                            "HangMidflight".to_string(),
+                            "{\"leg\":\"second\"}".to_string(),
+                            "call-sibling".to_string(),
+                        ),
+                    ],
+                    tools: &tools,
+                    validators: &mut ValidatorCache::new(),
+                    turn_id: "test-turn",
+                    step: 1,
+                    cancel: &cancel,
+                    live_callback: None,
+                    hooks: &hooks,
+                    dispatch: None,
+                    wait_registry: None,
+                    turn_registry: None,
+                })
                 .await
             }
         });
@@ -1333,18 +1546,22 @@ mod tests {
 
         // When: the batch settles
         let results = run_tool_batch(RunToolBatchInputs {
-        tool_calls: &[( "NoSuchTool".to_string(), "{}".to_string(), "call-missing".to_string(), )],
-        tools: &tools,
-        validators: &mut ValidatorCache::new(),
-        turn_id: "test-turn",
-        step: 1,
-        cancel: &cancel,
-        live_callback: None,
-        hooks: &hooks,
-        dispatch: None,
-        wait_registry: None,
-        turn_registry: None,
-    })
+            tool_calls: &[(
+                "NoSuchTool".to_string(),
+                "{}".to_string(),
+                "call-missing".to_string(),
+            )],
+            tools: &tools,
+            validators: &mut ValidatorCache::new(),
+            turn_id: "test-turn",
+            step: 1,
+            cancel: &cancel,
+            live_callback: None,
+            hooks: &hooks,
+            dispatch: None,
+            wait_registry: None,
+            turn_registry: None,
+        })
         .await;
 
         // Then: the bypass is scoped to confessions — an ordinary result still

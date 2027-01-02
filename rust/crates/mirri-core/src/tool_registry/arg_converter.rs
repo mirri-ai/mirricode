@@ -1,8 +1,9 @@
 //! Pre-validation argument conversion.
 //!
 //! Two converters (matching TypeScript):
-//! 1. `parameter_alias_convert` — remaps LLM-hallucinated parameter names
-//!    to canonical schema names (e.g. `offset` → `line_offset`)
+//! 1. `parameter_alias_convert` — remaps alias keys to a tool schema's
+//!    canonical names when the schema does not define the alias (e.g. Grep may
+//!    map `offset` → `line_offset`; Read's schema defines `offset` itself).
 //! 2. `numeric_string_convert` — coerces numeric strings to numbers where
 //!    the schema declares `type: "number"`
 //!
@@ -19,9 +20,7 @@ use serde_json::Value;
 /// in sequence.
 pub fn convert_tool_args(tool_name: &str, schema: &Value, args: &mut Value) {
     if tool_name == "Read" {
-        hoist_read_args_to_reads(args, schema);
-    } else if tool_name == "Edit" {
-        hoist_edit_args_to_changes(args, schema);
+        hoist_read_legacy_args(args, schema);
     } else if tool_name == "Write" {
         hoist_write_args(args, schema);
     }
@@ -36,93 +35,53 @@ fn schema_has_property(schema: &Value, name: &str) -> bool {
         .is_some_and(|p| p.contains_key(name))
 }
 
-/// Legacy `path` / `files` → canonical `reads[]` before schema validation.
-fn hoist_read_args_to_reads(args: &mut Value, schema: &Value) {
-    if !schema_has_property(schema, "reads") {
+/// Legacy `reads[]`, `line_offset`, `from_line`, etc. → canonical `path`/`offset`/`limit`.
+fn hoist_read_legacy_args(args: &mut Value, schema: &Value) {
+    if !schema_has_property(schema, "path") {
         return;
     }
     let Some(obj) = args.as_object_mut() else {
         return;
     };
-    if obj.contains_key("reads") {
+    if obj.contains_key("path") {
+        obj.remove("reads");
+        obj.remove("files");
+        let offset = obj
+            .remove("from_line")
+            .or_else(|| obj.remove("line_offset"));
+        if let Some(v) = offset {
+            obj.entry("offset".to_string()).or_insert(v);
+        }
+        let limit = obj.remove("max_lines").or_else(|| obj.remove("n_lines"));
+        if let Some(v) = limit {
+            obj.entry("limit".to_string()).or_insert(v);
+        }
         return;
     }
-    if let Some(files) = obj.remove("files") {
-        obj.insert("reads".to_string(), files);
+    if let Some(reads) = obj.remove("reads") {
+        if reads.as_array().is_some_and(|a| a.len() > 1) {
+            obj.insert("reads".to_string(), reads);
+            return;
+        }
+        if let Some(entry) = reads.as_array().and_then(|a| a.first()) {
+            if let Some(path) = entry.get("path").cloned() {
+                obj.insert("path".to_string(), path);
+            }
+            if let Some(v) = entry.get("from_line").or_else(|| entry.get("line_offset")) {
+                obj.insert("offset".to_string(), v.clone());
+            }
+            if let Some(v) = entry.get("max_lines").or_else(|| entry.get("n_lines")) {
+                obj.insert("limit".to_string(), v.clone());
+            }
+        }
         return;
     }
-    let Some(path) = obj.remove("path") else {
-        return;
-    };
-    let from_line = obj
-        .remove("from_line")
-        .or_else(|| obj.remove("line_offset"))
-        .or_else(|| obj.remove("offset"));
-    let max_lines = obj
-        .remove("max_lines")
-        .or_else(|| obj.remove("n_lines"));
-    let mut entry = serde_json::json!({ "path": path });
-    if let Some(v) = from_line {
-        entry["from_line"] = v;
+    if let Some(files) = obj.remove("files")
+        && let Some(entry) = files.as_array().and_then(|a| a.first())
+        && let Some(path) = entry.get("path").cloned()
+    {
+        obj.insert("path".to_string(), path);
     }
-    if let Some(v) = max_lines {
-        entry["max_lines"] = v;
-    }
-    obj.insert("reads".to_string(), serde_json::json!([entry]));
-}
-
-/// Legacy single-hunk / `edits` → canonical `changes[]`; `expected_revision` → `revision`.
-fn hoist_edit_args_to_changes(args: &mut Value, schema: &Value) {
-    if !schema_has_property(schema, "changes") {
-        return;
-    }
-    let Some(obj) = args.as_object_mut() else {
-        return;
-    };
-    if let Some(rev) = obj.remove("expected_revision") {
-        obj.entry("revision".to_string()).or_insert(rev);
-    }
-    if obj.contains_key("changes") {
-        return;
-    }
-    if let Some(edits) = obj.remove("edits") {
-        obj.insert("changes".to_string(), remap_edits_to_changes(edits));
-        return;
-    }
-    let has_old = obj.contains_key("old_string");
-    let has_new = obj.contains_key("new_string");
-    if has_old ^ has_new {
-        return;
-    }
-    let (Some(old), Some(new)) = (obj.remove("old_string"), obj.remove("new_string")) else {
-        return;
-    };
-    let replace_all = obj.remove("replace_all").unwrap_or(Value::Bool(false));
-    obj.insert(
-        "changes".to_string(),
-        serde_json::json!([{
-            "old": old,
-            "new": new,
-            "all": replace_all
-        }]),
-    );
-}
-
-fn remap_edits_to_changes(edits: Value) -> Value {
-    let Some(arr) = edits.as_array() else {
-        return edits;
-    };
-    Value::Array(
-        arr.iter()
-            .map(|item| {
-                serde_json::json!({
-                    "old": item.get("old_string").or_else(|| item.get("old")),
-                    "new": item.get("new_string").or_else(|| item.get("new")),
-                    "all": item.get("replace_all").or_else(|| item.get("all")).unwrap_or(&Value::Bool(false))
-                })
-            })
-            .collect(),
-    )
 }
 
 /// Legacy `expected_revision` → canonical `revision` for Write.
@@ -300,60 +259,64 @@ mod tests {
     }
 
     #[test]
-    fn should_hoist_legacy_read_path_to_reads_when_converting_tool_args() {
+    fn should_leave_multi_entry_reads_for_schema_rejection_when_converting_tool_args() {
         let schema = serde_json::json!({
             "type": "object",
             "properties": {
-                "reads": { "type": "array" }
+                "path": { "type": "string" }
             },
-            "required": ["reads"]
+            "required": ["path"],
+            "additionalProperties": false
         });
-        let mut args = serde_json::json!({ "path": "src/a.ts", "line_offset": 5 });
+        let mut args = serde_json::json!({
+            "reads": [
+                { "path": "a.rs" },
+                { "path": "b.rs" }
+            ]
+        });
         convert_tool_args("Read", &schema, &mut args);
-        assert_eq!(args["reads"][0]["path"], "src/a.ts");
-        assert_eq!(args["reads"][0]["from_line"], 5);
         assert!(args.get("path").is_none());
+        assert_eq!(args["reads"].as_array().unwrap().len(), 2);
     }
 
     #[test]
-    fn should_hoist_legacy_edit_hunk_to_changes_when_converting_tool_args() {
+    fn should_hoist_legacy_reads_array_to_path_offset_limit_when_converting_tool_args() {
         let schema = serde_json::json!({
             "type": "object",
             "properties": {
                 "path": { "type": "string" },
-                "changes": { "type": "array" }
+                "offset": { "type": "integer" },
+                "limit": { "type": "integer" }
             },
-            "required": ["path", "changes"]
+            "required": ["path"]
         });
         let mut args = serde_json::json!({
-            "path": "a.ts",
-            "old_string": "x",
-            "new_string": "y",
-            "replace_all": true
+            "reads": [{ "path": "a.rs", "from_line": 5, "max_lines": 20 }]
         });
-        convert_tool_args("Edit", &schema, &mut args);
-        assert_eq!(args["changes"][0]["old"], "x");
-        assert_eq!(args["changes"][0]["new"], "y");
-        assert_eq!(args["changes"][0]["all"], true);
+        convert_tool_args("Read", &schema, &mut args);
+        assert_eq!(args["path"], "a.rs");
+        assert_eq!(args["offset"], 5);
+        assert_eq!(args["limit"], 20);
+        assert!(args.get("reads").is_none());
     }
 
     #[test]
-    fn should_not_drop_old_string_when_new_string_is_missing_during_hoist() {
+    fn should_hoist_legacy_read_line_offset_to_offset_when_converting_tool_args() {
         let schema = serde_json::json!({
             "type": "object",
             "properties": {
                 "path": { "type": "string" },
-                "changes": { "type": "array" }
+                "offset": { "type": "integer" },
+                "limit": { "type": "integer" }
             },
-            "required": ["path", "changes"]
+            "required": ["path"]
         });
-        let mut args = serde_json::json!({
-            "path": "a.ts",
-            "old_string": "x"
-        });
-        convert_tool_args("Edit", &schema, &mut args);
-        assert_eq!(args["old_string"], "x");
-        assert!(args.get("changes").is_none());
+        let mut args = serde_json::json!({ "path": "src/a.ts", "line_offset": 5, "n_lines": 100 });
+        convert_tool_args("Read", &schema, &mut args);
+        assert_eq!(args["path"], "src/a.ts");
+        assert_eq!(args["offset"], 5);
+        assert_eq!(args["limit"], 100);
+        assert!(args.get("line_offset").is_none());
     }
 
     #[test]

@@ -444,7 +444,6 @@ mod tests {
         .unwrap();
     }
 
-
     /// One-shot local HTTP server answering `GET /api/v1/healthz` with
     /// `body`, mirroring the server's ApiResponse envelope
     /// (`rust/crates/mirri-server/src/http.rs` healthz writes

@@ -559,7 +559,9 @@ enum Outbound {
 /// the wire. Used by the outbound frame cap to bound what one queued frame
 /// can pin in server memory.
 fn frame_len(value: &Value) -> usize {
-    serde_json::to_string(value).map(|text| text.len()).unwrap_or(usize::MAX)
+    serde_json::to_string(value)
+        .map(|text| text.len())
+        .unwrap_or(usize::MAX)
 }
 
 /// Cursor position a client submits with `session.subscribe` (design §9).
@@ -1368,10 +1370,8 @@ impl RpcConnection {
         struct SubscribeSkillCatalogAck {
             ok: bool,
         }
-        let ack =
-            serde_json::to_value(SubscribeSkillCatalogAck { ok: true }).unwrap_or_else(|_| {
-                serde_json::json!({ "ok": true })
-            });
+        let ack = serde_json::to_value(SubscribeSkillCatalogAck { ok: true })
+            .unwrap_or_else(|_| serde_json::json!({ "ok": true }));
         let ack_frame = JsonRpcFrame::Response(JsonRpcResponse::ok(id, ack)).to_value();
         if !self.enqueue_frame(ack_frame).await {
             return;
@@ -1388,9 +1388,8 @@ impl RpcConnection {
             loop {
                 match live_rx.recv().await {
                     Ok(notification) => {
-                        let frame = Outbound::Frame(
-                            JsonRpcFrame::Notification(notification).to_value(),
-                        );
+                        let frame =
+                            Outbound::Frame(JsonRpcFrame::Notification(notification).to_value());
                         if outbox.send(frame).await.is_err() {
                             break; // the connection's writer is gone
                         }
@@ -2620,7 +2619,10 @@ mod tests {
             !mirri_core::reverse_rpc::is_channel_error(&error),
             "a not-negotiated refusal is a business error, not a channel error: {error}"
         );
-        assert!(error.contains("was not negotiated"), "unexpected error: {error}");
+        assert!(
+            error.contains("was not negotiated"),
+            "unexpected error: {error}"
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -3860,7 +3862,8 @@ mod tests {
     /// teardown `run_connection` performs), when the engine announces a
     /// created session, then nothing is relayed onto the still-open outbox.
     #[tokio::test]
-    async fn should_forward_nothing_after_the_connection_teardown_aborts_the_server_event_forwarder() {
+    async fn should_forward_nothing_after_the_connection_teardown_aborts_the_server_event_forwarder()
+     {
         // Given a connection with a live outbox and its forwarder aborted
         let (outbox_tx, mut outbox_rx) = mpsc::channel::<Outbound>(16);
         let (server_tx, _keep_open) = broadcast::channel::<JsonRpcNotification>(16);

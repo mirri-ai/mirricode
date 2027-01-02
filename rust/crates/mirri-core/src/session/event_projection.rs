@@ -190,10 +190,7 @@ impl ServerEvent {
 /// merged flat into `params` exactly like the session projection.
 pub fn project_server_event(event: &ServerEvent) -> ProjectedNotification {
     let (method, payload) = match event {
-        ServerEvent::SessionCreated { session } => (
-            event.method(),
-            json!({ "session": session }),
-        ),
+        ServerEvent::SessionCreated { session } => (event.method(), json!({ "session": session })),
         ServerEvent::WorkspaceCreated { workspace }
         | ServerEvent::WorkspaceUpdated { workspace } => (
             event.method(),
@@ -203,10 +200,9 @@ pub fn project_server_event(event: &ServerEvent) -> ProjectedNotification {
             event.method(),
             json!({ "workspaceId": workspace_id, "root": root }),
         ),
-        ServerEvent::CronWorkspaceChanged { workspace_id } => (
-            event.method(),
-            json!({ "workspaceId": workspace_id }),
-        ),
+        ServerEvent::CronWorkspaceChanged { workspace_id } => {
+            (event.method(), json!({ "workspaceId": workspace_id }))
+        }
     };
     let mut params = serde_json::Map::new();
     params.insert("sessionId".to_string(), json!(""));

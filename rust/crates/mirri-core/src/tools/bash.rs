@@ -103,7 +103,6 @@ pub struct BashTool {
     fence: Option<CommandFenceInputs>,
 }
 
-
 impl BashTool {
     /// Create the tool bound to the session-scoped task manager.
     /// `process` is the injected process provider (the engine default is the
@@ -191,10 +190,9 @@ impl BashTool {
                     crate::shell_command::append_fenced_failure_marker(&mut result);
                 }
                 if auto_bypassed {
-                    let suffix =
-                        crate::turn_flow::command_fence_telemetry::auto_bypass_note_suffix(
-                            crate::turn_flow::command_fence_telemetry::command_hash(&command),
-                        );
+                    let suffix = crate::turn_flow::command_fence_telemetry::auto_bypass_note_suffix(
+                        crate::turn_flow::command_fence_telemetry::command_hash(&command),
+                    );
                     match result.note.as_mut() {
                         Some(note) if !note.is_empty() => {
                             note.push(' ');
@@ -278,11 +276,11 @@ impl Tool for BashTool {
          shell file access is not the supported path:\n\
          - `cat` / `head` / `tail` on a known file -> `Read`\n\
          - `sed -n 'A,Bp'` to view lines A..B of a known file -> `Read` with \
-         'reads': [{ 'path': <file>, 'from_line': A, 'max_lines': B-A+1 }]\n\
+         `path`, `offset`: A, `limit`: B-A+1\n\
          - `grep` / `rg` to search file contents -> `Grep` (add context lines \
          with -A/-B/-C there instead of piping)\n\
          - `find` / recursive `ls` to locate files by name pattern -> `Glob`\n\
-         - `sed -i` / `awk -i inplace` to change a file -> `Edit`\n\
+         - `sed -i` / `awk -i inplace` to change a file -> `StrReplace`\n\
          - `echo > file` / `cat <<EOF` to create a file -> `Write`\n\
          - `echo` / `printf` to talk to the user -> reply in text\n\
          \n\
@@ -432,18 +430,18 @@ impl Tool for BashTool {
             let fence = self.command_fence();
             let execute = move |_ctx| {
                 Box::pin(start_background_command(StartBackgroundCommandInputs {
-        process,
-        command,
-        cwd,
-        timeout_secs: foreground_timeout_secs,
-        lifetime_exempt: lifetime_exempt.unwrap_or(false),
-        description,
-        tasks,
-        session_id,
-        dispatcher: agent_id,
-        env_allowlist,
-        fence,
-    })) as ToolFuture
+                    process,
+                    command,
+                    cwd,
+                    timeout_secs: foreground_timeout_secs,
+                    lifetime_exempt: lifetime_exempt.unwrap_or(false),
+                    description,
+                    tasks,
+                    session_id,
+                    dispatcher: agent_id,
+                    env_allowlist,
+                    fence,
+                })) as ToolFuture
             };
             return Ok(ToolExecution::Runnable {
                 plan,
@@ -461,21 +459,21 @@ impl Tool for BashTool {
             // B7 D-3: the foreground run is a registered (detachable)
             // foreground task addressed by the model-side tool call id.
             Box::pin(run_foreground_tracked(RunForegroundTrackedInputs {
-        process,
-        command,
-        cwd,
-        foreground_timeout_secs,
-        background_rearm_secs,
-        lifetime_exempt: lifetime_exempt.unwrap_or(false),
-        cancel: ctx.cancel,
-        progress: ctx.progress.clone(),
-        tasks,
-        session_id,
-        agent_id,
-        tool_call_id: ctx.tool_call_id,
-        env_allowlist,
-        fence,
-    })) as ToolFuture
+                process,
+                command,
+                cwd,
+                foreground_timeout_secs,
+                background_rearm_secs,
+                lifetime_exempt: lifetime_exempt.unwrap_or(false),
+                cancel: ctx.cancel,
+                progress: ctx.progress.clone(),
+                tasks,
+                session_id,
+                agent_id,
+                tool_call_id: ctx.tool_call_id,
+                env_allowlist,
+                fence,
+            })) as ToolFuture
         };
         Ok(ToolExecution::Runnable {
             plan,
@@ -730,22 +728,33 @@ struct RunShellCommandInputs<'a> {
 // The eight parameters preserve the Bash call sites' shapes (the skeleton is
 // extracted verbatim from `run_shell_command`, ADR-WO3-3, and the output
 // sink joined per BH4) — the same allowance the tracked runners carry.
-async fn run_shell_command(inputs: RunShellCommandInputs<'_>) -> anyhow::Result<(i32, String, String, ExternalEndState)> {
-    let RunShellCommandInputs { process, command, opts, timeout, cancel, progress, fingerprint_sink, output_sink } = inputs;
-    #[cfg(unix)]
-    {
-        let (shell, shell_flag) = ("sh", "-c");
-        run_external_command(RunExternalCommandInputs {
+async fn run_shell_command(
+    inputs: RunShellCommandInputs<'_>,
+) -> anyhow::Result<(i32, String, String, ExternalEndState)> {
+    let RunShellCommandInputs {
         process,
-        program: shell,
-        argv: &[shell_flag, command],
+        command,
         opts,
         timeout,
         cancel,
         progress,
         fingerprint_sink,
         output_sink,
-    })
+    } = inputs;
+    #[cfg(unix)]
+    {
+        let (shell, shell_flag) = ("sh", "-c");
+        run_external_command(RunExternalCommandInputs {
+            process,
+            program: shell,
+            argv: &[shell_flag, command],
+            opts,
+            timeout,
+            cancel,
+            progress,
+            fingerprint_sink,
+            output_sink,
+        })
         .await
     }
     #[cfg(windows)]
@@ -753,16 +762,16 @@ async fn run_shell_command(inputs: RunShellCommandInputs<'_>) -> anyhow::Result<
         let bash = mirri_os::shell::git_bash_for_bash_tool()
             .map_err(|e| anyhow::anyhow!("Bash tool: {e}"))?;
         run_external_command(RunExternalCommandInputs {
-        process,
-        program: bash.as_str(),
-        argv: &["-c", command],
-        opts,
-        timeout,
-        cancel,
-        progress,
-        fingerprint_sink,
-        output_sink,
-    })
+            process,
+            program: bash.as_str(),
+            argv: &["-c", command],
+            opts,
+            timeout,
+            cancel,
+            progress,
+            fingerprint_sink,
+            output_sink,
+        })
         .await
     }
 }
@@ -799,8 +808,20 @@ pub(crate) struct RunExternalCommandInputs<'a> {
 // The nine parameters preserve the Bash call sites' shapes (the skeleton is
 // extracted verbatim from `run_shell_command`, ADR-WO3-3, and the output
 // sink joined per BH4) — the same allowance the tracked runners carry.
-pub(crate) async fn run_external_command(inputs: RunExternalCommandInputs<'_>) -> anyhow::Result<(i32, String, String, ExternalEndState)> {
-    let RunExternalCommandInputs { process, program, argv, opts, timeout, cancel, progress, fingerprint_sink, output_sink } = inputs;
+pub(crate) async fn run_external_command(
+    inputs: RunExternalCommandInputs<'_>,
+) -> anyhow::Result<(i32, String, String, ExternalEndState)> {
+    let RunExternalCommandInputs {
+        process,
+        program,
+        argv,
+        opts,
+        timeout,
+        cancel,
+        progress,
+        fingerprint_sink,
+        output_sink,
+    } = inputs;
     let mut child = process.exec(program, argv, opts).await?;
 
     // Attach the process identity fingerprint to the registered task row
@@ -1303,7 +1324,22 @@ struct RunForegroundTrackedInputs {
 // execution context plus the tracking faces) — same allowance the tool
 // batch executor carries for its context fan-in.
 async fn run_foreground_tracked(inputs: RunForegroundTrackedInputs) -> ToolResult {
-    let RunForegroundTrackedInputs { process, command, cwd, foreground_timeout_secs, background_rearm_secs, lifetime_exempt, cancel, progress, tasks, session_id, agent_id, tool_call_id, env_allowlist, fence } = inputs;
+    let RunForegroundTrackedInputs {
+        process,
+        command,
+        cwd,
+        foreground_timeout_secs,
+        background_rearm_secs,
+        lifetime_exempt,
+        cancel,
+        progress,
+        tasks,
+        session_id,
+        agent_id,
+        tool_call_id,
+        env_allowlist,
+        fence,
+    } = inputs;
     let description = default_task_description(&command);
     let reg = tasks.register_foreground(
         TaskKind::Process {
@@ -1389,63 +1425,12 @@ async fn run_foreground_tracked(inputs: RunForegroundTrackedInputs) -> ToolResul
 
     loop {
         tokio::select! {
-            // The foreground timeout elapsed: NOT killed — the run converts to
-            // a background task (ADR-4), handed over like a `task.detach` and
-            // re-armed with the background timeout. The first-wins guard is set
-            // BEFORE `detach_foreground` fires the release, so a concurrent
-            // user detach can't double-hand the child over.
-            _ = &mut timeout_sleep => {
-                if backgrounded
-                    .compare_exchange(
-                        false,
-                        true,
-                        std::sync::atomic::Ordering::SeqCst,
-                        std::sync::atomic::Ordering::SeqCst,
-                    )
-                    .is_err()
-                {
-                    // The `task.detach` release arm already handed the child to
-                    // the background continuation — answer without touching the
-                    // (now continuation-owned) child.
-                    return format_bash_result(-1, "command cancelled".to_string(), None);
-                }
-                tasks.detach_foreground(&task_id);
-                return hand_over_to_background(HandOverToBackgroundInputs {
-        child,
-        chunk_rx,
-        tasks,
-        task_id,
-        description,
-        foreground: merged,
-        rearm: rearmed_deadline(background_rearm_secs),
-        reason: Some("exceeded the foreground limit — automatically moved to background"),
-    })
-                .await;
-            }
-            // The turn was cancelled: kill and settle as Stopped.
-            _ = cancel.cancelled() => {
-                let _ = child.kill().await;
-                stdout_pump.abort();
-                stderr_pump.abort();
-                // The accumulated output rides the task row before the
-                // settle (BH9) — the post-cancel TaskOutput snapshot must
-                // read what the command printed before the cut, the same
-                // append→settle order as the natural-completion arm.
-                tasks.append_output(&task_id, &merged.text);
-                tasks.stop(&task_id);
-                return format_bash_result(-1, "command cancelled".to_string(), None);
-            }
-            // The foreground release fired — `task.detach` (Detached) or an
-            // external terminal settle of the row (Terminal).
-            reason = reg.released() => {
-                if reason == ForegroundReleaseReason::Detached
-                    && tasks.get(&task_id).is_some_and(|task| task.detached)
-                {
-                    // First-wins guard (ADR-4 约束②): the user's `task.detach`
-                    // release races the foreground-timeout conversion — exactly
-                    // one may hand the child over. Guard failure means the
-                    // timeout arm already converted; the child belongs to the
-                    // continuation, so just answer (never kill it here).
+                // The foreground timeout elapsed: NOT killed — the run converts to
+                // a background task (ADR-4), handed over like a `task.detach` and
+                // re-armed with the background timeout. The first-wins guard is set
+                // BEFORE `detach_foreground` fires the release, so a concurrent
+                // user detach can't double-hand the child over.
+                _ = &mut timeout_sleep => {
                     if backgrounded
                         .compare_exchange(
                             false,
@@ -1455,75 +1440,126 @@ async fn run_foreground_tracked(inputs: RunForegroundTrackedInputs) -> ToolResul
                         )
                         .is_err()
                     {
+                        // The `task.detach` release arm already handed the child to
+                        // the background continuation — answer without touching the
+                        // (now continuation-owned) child.
                         return format_bash_result(-1, "command cancelled".to_string(), None);
                     }
+                    tasks.detach_foreground(&task_id);
                     return hand_over_to_background(HandOverToBackgroundInputs {
-        child,
-        chunk_rx,
-        tasks,
-        task_id,
-        description,
-        foreground: merged,
-        rearm: rearmed_deadline(background_rearm_secs),
-        reason: None,
-    })
+            child,
+            chunk_rx,
+            tasks,
+            task_id,
+            description,
+            foreground: merged,
+            rearm: rearmed_deadline(background_rearm_secs),
+            reason: Some("exceeded the foreground limit — automatically moved to background"),
+        })
                     .await;
                 }
-                // A Terminal release while the run is still looping: an
-                // external stop (task.cancel, session close, the timeout
-                // sweeper) already settled the row — kill the child and
-                // answer with the cancelled spelling. The row keeps its
-                // first-terminal status (our stop below is a no-op, kept
-                // as a belt-and-braces settle).
-                let _ = child.kill().await;
-                stdout_pump.abort();
-                stderr_pump.abort();
-                // The accumulated output rides the task row before the
-                // belt-and-braces settle (BH9) — the external stop must not
-                // discard what the command printed before it landed, the
-                // same append→settle order as the natural-completion arm.
-                tasks.append_output(&task_id, &merged.text);
-                tasks.stop(&task_id);
-                return format_bash_result(-1, "command cancelled".to_string(), None);
-            }
-            chunk = chunk_rx.recv() => {
-                let Some(ShellChunk { kind, text }) = chunk else {
-                    // Both pumps hit EOF: the command finished — wait for
-                    // the exit code, append the accumulated output to the
-                    // row, and settle Completed. (Select coin-flip note:
-                    // when EOF and a fired detach release are both ready,
-                    // either arm may win; both converge on a correct
-                    // terminal state — the detach arm hands the
-                    // already-exited child to the continuation, which
-                    // settles with the same exit code.)
-                    let exit_code = child.wait().await.unwrap_or(-1);
-                    // US-OC1: the append must land BEFORE the view is built —
-                    // the handle reports the bytes on disk only when the
-                    // append really retained them.
-                    let outcome = tasks.append_output(&task_id, &merged.text);
-                    tasks.complete(&task_id, exit_code);
-                    let handle = settled_handle(&task_id, outcome.as_ref());
-                    return format_bash_result(
-                        exit_code,
-                        bounded_view(&merged.into_disclosed_text())
-                            .with_handle(handle.as_deref()),
-                        handle.as_deref(),
-                    );
-                };
-                // `kind` only routes the live progress update; the retained
-                // text is one arrival-ordered stream.
-                if matches!(kind, ToolUpdateKind::Stdout | ToolUpdateKind::Stderr) {
-                    merged.push(&text);
+                // The turn was cancelled: kill and settle as Stopped.
+                _ = cancel.cancelled() => {
+                    let _ = child.kill().await;
+                    stdout_pump.abort();
+                    stderr_pump.abort();
+                    // The accumulated output rides the task row before the
+                    // settle (BH9) — the post-cancel TaskOutput snapshot must
+                    // read what the command printed before the cut, the same
+                    // append→settle order as the natural-completion arm.
+                    tasks.append_output(&task_id, &merged.text);
+                    tasks.stop(&task_id);
+                    return format_bash_result(-1, "command cancelled".to_string(), None);
                 }
-                progress.send(ToolUpdate {
-                    kind,
-                    text: Some(text),
-                    percent: None,
-                    custom_kind: None,
-                    custom_data: None,
-                });
+                // The foreground release fired — `task.detach` (Detached) or an
+                // external terminal settle of the row (Terminal).
+                reason = reg.released() => {
+                    if reason == ForegroundReleaseReason::Detached
+                        && tasks.get(&task_id).is_some_and(|task| task.detached)
+                    {
+                        // First-wins guard (ADR-4 约束②): the user's `task.detach`
+                        // release races the foreground-timeout conversion — exactly
+                        // one may hand the child over. Guard failure means the
+                        // timeout arm already converted; the child belongs to the
+                        // continuation, so just answer (never kill it here).
+                        if backgrounded
+                            .compare_exchange(
+                                false,
+                                true,
+                                std::sync::atomic::Ordering::SeqCst,
+                                std::sync::atomic::Ordering::SeqCst,
+                            )
+                            .is_err()
+                        {
+                            return format_bash_result(-1, "command cancelled".to_string(), None);
+                        }
+                        return hand_over_to_background(HandOverToBackgroundInputs {
+            child,
+            chunk_rx,
+            tasks,
+            task_id,
+            description,
+            foreground: merged,
+            rearm: rearmed_deadline(background_rearm_secs),
+            reason: None,
+        })
+                        .await;
+                    }
+                    // A Terminal release while the run is still looping: an
+                    // external stop (task.cancel, session close, the timeout
+                    // sweeper) already settled the row — kill the child and
+                    // answer with the cancelled spelling. The row keeps its
+                    // first-terminal status (our stop below is a no-op, kept
+                    // as a belt-and-braces settle).
+                    let _ = child.kill().await;
+                    stdout_pump.abort();
+                    stderr_pump.abort();
+                    // The accumulated output rides the task row before the
+                    // belt-and-braces settle (BH9) — the external stop must not
+                    // discard what the command printed before it landed, the
+                    // same append→settle order as the natural-completion arm.
+                    tasks.append_output(&task_id, &merged.text);
+                    tasks.stop(&task_id);
+                    return format_bash_result(-1, "command cancelled".to_string(), None);
+                }
+                chunk = chunk_rx.recv() => {
+                    let Some(ShellChunk { kind, text }) = chunk else {
+                        // Both pumps hit EOF: the command finished — wait for
+                        // the exit code, append the accumulated output to the
+                        // row, and settle Completed. (Select coin-flip note:
+                        // when EOF and a fired detach release are both ready,
+                        // either arm may win; both converge on a correct
+                        // terminal state — the detach arm hands the
+                        // already-exited child to the continuation, which
+                        // settles with the same exit code.)
+                        let exit_code = child.wait().await.unwrap_or(-1);
+                        // US-OC1: the append must land BEFORE the view is built —
+                        // the handle reports the bytes on disk only when the
+                        // append really retained them.
+                        let outcome = tasks.append_output(&task_id, &merged.text);
+                        tasks.complete(&task_id, exit_code);
+                        let handle = settled_handle(&task_id, outcome.as_ref());
+                        return format_bash_result(
+                            exit_code,
+                            bounded_view(&merged.into_disclosed_text())
+                                .with_handle(handle.as_deref()),
+                            handle.as_deref(),
+                        );
+                    };
+                    // `kind` only routes the live progress update; the retained
+                    // text is one arrival-ordered stream.
+                    if matches!(kind, ToolUpdateKind::Stdout | ToolUpdateKind::Stderr) {
+                        merged.push(&text);
+                    }
+                    progress.send(ToolUpdate {
+                        kind,
+                        text: Some(text),
+                        percent: None,
+                        custom_kind: None,
+                        custom_data: None,
+                    });
+                }
             }
-        }
     }
 }
 
@@ -1554,7 +1590,16 @@ struct HandOverToBackgroundInputs<'a> {
 /// for a user-initiated `task.detach`, `Some(..)` for the foreground-timeout
 /// conversion. The caller owns the first-wins guard; exactly one handover.
 async fn hand_over_to_background(inputs: HandOverToBackgroundInputs<'_>) -> ToolResult {
-    let HandOverToBackgroundInputs { mut child, mut chunk_rx, tasks, task_id, description, foreground, rearm, reason } = inputs;
+    let HandOverToBackgroundInputs {
+        mut child,
+        mut chunk_rx,
+        tasks,
+        task_id,
+        description,
+        foreground,
+        rearm,
+        reason,
+    } = inputs;
     // The foreground window's output rides the task row (the panel and
     // TaskOutput read it there), then the still-running child hands over to
     // the background continuation (the `!` runner's finish_detached shape,
@@ -1779,7 +1824,19 @@ pub struct StartBackgroundCommandInputs {
 /// included): at capacity the command does not start and the producer
 /// surfaces the capacity message to the model.
 pub async fn start_background_command(inputs: StartBackgroundCommandInputs) -> ToolResult {
-    let StartBackgroundCommandInputs { process, command, cwd, timeout_secs, lifetime_exempt, description, tasks, session_id, dispatcher, env_allowlist, fence } = inputs;
+    let StartBackgroundCommandInputs {
+        process,
+        command,
+        cwd,
+        timeout_secs,
+        lifetime_exempt,
+        description,
+        tasks,
+        session_id,
+        dispatcher,
+        env_allowlist,
+        fence,
+    } = inputs;
     let command_for_info = command.clone();
     // The manager clone rides the runner closure (the spawn call itself
     // borrows the Arc receiver).
@@ -1796,16 +1853,16 @@ pub async fn start_background_command(inputs: StartBackgroundCommandInputs) -> T
         |cancel, task_id| {
             Box::pin(async move {
                 run_bash_background(RunBashBackgroundInputs {
-        process,
-        command: &command,
-        cwd,
-        timeout_secs,
-        cancel,
-        tasks: &tasks_for_run,
-        task_id: &task_id,
-        env_allowlist: &env_allowlist,
-        fence,
-    })
+                    process,
+                    command: &command,
+                    cwd,
+                    timeout_secs,
+                    cancel,
+                    tasks: &tasks_for_run,
+                    task_id: &task_id,
+                    env_allowlist: &env_allowlist,
+                    fence,
+                })
                 .await
             })
         },
@@ -1883,8 +1940,20 @@ struct RunBashBackgroundInputs<'a> {
 /// start. `task_id` is the pre-registered row id
 /// ([`TaskManager::spawn_background_with_signal`] registers before invoking
 /// this runner).
-async fn run_bash_background(inputs: RunBashBackgroundInputs<'_>) -> anyhow::Result<(i32, String, String)> {
-    let RunBashBackgroundInputs { process, command, cwd, timeout_secs, cancel, tasks, task_id, env_allowlist, fence } = inputs;
+async fn run_bash_background(
+    inputs: RunBashBackgroundInputs<'_>,
+) -> anyhow::Result<(i32, String, String)> {
+    let RunBashBackgroundInputs {
+        process,
+        command,
+        cwd,
+        timeout_secs,
+        cancel,
+        tasks,
+        task_id,
+        env_allowlist,
+        fence,
+    } = inputs;
     let fenced = fence.is_some();
     let (env, env_remove) = noninteractive_env_with(env_allowlist);
     let opts = ExecOptions {
@@ -2007,19 +2076,18 @@ mod tests {
         };
 
         // When a child prints its environment
-        let (_, stdout, _, _) =
-            run_shell_command(RunShellCommandInputs {
-        process: process.as_ref(),
-        command: "env",
-        opts: &opts,
-        timeout: None,
-        cancel: None,
-        progress: None,
-        fingerprint_sink: None,
-        output_sink: None,
-    })
-                .await
-                .unwrap();
+        let (_, stdout, _, _) = run_shell_command(RunShellCommandInputs {
+            process: process.as_ref(),
+            command: "env",
+            opts: &opts,
+            timeout: None,
+            cancel: None,
+            progress: None,
+            fingerprint_sink: None,
+            output_sink: None,
+        })
+        .await
+        .unwrap();
 
         // Then the token is absent while managed variables are present
         assert!(!stdout.contains("FOO_API_TOKEN"), "leaked: {stdout}");
@@ -2361,25 +2429,17 @@ mod tests {
             "the line-range idiom must be named verbatim: {description}"
         );
         assert!(
-            description.contains("'reads':"),
-            "the replacement must teach the reads array: {description}"
+            description.contains("`offset`: A"),
+            "the replacement must name offset: {description}"
         );
         assert!(
-            description.contains("'from_line': A"),
-            "the replacement must name from_line: {description}"
-        );
-        assert!(
-            description.contains("'max_lines': B-A+1"),
-            "the replacement must name max_lines: {description}"
-        );
-        assert!(
-            !description.contains("'line_offset': A, 'n_lines': B-A+1"),
-            "must not teach deprecated top-level names: {description}"
+            description.contains("`limit`: B-A+1"),
+            "the replacement must name limit: {description}"
         );
         // The remaining read/edit/search idioms must each name their tool.
         for needle in [
             "`cat` / `head` / `tail`",
-            "-> `Edit`",
+            "-> `StrReplace`",
             "-> `Write`",
             "-> `Glob`",
             "-> `Grep`",
@@ -2512,21 +2572,21 @@ mod tests {
         // background continuation; the re-armed deadline is far away so
         // the continuation stays looping.
         let result = run_foreground_tracked(RunForegroundTrackedInputs {
-        process: Arc::clone(&process) as Arc<dyn DynOsProcess>,
-        command: "silent build".to_string(),
-        cwd: None,
-        foreground_timeout_secs: Some(1),
-        background_rearm_secs: Some(600),
-        lifetime_exempt: false,
-        cancel: CancelToken::new(),
-        progress: ToolProgressHandle::default(),
-        tasks: Arc::clone(&tasks),
-        session_id: "session-1".to_string(),
-        agent_id: "agent-main".to_string(),
-        tool_call_id: "toolu-bg-hb".to_string(),
-        env_allowlist: Vec::new(),
-        fence: None,
-    })
+            process: Arc::clone(&process) as Arc<dyn DynOsProcess>,
+            command: "silent build".to_string(),
+            cwd: None,
+            foreground_timeout_secs: Some(1),
+            background_rearm_secs: Some(600),
+            lifetime_exempt: false,
+            cancel: CancelToken::new(),
+            progress: ToolProgressHandle::default(),
+            tasks: Arc::clone(&tasks),
+            session_id: "session-1".to_string(),
+            agent_id: "agent-main".to_string(),
+            tool_call_id: "toolu-bg-hb".to_string(),
+            env_allowlist: Vec::new(),
+            fence: None,
+        })
         .await;
         assert!(!result.is_error);
         let text = output_text(&result);
@@ -2647,8 +2707,11 @@ mod tests {
     #[tokio::test]
     async fn should_order_stdout_and_stderr_by_arrival_when_both_streams_write() {
         // Given a command alternating streams with gaps longer than pipe latency
-        let (result, _tasks) =
-            run_script("echo one; sleep 0.3; echo two >&2; sleep 0.3; echo three", Some(30)).await;
+        let (result, _tasks) = run_script(
+            "echo one; sleep 0.3; echo two >&2; sleep 0.3; echo three",
+            Some(30),
+        )
+        .await;
 
         // Then the merged text follows arrival order with no markers
         assert_eq!(output_text(&result), "one\ntwo\nthree\n");
@@ -2688,21 +2751,21 @@ mod tests {
         let (progress, updates) = record_progress();
         let tasks = Arc::new(TaskManager::new());
         let run = tokio::spawn(run_foreground_tracked(RunForegroundTrackedInputs {
-        process: Arc::clone(&process) as Arc<dyn DynOsProcess>,
-        command: "big build".to_string(),
-        cwd: None,
-        foreground_timeout_secs: Some(2),
-        background_rearm_secs: Some(600),
-        lifetime_exempt: false,
-        cancel: CancelToken::new(),
-        progress,
-        tasks: Arc::clone(&tasks),
-        session_id: "session-1".to_string(),
-        agent_id: "agent-main".to_string(),
-        tool_call_id: "toolu-big-bg".to_string(),
-        env_allowlist: Vec::new(),
-        fence: None,
-    }));
+            process: Arc::clone(&process) as Arc<dyn DynOsProcess>,
+            command: "big build".to_string(),
+            cwd: None,
+            foreground_timeout_secs: Some(2),
+            background_rearm_secs: Some(600),
+            lifetime_exempt: false,
+            cancel: CancelToken::new(),
+            progress,
+            tasks: Arc::clone(&tasks),
+            session_id: "session-1".to_string(),
+            agent_id: "agent-main".to_string(),
+            tool_call_id: "toolu-big-bg".to_string(),
+            env_allowlist: Vec::new(),
+            fence: None,
+        }));
 
         // When the test writes 1.5 MB of 'a' plus a marker line — the same
         // byte count the settled-path truncation test pins — then waits
@@ -2740,7 +2803,10 @@ mod tests {
         let result = run.await.unwrap();
         let text = output_text(&result);
 
-        assert!(text.contains("automatically moved to background"), "got: {text}");
+        assert!(
+            text.contains("automatically moved to background"),
+            "got: {text}"
+        );
         assert!(
             text.contains("foreground_output:\n[Output truncated: kept the last"),
             "got head: {}",
@@ -2818,21 +2884,21 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let tasks = Arc::new(TaskManager::new());
         let result = run_foreground_tracked(RunForegroundTrackedInputs {
-        process: local_process(),
-        command: "pwd".to_string(),
-        cwd: Some(tmp.path().to_path_buf()),
-        foreground_timeout_secs: Some(30),
-        background_rearm_secs: Some(600),
-        lifetime_exempt: false,
-        cancel: CancelToken::new(),
-        progress: ToolProgressHandle::default(),
-        tasks: Arc::clone(&tasks),
-        session_id: "session-1".to_string(),
-        agent_id: "agent-main".to_string(),
-        tool_call_id: "toolu-cwd".to_string(),
-        env_allowlist: Vec::new(),
-        fence: None,
-    })
+            process: local_process(),
+            command: "pwd".to_string(),
+            cwd: Some(tmp.path().to_path_buf()),
+            foreground_timeout_secs: Some(30),
+            background_rearm_secs: Some(600),
+            lifetime_exempt: false,
+            cancel: CancelToken::new(),
+            progress: ToolProgressHandle::default(),
+            tasks: Arc::clone(&tasks),
+            session_id: "session-1".to_string(),
+            agent_id: "agent-main".to_string(),
+            tool_call_id: "toolu-cwd".to_string(),
+            env_allowlist: Vec::new(),
+            fence: None,
+        })
         .await;
         assert!(!result.is_error);
         // `pwd` reports the canonical path; on macOS the temp dir may live
@@ -3030,7 +3096,11 @@ mod tests {
         let task = mirri_test_support::wait_for::wait_for_async(
             Duration::from_secs(5),
             Duration::from_millis(10),
-            || tasks.get(&task_id).filter(|task| task.fingerprint.is_some()),
+            || {
+                tasks
+                    .get(&task_id)
+                    .filter(|task| task.fingerprint.is_some())
+            },
         )
         .await
         .expect("background process tasks must carry the identity fingerprint (US14.1)");
@@ -3100,18 +3170,18 @@ mod tests {
         let (process, mut writer) = BlockingProcess::with_stdout();
         let tasks = Arc::new(TaskManager::new());
         let result = start_background_command(StartBackgroundCommandInputs {
-        process: Arc::clone(&process) as Arc<dyn DynOsProcess>,
-        command: "big build".to_string(),
-        cwd: None,
-        timeout_secs: None,
-        lifetime_exempt: false,
-        description: "tail while running".to_string(),
-        tasks: Arc::clone(&tasks),
-        session_id: "session-1".to_string(),
-        dispatcher: "agent-main".to_string(),
-        env_allowlist: Vec::new(),
-        fence: None,
-    })
+            process: Arc::clone(&process) as Arc<dyn DynOsProcess>,
+            command: "big build".to_string(),
+            cwd: None,
+            timeout_secs: None,
+            lifetime_exempt: false,
+            description: "tail while running".to_string(),
+            tasks: Arc::clone(&tasks),
+            session_id: "session-1".to_string(),
+            dispatcher: "agent-main".to_string(),
+            env_allowlist: Vec::new(),
+            fence: None,
+        })
         .await;
 
         assert!(!result.is_error);
@@ -3186,18 +3256,18 @@ mod tests {
         let (process, mut writer) = BlockingProcess::with_stdout();
         let tasks = Arc::new(TaskManager::new());
         let result = start_background_command(StartBackgroundCommandInputs {
-        process: Arc::clone(&process) as Arc<dyn DynOsProcess>,
-        command: "settling build".to_string(),
-        cwd: None,
-        timeout_secs: None,
-        lifetime_exempt: false,
-        description: "settle without duplicates".to_string(),
-        tasks: Arc::clone(&tasks),
-        session_id: "session-1".to_string(),
-        dispatcher: "agent-main".to_string(),
-        env_allowlist: Vec::new(),
-        fence: None,
-    })
+            process: Arc::clone(&process) as Arc<dyn DynOsProcess>,
+            command: "settling build".to_string(),
+            cwd: None,
+            timeout_secs: None,
+            lifetime_exempt: false,
+            description: "settle without duplicates".to_string(),
+            tasks: Arc::clone(&tasks),
+            session_id: "session-1".to_string(),
+            dispatcher: "agent-main".to_string(),
+            env_allowlist: Vec::new(),
+            fence: None,
+        })
         .await;
 
         assert!(!result.is_error);
@@ -3528,21 +3598,21 @@ mod tests {
         let cancel_handle = cancel.clone();
         let tasks = Arc::new(TaskManager::new());
         let run = tokio::spawn(run_foreground_tracked(RunForegroundTrackedInputs {
-        process: local_process(),
-        command: "sleep 30".to_string(),
-        cwd: None,
-        foreground_timeout_secs: Some(60),
-        background_rearm_secs: Some(600),
-        lifetime_exempt: false,
-        cancel,
-        progress: ToolProgressHandle::default(),
-        tasks: Arc::clone(&tasks),
-        session_id: "session-1".to_string(),
-        agent_id: "agent-main".to_string(),
-        tool_call_id: "toolu-1".to_string(),
-        env_allowlist: Vec::new(),
-        fence: None,
-    }));
+            process: local_process(),
+            command: "sleep 30".to_string(),
+            cwd: None,
+            foreground_timeout_secs: Some(60),
+            background_rearm_secs: Some(600),
+            lifetime_exempt: false,
+            cancel,
+            progress: ToolProgressHandle::default(),
+            tasks: Arc::clone(&tasks),
+            session_id: "session-1".to_string(),
+            agent_id: "agent-main".to_string(),
+            tool_call_id: "toolu-1".to_string(),
+            env_allowlist: Vec::new(),
+            fence: None,
+        }));
 
         // Cancel only once the run has provably registered its foreground
         // row — the mid-flight window this test is about — instead of
@@ -3825,21 +3895,21 @@ mod tests {
     ) -> (ToolResult, Arc<TaskManager>) {
         let tasks = Arc::new(TaskManager::new());
         let result = run_foreground_tracked(RunForegroundTrackedInputs {
-        process,
-        command: command.to_string(),
-        cwd: None,
-        foreground_timeout_secs: timeout_secs,
-        background_rearm_secs: timeout_secs.map(|_| 600),
-        lifetime_exempt: false,
-        cancel,
-        progress,
-        tasks: Arc::clone(&tasks),
-        session_id: "session-1".to_string(),
-        agent_id: "agent-main".to_string(),
-        tool_call_id: "toolu-test".to_string(),
-        env_allowlist: Vec::new(),
-        fence: None,
-    })
+            process,
+            command: command.to_string(),
+            cwd: None,
+            foreground_timeout_secs: timeout_secs,
+            background_rearm_secs: timeout_secs.map(|_| 600),
+            lifetime_exempt: false,
+            cancel,
+            progress,
+            tasks: Arc::clone(&tasks),
+            session_id: "session-1".to_string(),
+            agent_id: "agent-main".to_string(),
+            tool_call_id: "toolu-test".to_string(),
+            env_allowlist: Vec::new(),
+            fence: None,
+        })
         .await;
         (result, tasks)
     }
@@ -3987,21 +4057,21 @@ mod tests {
         let tasks = Arc::new(TaskManager::new());
         let (progress, updates) = record_progress();
         let run = tokio::spawn(run_foreground_tracked(RunForegroundTrackedInputs {
-        process: Arc::clone(&process) as Arc<dyn DynOsProcess>,
-        command: "sleep 5".to_string(),
-        cwd: None,
-        foreground_timeout_secs: Some(60),
-        background_rearm_secs: Some(600),
-        lifetime_exempt: false,
-        cancel: CancelToken::new(),
-        progress,
-        tasks: Arc::clone(&tasks),
-        session_id: "session-1".to_string(),
-        agent_id: "agent-main".to_string(),
-        tool_call_id: "toolu-1".to_string(),
-        env_allowlist: Vec::new(),
-        fence: None,
-    }));
+            process: Arc::clone(&process) as Arc<dyn DynOsProcess>,
+            command: "sleep 5".to_string(),
+            cwd: None,
+            foreground_timeout_secs: Some(60),
+            background_rearm_secs: Some(600),
+            lifetime_exempt: false,
+            cancel: CancelToken::new(),
+            progress,
+            tasks: Arc::clone(&tasks),
+            session_id: "session-1".to_string(),
+            agent_id: "agent-main".to_string(),
+            tool_call_id: "toolu-1".to_string(),
+            env_allowlist: Vec::new(),
+            fence: None,
+        }));
 
         // Poll until the manager holds the running foreground task.
         let task_id = mirri_test_support::wait_for::wait_for_async(
@@ -4035,7 +4105,10 @@ mod tests {
             },
         )
         .await;
-        assert!(saw_partial.is_ok(), "the progress stream carries the partial chunk");
+        assert!(
+            saw_partial.is_ok(),
+            "the progress stream carries the partial chunk"
+        );
         tasks
             .detach_foreground_by_tool_call("toolu-1")
             .expect("the tool call id addresses the foreground task");
@@ -4090,21 +4163,21 @@ mod tests {
         let cancel = CancelToken::new();
         let cancel_handle = cancel.clone();
         let run = tokio::spawn(run_foreground_tracked(RunForegroundTrackedInputs {
-        process: Arc::clone(&process) as Arc<dyn DynOsProcess>,
-        command: "sleep 30".to_string(),
-        cwd: None,
-        foreground_timeout_secs: Some(60),
-        background_rearm_secs: Some(600),
-        lifetime_exempt: false,
-        cancel,
-        progress: ToolProgressHandle::default(),
-        tasks: Arc::clone(&tasks),
-        session_id: "session-1".to_string(),
-        agent_id: "agent-main".to_string(),
-        tool_call_id: "toolu-1".to_string(),
-        env_allowlist: Vec::new(),
-        fence: None,
-    }));
+            process: Arc::clone(&process) as Arc<dyn DynOsProcess>,
+            command: "sleep 30".to_string(),
+            cwd: None,
+            foreground_timeout_secs: Some(60),
+            background_rearm_secs: Some(600),
+            lifetime_exempt: false,
+            cancel,
+            progress: ToolProgressHandle::default(),
+            tasks: Arc::clone(&tasks),
+            session_id: "session-1".to_string(),
+            agent_id: "agent-main".to_string(),
+            tool_call_id: "toolu-1".to_string(),
+            env_allowlist: Vec::new(),
+            fence: None,
+        }));
 
         let task_id = mirri_test_support::wait_for::wait_for_async(
             Duration::from_secs(5),
@@ -4144,21 +4217,21 @@ mod tests {
         let (process, writer) = BlockingProcess::with_stdout();
         let tasks = Arc::new(TaskManager::new());
         let run = tokio::spawn(run_foreground_tracked(RunForegroundTrackedInputs {
-        process: Arc::clone(&process) as Arc<dyn DynOsProcess>,
-        command: "sleep 30".to_string(),
-        cwd: None,
-        foreground_timeout_secs: Some(60),
-        background_rearm_secs: Some(600),
-        lifetime_exempt: false,
-        cancel: CancelToken::new(),
-        progress: ToolProgressHandle::default(),
-        tasks: Arc::clone(&tasks),
-        session_id: "session-1".to_string(),
-        agent_id: "agent-main".to_string(),
-        tool_call_id: "toolu-1".to_string(),
-        env_allowlist: Vec::new(),
-        fence: None,
-    }));
+            process: Arc::clone(&process) as Arc<dyn DynOsProcess>,
+            command: "sleep 30".to_string(),
+            cwd: None,
+            foreground_timeout_secs: Some(60),
+            background_rearm_secs: Some(600),
+            lifetime_exempt: false,
+            cancel: CancelToken::new(),
+            progress: ToolProgressHandle::default(),
+            tasks: Arc::clone(&tasks),
+            session_id: "session-1".to_string(),
+            agent_id: "agent-main".to_string(),
+            tool_call_id: "toolu-1".to_string(),
+            env_allowlist: Vec::new(),
+            fence: None,
+        }));
 
         let task_id = mirri_test_support::wait_for::wait_for_async(
             Duration::from_secs(5),
@@ -4207,21 +4280,21 @@ mod tests {
         let cancel_handle = cancel.clone();
         let (progress, updates) = record_progress();
         let run = tokio::spawn(run_foreground_tracked(RunForegroundTrackedInputs {
-        process: Arc::clone(&process) as Arc<dyn DynOsProcess>,
-        command: "sleep 30".to_string(),
-        cwd: None,
-        foreground_timeout_secs: Some(60),
-        background_rearm_secs: Some(600),
-        lifetime_exempt: false,
-        cancel,
-        progress,
-        tasks: Arc::clone(&tasks),
-        session_id: "session-1".to_string(),
-        agent_id: "agent-main".to_string(),
-        tool_call_id: "toolu-1".to_string(),
-        env_allowlist: Vec::new(),
-        fence: None,
-    }));
+            process: Arc::clone(&process) as Arc<dyn DynOsProcess>,
+            command: "sleep 30".to_string(),
+            cwd: None,
+            foreground_timeout_secs: Some(60),
+            background_rearm_secs: Some(600),
+            lifetime_exempt: false,
+            cancel,
+            progress,
+            tasks: Arc::clone(&tasks),
+            session_id: "session-1".to_string(),
+            agent_id: "agent-main".to_string(),
+            tool_call_id: "toolu-1".to_string(),
+            env_allowlist: Vec::new(),
+            fence: None,
+        }));
 
         let task_id = mirri_test_support::wait_for::wait_for_async(
             Duration::from_secs(5),
@@ -4295,21 +4368,21 @@ mod tests {
         let tasks = Arc::new(TaskManager::new());
         let (progress, updates) = record_progress();
         let run = tokio::spawn(run_foreground_tracked(RunForegroundTrackedInputs {
-        process: Arc::clone(&process) as Arc<dyn DynOsProcess>,
-        command: "sleep 30".to_string(),
-        cwd: None,
-        foreground_timeout_secs: Some(60),
-        background_rearm_secs: Some(600),
-        lifetime_exempt: false,
-        cancel: CancelToken::new(),
-        progress,
-        tasks: Arc::clone(&tasks),
-        session_id: "session-1".to_string(),
-        agent_id: "agent-main".to_string(),
-        tool_call_id: "toolu-1".to_string(),
-        env_allowlist: Vec::new(),
-        fence: None,
-    }));
+            process: Arc::clone(&process) as Arc<dyn DynOsProcess>,
+            command: "sleep 30".to_string(),
+            cwd: None,
+            foreground_timeout_secs: Some(60),
+            background_rearm_secs: Some(600),
+            lifetime_exempt: false,
+            cancel: CancelToken::new(),
+            progress,
+            tasks: Arc::clone(&tasks),
+            session_id: "session-1".to_string(),
+            agent_id: "agent-main".to_string(),
+            tool_call_id: "toolu-1".to_string(),
+            env_allowlist: Vec::new(),
+            fence: None,
+        }));
 
         let task_id = mirri_test_support::wait_for::wait_for_async(
             Duration::from_secs(5),
@@ -4392,21 +4465,21 @@ mod tests {
         let (progress, updates) = record_progress();
         let (process, mut writer) = BlockingProcess::with_stdout();
         let run = tokio::spawn(run_foreground_tracked(RunForegroundTrackedInputs {
-        process: Arc::clone(&process) as Arc<dyn DynOsProcess>,
-        command: "sleep 30".to_string(),
-        cwd: None,
-        foreground_timeout_secs: Some(60),
-        background_rearm_secs: Some(600),
-        lifetime_exempt: false,
-        cancel,
-        progress,
-        tasks: Arc::clone(&tasks),
-        session_id: "session-1".to_string(),
-        agent_id: "agent-main".to_string(),
-        tool_call_id: "toolu-1".to_string(),
-        env_allowlist: Vec::new(),
-        fence: None,
-    }));
+            process: Arc::clone(&process) as Arc<dyn DynOsProcess>,
+            command: "sleep 30".to_string(),
+            cwd: None,
+            foreground_timeout_secs: Some(60),
+            background_rearm_secs: Some(600),
+            lifetime_exempt: false,
+            cancel,
+            progress,
+            tasks: Arc::clone(&tasks),
+            session_id: "session-1".to_string(),
+            agent_id: "agent-main".to_string(),
+            tool_call_id: "toolu-1".to_string(),
+            env_allowlist: Vec::new(),
+            fence: None,
+        }));
 
         let task_id = mirri_test_support::wait_for::wait_for_async(
             Duration::from_secs(5),
@@ -4477,18 +4550,18 @@ mod tests {
         let (process, mut writer) = BlockingProcess::with_stdout();
         let tasks = Arc::new(TaskManager::new());
         let result = start_background_command(StartBackgroundCommandInputs {
-        process: Arc::clone(&process) as Arc<dyn DynOsProcess>,
-        command: "long build".to_string(),
-        cwd: None,
-        timeout_secs: None,
-        lifetime_exempt: false,
-        description: "cancel a background run".to_string(),
-        tasks: Arc::clone(&tasks),
-        session_id: "session-1".to_string(),
-        dispatcher: "agent-main".to_string(),
-        env_allowlist: Vec::new(),
-        fence: None,
-    })
+            process: Arc::clone(&process) as Arc<dyn DynOsProcess>,
+            command: "long build".to_string(),
+            cwd: None,
+            timeout_secs: None,
+            lifetime_exempt: false,
+            description: "cancel a background run".to_string(),
+            tasks: Arc::clone(&tasks),
+            session_id: "session-1".to_string(),
+            dispatcher: "agent-main".to_string(),
+            env_allowlist: Vec::new(),
+            fence: None,
+        })
         .await;
 
         assert!(!result.is_error);
@@ -4559,21 +4632,21 @@ mod tests {
     async fn should_keep_the_fingerprint_when_the_user_detaches_a_foreground_run() {
         let tasks = Arc::new(TaskManager::new());
         let run = tokio::spawn(run_foreground_tracked(RunForegroundTrackedInputs {
-        process: local_process(),
-        command: "sleep 30".to_string(),
-        cwd: None,
-        foreground_timeout_secs: Some(60),
-        background_rearm_secs: Some(600),
-        lifetime_exempt: false,
-        cancel: CancelToken::new(),
-        progress: ToolProgressHandle::default(),
-        tasks: Arc::clone(&tasks),
-        session_id: "session-1".to_string(),
-        agent_id: "agent-main".to_string(),
-        tool_call_id: "toolu-detach".to_string(),
-        env_allowlist: Vec::new(),
-        fence: None,
-    }));
+            process: local_process(),
+            command: "sleep 30".to_string(),
+            cwd: None,
+            foreground_timeout_secs: Some(60),
+            background_rearm_secs: Some(600),
+            lifetime_exempt: false,
+            cancel: CancelToken::new(),
+            progress: ToolProgressHandle::default(),
+            tasks: Arc::clone(&tasks),
+            session_id: "session-1".to_string(),
+            agent_id: "agent-main".to_string(),
+            tool_call_id: "toolu-detach".to_string(),
+            env_allowlist: Vec::new(),
+            fence: None,
+        }));
 
         // Wait for the foreground row, then fire the user detach (the same
         // transition the task.detach dispatch performs).
@@ -4659,21 +4732,21 @@ mod tests {
         let (process, writer) = BlockingProcess::with_stdout();
         let tasks = Arc::new(TaskManager::new());
         let run = tokio::spawn(run_foreground_tracked(RunForegroundTrackedInputs {
-        process: Arc::clone(&process) as Arc<dyn DynOsProcess>,
-        command: "sleep 300".to_string(),
-        cwd: None,
-        foreground_timeout_secs: Some(60),
-        background_rearm_secs: Some(600),
-        lifetime_exempt: false,
-        cancel: CancelToken::new(),
-        progress: ToolProgressHandle::default(),
-        tasks: Arc::clone(&tasks),
-        session_id: "session-1".to_string(),
-        agent_id: "agent-main".to_string(),
-        tool_call_id: "toolu-1".to_string(),
-        env_allowlist: Vec::new(),
-        fence: None,
-    }));
+            process: Arc::clone(&process) as Arc<dyn DynOsProcess>,
+            command: "sleep 300".to_string(),
+            cwd: None,
+            foreground_timeout_secs: Some(60),
+            background_rearm_secs: Some(600),
+            lifetime_exempt: false,
+            cancel: CancelToken::new(),
+            progress: ToolProgressHandle::default(),
+            tasks: Arc::clone(&tasks),
+            session_id: "session-1".to_string(),
+            agent_id: "agent-main".to_string(),
+            tool_call_id: "toolu-1".to_string(),
+            env_allowlist: Vec::new(),
+            fence: None,
+        }));
 
         let task_id = mirri_test_support::wait_for::wait_for_async(
             Duration::from_secs(5),
@@ -4851,7 +4924,10 @@ mod tests {
         // stay consistent: both windows are non-empty and the elided span is
         // exactly what the notice claims
         assert!(view.elided_bytes > 0);
-        assert!(!view.tail.is_empty(), "the tail window must never empty out");
+        assert!(
+            !view.tail.is_empty(),
+            "the tail window must never empty out"
+        );
         assert!(total.ends_with(&view.tail));
         assert_eq!(
             view.head.len() + view.elided_bytes + view.tail.len(),
@@ -5260,7 +5336,11 @@ mod tests {
             &text[..400]
         );
         assert!(!text.contains("Output saved:"), "no handle line either");
-        assert!(text.ends_with("5000\n"), "got tail: {}", &text[text.len() - 100..]);
+        assert!(
+            text.ends_with("5000\n"),
+            "got tail: {}",
+            &text[text.len() - 100..]
+        );
     }
 
     /// Run a foreground command under `sh -c`, feed `output` through a
@@ -5688,12 +5768,19 @@ mod tests {
                 write_outside_in_background(tasks, PermissionMode::Yolo, workspace, &target).await;
 
             // Then
-            assert!(!started.is_error, "the run starts: {}", output_text(&started));
+            assert!(
+                !started.is_error,
+                "the run starts: {}",
+                output_text(&started)
+            );
             assert!(
                 matches!(status, crate::task::TaskStatus::Completed { exit_code } if exit_code != 0),
                 "the denied background write must settle non-zero, was {status:?}: {output}"
             );
-            assert!(!target.exists(), "the outside file must not be created: {output}");
+            assert!(
+                !target.exists(),
+                "the outside file must not be created: {output}"
+            );
         }
 
         /// Given a yolo session and no fence flag, when the Bash tool runs
@@ -5908,8 +5995,13 @@ mod tests {
             let tasks = Arc::new(TaskManager::new());
 
             // When
-            let (_started, status, output) =
-                run_in_background(Arc::clone(&tasks), PermissionMode::Yolo, workspace, "exit 7").await;
+            let (_started, status, output) = run_in_background(
+                Arc::clone(&tasks),
+                PermissionMode::Yolo,
+                workspace,
+                "exit 7",
+            )
+            .await;
 
             // Then
             assert!(
@@ -5934,8 +6026,13 @@ mod tests {
             let tasks = Arc::new(TaskManager::new());
 
             // When
-            let (_started, status, output) =
-                run_in_background(Arc::clone(&tasks), PermissionMode::Yolo, workspace, "echo ok").await;
+            let (_started, status, output) = run_in_background(
+                Arc::clone(&tasks),
+                PermissionMode::Yolo,
+                workspace,
+                "echo ok",
+            )
+            .await;
 
             // Then
             assert_eq!(status, crate::task::TaskStatus::Completed { exit_code: 0 });

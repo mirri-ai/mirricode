@@ -29,11 +29,11 @@ pub mod web;
 pub use anthropic::AnthropicLlm;
 pub use anthropic_files::{AnthropicFiles, UploadedFile};
 pub use config_factory::{ConfigAwareLlmFactory, ConfigResolvingLlm};
-pub use mirri_credentials::CredentialStore;
 pub use google::GoogleLlm;
 pub use kimi::KimiLlm;
 pub use kimi_files::{KimiFiles, UploadedVideo, VideoUploadInput};
 pub use media_ref::{FILEREF_PREFIX, format_fileref, is_fileref, parse_fileref};
+pub use mirri_credentials::CredentialStore;
 pub use openai::OpenAILlm;
 pub use openai_responses::OpenAIResponsesLlm;
 pub use web::{
@@ -175,7 +175,7 @@ mod tests {
 
     use super::*;
     use crate::LlmFactory;
-    
+
     fn anthropic_config() -> AgentScopeConfig {
         AgentScopeConfig {
             provider_type: ProviderType::Anthropic,

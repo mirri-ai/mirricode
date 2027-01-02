@@ -69,8 +69,7 @@ impl AcpProcess {
         mirri_home: tempfile::TempDir,
         extra_env: &[(&str, &str)],
     ) -> Self {
-        Self::spawn_dirs_with_config(workspace_dir, mirri_home, extra_env, None)
-            .await
+        Self::spawn_dirs_with_config(workspace_dir, mirri_home, extra_env, None).await
     }
 
     /// [`Self::spawn_dirs`] with the conformance home's `config.toml` seed
@@ -2081,7 +2080,8 @@ impl OverlayHarness {
         ));
         let manager = std::sync::Arc::new(mirri_core::SessionManager::new(scope));
         let factory = std::sync::Arc::new(mirri_test_harness::MockLlmFactory::new(mock));
-        let engine = seeded_engine_with_config(manager, Some(factory), Self::overlay_engine_config());
+        let engine =
+            seeded_engine_with_config(manager, Some(factory), Self::overlay_engine_config());
         match workspace_mcp {
             Some(manager) => engine.with_mcp_manager(manager),
             None => engine,
@@ -2150,9 +2150,7 @@ impl OverlayHarness {
             // by the time the overlay reports Connected it already exists.
             let raw = std::fs::read_to_string(pid_file)
                 .expect("the echo fixture must have written its pid file");
-            raw.trim()
-                .parse()
-                .expect("the pid file must contain a pid")
+            raw.trim().parse().expect("the pid file must contain a pid")
         };
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         loop {
@@ -2688,7 +2686,10 @@ async fn should_complete_overlay_teardown_promptly_when_the_host_disposes_its_en
     // issue #193 symptom: the engine drop leaves the overlay's child
     // process alive).
     let disposed = tokio::time::timeout(Duration::from_secs(10), harness.shutdown()).await;
-    assert!(disposed.is_ok(), "the engine pool dispose must settle within 10s");
+    assert!(
+        disposed.is_ok(),
+        "the engine pool dispose must settle within 10s"
+    );
 
     // The child process itself must be gone: `dispose`'s disconnect kills
     // it, so the pid the fixture reported must stop answering the OS

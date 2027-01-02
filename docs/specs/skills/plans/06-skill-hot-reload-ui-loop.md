@@ -891,6 +891,11 @@ git commit -m "chore: changeset and roadmap for skill hot-reload UI loop"
 
 ---
 
+## 执行状态
+
+- **状态：** ✅ 已落地（主线代码树；对应 G11 / SDR-010 / ADR-013；挂载时机见 SDR-011 / ADR-014）。
+- **证据：** `skillHotReload` FlagDef 默认 `true`；`ws-rpc-api.ts` 路由 `skill.catalogChanged`；技能缓存失效 + toast；`SkillsPanel.vue` 重扫与 `skillsReload*` i18n；`mirri-acp` 事件投影；ROADMAP G11 备注。
+
 ## Parallelization
 
 - Task 1 (rust embedded) is independent of Tasks 2-4 (web) and Task 5 (rust acp) — all three cut across disjoint files and can run as parallel sub-agents.

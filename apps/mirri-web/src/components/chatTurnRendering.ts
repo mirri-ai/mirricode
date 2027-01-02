@@ -182,6 +182,22 @@ export function runFinalText(run: AssistantRun): string {
   return terminal !== undefined && terminal.kind === 'text' ? terminal.text : '';
 }
 
+/** The assistant run whose last turn sits at `index` in the transcript. */
+export function assistantRunAtIndex(turns: ChatTurn[], index: number): AssistantRun {
+  let start = index;
+  while (start > 0 && turns[start - 1]?.role === 'assistant') start -= 1;
+  let end = index;
+  while (end < turns.length - 1 && turns[end + 1]?.role === 'assistant') end += 1;
+  return { turns: turns.slice(start, end + 1), startIndex: start, endIndex: end };
+}
+
+/** Markdown clipboard payload for a run's terminal summary (lynx terminal-text rule). */
+export function runFinalMarkdown(run: AssistantRun): string {
+  const body = runFinalText(run);
+  if (!body.trim()) return '';
+  return `**Assistant**\n\n${body}`;
+}
+
 /**
  * Per-turn fold decision for the auto-collapse rules:
  *

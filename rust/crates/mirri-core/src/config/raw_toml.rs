@@ -221,7 +221,9 @@ impl ServerConfig {
             let table = raw
                 .as_table_mut()
                 .ok_or_else(|| EngineError::RequestInvalid("raw config is not a table".into()))?;
-            if let Some(providers) = table.get_mut("providers").and_then(toml::Value::as_table_mut)
+            if let Some(providers) = table
+                .get_mut("providers")
+                .and_then(toml::Value::as_table_mut)
             {
                 for (_id, entry) in providers.iter_mut() {
                     if let Some(entry) = entry.as_table_mut() {

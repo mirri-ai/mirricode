@@ -85,7 +85,7 @@ impl Injector for PluginSessionStartInjector {
                 );
                 continue;
             };
-            let Some(content) = self.catalog.render_skill_prompt(&skill.name) else {
+            let Some(content) = self.catalog.render_skill_prompt(&skill.name, "", None) else {
                 continue;
             };
             blocks.push(format!(
@@ -199,7 +199,7 @@ mod tests {
     }
 
     /// Given a plugin skill carrying `skillInstructions`, when the injector
-    /// runs, then the rendered prompt includes the `<kimi-plugin-instructions>`
+    /// runs, then the rendered prompt includes the `<mirri-plugin-instructions>`
     /// prefix — the item-J consumption composes with the item-I block.
     #[test]
     fn should_include_plugin_instructions_in_the_session_start_block() {
@@ -218,7 +218,7 @@ mod tests {
 
         assert!(
             text.contains(
-                "<kimi-plugin-instructions plugin=\"demo\">\nAlways be helpful.\n</kimi-plugin-instructions>"
+                "<mirri-plugin-instructions plugin=\"demo\">\nAlways be helpful.\n</mirri-plugin-instructions>"
             ),
             "the instructions must ride the block: {text}"
         );

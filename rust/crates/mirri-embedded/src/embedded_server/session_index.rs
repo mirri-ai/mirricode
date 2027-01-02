@@ -43,8 +43,8 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use mirri_core::{SessionId, SessionInfo, SessionMetadata, SessionScope, SessionStatus};
 use chrono::Utc;
+use mirri_core::{SessionId, SessionInfo, SessionMetadata, SessionScope, SessionStatus};
 use mirri_session_index::{ListOpts, SessionIndex, WorkspaceRow};
 
 use super::EmbeddedServer;
@@ -230,7 +230,10 @@ impl EmbeddedServer {
         // closest true test of the original "worth indexing" semantics.
         let persistence = owner.manager.persistence();
         let materialized = persistence.wire_log_path(session_id).is_file()
-            || persistence.wire_log_path(session_id).with_extension("jsonl.gz").is_file();
+            || persistence
+                .wire_log_path(session_id)
+                .with_extension("jsonl.gz")
+                .is_file();
         if !materialized {
             tracing::debug!(
                 session_id = %session_id,
@@ -258,11 +261,15 @@ impl EmbeddedServer {
                     .get_session(session_id.as_str())
                     .and_then(|row| row.last_prompt)
             })),
-            cwd: Some(metadata.work_dir.clone().or_else(|| {
-                Some(owner.root.to_string_lossy().into_owned())
-            })),
+            cwd: Some(
+                metadata
+                    .work_dir
+                    .clone()
+                    .or_else(|| Some(owner.root.to_string_lossy().into_owned())),
+            ),
             ..Default::default()
-        };        if let Err(error) =
+        };
+        if let Err(error) =
             index.apply_session_patch(session_id.as_str(), &owner.workspace_id, &patch)
         {
             tracing::warn!(
@@ -438,14 +445,12 @@ impl EmbeddedServer {
             // path's write-through keeps the row warm (the scope's own
             // metadata stamps the same value, ADR-009; pins ride the store
             // port, SDR-016).
-            let row = self.session_index().and_then(|index| index.get_session(&live.id));
+            let row = self
+                .session_index()
+                .and_then(|index| index.get_session(&live.id));
             let last_prompt = row.as_ref().and_then(|row| row.last_prompt.clone());
             let (pinned, pinned_at, pin_color) = match row.as_ref() {
-                Some(row) => (
-                    row.pinned,
-                    row.pinned_at,
-                    row.pin_color.clone(),
-                ),
+                Some(row) => (row.pinned, row.pinned_at, row.pin_color.clone()),
                 None => (false, None, None),
             };
             // The halt flag's row value (same "row when present, resting
@@ -491,9 +496,6 @@ impl EmbeddedServer {
         entries
     }
 }
-
-
-
 
 /// One merged listing entry (W5): the session's summary (`SessionInfo`)
 /// plus the fields the multi-workspace listing contributes — the recorded
@@ -581,11 +583,7 @@ pub(super) async fn note_turn_settled(
     if let Err(error) = owner
         .manager
         .metadata_store()
-        .apply(
-            &session_id,
-            &owner.manager.metadata_workspace_id(),
-            patch,
-        )
+        .apply(&session_id, &owner.manager.metadata_workspace_id(), patch)
         .await
     {
         tracing::warn!(

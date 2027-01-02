@@ -528,7 +528,10 @@ fn responses_flat_function_tool(tool: &ToolDefinition) -> Value {
 fn convert_tools_to_kimi_responses(tools: &[ToolDefinition]) -> Vec<Value> {
     let (active, deferred): (Vec<&ToolDefinition>, Vec<&ToolDefinition>) =
         tools.iter().partition(|tool| !tool.deferred);
-    let mut converted: Vec<Value> = active.iter().map(|tool| responses_flat_function_tool(tool)).collect();
+    let mut converted: Vec<Value> = active
+        .iter()
+        .map(|tool| responses_flat_function_tool(tool))
+        .collect();
     if !deferred.is_empty() {
         let inner: Vec<Value> = deferred
             .iter()
@@ -1054,6 +1057,62 @@ mod tests {
                 "type": "reasoning",
                 "summary": [{ "type": "summary_text", "text": "thinking text" }]
             })]
+        );
+    }
+
+    #[test]
+    fn should_replay_summary_reasoning_before_function_call_when_think_text_is_plain_summary() {
+        let llm = test_llm();
+        let params = chat_params_with(
+            vec![
+                Message::user("read /tmp"),
+                Message {
+                    role: Role::Assistant,
+                    name: None,
+                    content: vec![
+                        ContentPart::Think {
+                            text: "I should read it.".to_string(),
+                            credentials: None,
+                        },
+                        text_part("Reading."),
+                    ],
+                    tool_calls: vec![mirri_core::message::ToolCall {
+                        id: "call_read".to_string(),
+                        call_type: "function".to_string(),
+                        function: ToolCallFunction {
+                            name: "Read".to_string(),
+                            arguments: r#"{"path":"/tmp"}"#.to_string(),
+                        },
+                    }],
+                    tool_call_id: None,
+                    partial: false,
+                },
+                Message::tool_result("call_read", "ok"),
+            ],
+            vec![],
+        );
+
+        let request = llm.build_request(&params).expect("request builds");
+        let items = typed_items(&request);
+        assert_eq!(
+            items,
+            vec![
+                json!({
+                    "type": "reasoning",
+                    "summary": [{ "type": "summary_text", "text": "I should read it." }]
+                }),
+                json!({
+                    "type": "function_call",
+                    "call_id": "call_read",
+                    "name": "Read",
+                    "arguments": r#"{"path":"/tmp"}"#
+                }),
+                json!({
+                    "type": "function_call_output",
+                    "call_id": "call_read",
+                    "output": "ok"
+                }),
+            ]
         );
     }
 

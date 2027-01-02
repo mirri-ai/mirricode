@@ -864,7 +864,9 @@ impl SessionViewSource {
 /// messageCount from the first agent, usage summed across every agent
 /// (SDR-002), and lastSeq from the session's durable relay watermark.
 async fn build_session_view(server: &EmbeddedServer, session: &SessionScope) -> SessionView {
-    SessionViewSource::from_server(server).view_of(session).await
+    SessionViewSource::from_server(server)
+        .view_of(session)
+        .await
 }
 
 impl SessionViewSource {
@@ -885,10 +887,11 @@ impl SessionViewSource {
                 .unwrap_or_else(|e| e.into_inner());
             turns.keys().any(|key| key.starts_with(&session_prefix))
         };
-        let activity = match session_routing::resolve_artifacts_via(&self.registry, session_id.as_str()) {
-            Ok(artifacts) => artifacts.activity_shadow.snapshot_value(),
-            Err(_) => SessionActivityState::default(),
-        };
+        let activity =
+            match session_routing::resolve_artifacts_via(&self.registry, session_id.as_str()) {
+                Ok(artifacts) => artifacts.activity_shadow.snapshot_value(),
+                Err(_) => SessionActivityState::default(),
+            };
         // `busy` is the aggregate "any work is happening" relay: the in-flight
         // turn registry (agent turns) OR the activity shadow (background tasks
         // light busy through the fold). `main_turn_active` is the shadow's
@@ -929,9 +932,12 @@ impl SessionViewSource {
             // non-default workspace reports its own root — never the process
             // default root. The fallback keeps the historical value for sessions
             // whose state predates the field.
-            cwd: Some(metadata.work_dir.clone().unwrap_or_else(|| {
-                self.fallback_cwd.to_string_lossy().into_owned()
-            })),
+            cwd: Some(
+                metadata
+                    .work_dir
+                    .clone()
+                    .unwrap_or_else(|| self.fallback_cwd.to_string_lossy().into_owned()),
+            ),
             // The live scope carries no last_prompt — the listing overlays the
             // index row's value onto the view (W5).
             last_prompt: None,
@@ -1226,16 +1232,18 @@ pub(super) fn wire_agent_status_publisher(
 ) {
     let mut flow = flow_handle.lock().unwrap_or_else(|e| e.into_inner());
     let compaction_handle = flow.compaction_handle();
-    flow.set_status_publisher(Some(Arc::new(AgentStatusPublisher::new(AgentStatusPublisherParts {
-        bus: Arc::clone(event_bus),
-        agent_id: agent.id().as_str().to_string(),
-        context_memory: agent.context_memory(),
-        compaction: compaction_handle,
-        usage: agent.usage_service(),
-        config: agent.config(),
-        plan: agent.plan(),
-        swarm_mode: agent.swarm_mode(),
-    }))));
+    flow.set_status_publisher(Some(Arc::new(AgentStatusPublisher::new(
+        AgentStatusPublisherParts {
+            bus: Arc::clone(event_bus),
+            agent_id: agent.id().as_str().to_string(),
+            context_memory: agent.context_memory(),
+            compaction: compaction_handle,
+            usage: agent.usage_service(),
+            config: agent.config(),
+            plan: agent.plan(),
+            swarm_mode: agent.swarm_mode(),
+        },
+    ))));
 }
 
 /// Coerce a turn's end result to `Aborted` when its cancel token fired —
@@ -6535,9 +6543,8 @@ mod cron_driver;
 mod cron_query_handlers;
 mod cron_run_spawner;
 mod env_handlers;
-mod existence_reaper;
-pub(crate) mod recovery_v3;
 mod event_relay;
+mod existence_reaper;
 mod flag_handlers;
 mod follow_scheduler;
 mod fs_handlers;
@@ -6557,6 +6564,7 @@ mod profile_handlers;
 mod prompt_parts;
 mod provider_handlers;
 mod recovery_handlers;
+pub(crate) mod recovery_v3;
 mod responses;
 mod retention_delete;
 mod retention_handlers;

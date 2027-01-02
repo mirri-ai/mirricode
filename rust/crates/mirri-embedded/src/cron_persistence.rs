@@ -43,7 +43,12 @@ fn to_record(row: &mirri_cron_index::ScheduledTaskRow) -> ScheduledTaskRecord {
 
 impl CronPersistence for SqliteCronPersistence {
     fn list_workspace_rows(&self, workspace_id: &str) -> anyhow::Result<Vec<ScheduledTaskRecord>> {
-        Ok(self.0.list_workspace(workspace_id)?.iter().map(to_record).collect())
+        Ok(self
+            .0
+            .list_workspace(workspace_id)?
+            .iter()
+            .map(to_record)
+            .collect())
     }
 
     fn replace_workspace_rows(

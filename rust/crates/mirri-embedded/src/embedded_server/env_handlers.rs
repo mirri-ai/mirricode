@@ -56,9 +56,7 @@ impl EmbeddedServer {
     /// an honest internal error.
     fn env_os_home(&self) -> Result<std::path::PathBuf, EngineError> {
         mirri_os::os_home_dir().ok_or_else(|| {
-            EngineError::Internal(
-                "env.osHomeDir: neither HOME nor USERPROFILE is set".to_string(),
-            )
+            EngineError::Internal("env.osHomeDir: neither HOME nor USERPROFILE is set".to_string())
         })
     }
 

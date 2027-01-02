@@ -591,98 +591,98 @@ pub async fn run_swarm_batch(
         }
 
         tokio::select! {
-            done = active.next(), if !active.is_empty() => {
-                if let Some(disposition) = done {
-                    match disposition {
-                        AttemptDisposition::Done(done) => {
-                            settle_attempt(SettleAttemptInputs {
-        done,
-        results: &mut results,
-        pending: &mut pending,
-        in_flight: &mut in_flight,
-        rate_limit: &mut rate_limit,
-        completed_count: &mut completed_count,
-        cancelled,
-        host: &*host,
-        retry_base,
-        registry: options.registry.as_ref(),
-    });
-                        }
-                        AttemptDisposition::Parked(member) => {
-                            // The member awaits a user decision: out of the
-                            // active set (slot freed, clock stopped), into
-                            // the parked wait.
-                            parked_waits.push(park_member(member));
-                        }
-                    }
-                }
-            }
-            ready = parked_waits.next(), if !parked_waits.is_empty() => {
-                if let Some(ready) = ready {
-                    match ready {
-                        ParkedReady::Resumed(member) => {
-                            // The gate resolved — the member re-competes for
-                            // a slot (launch-loop capacity gate) with its
-                            // frozen remainder.
-                            ready_queue.push_back(member);
-                        }
-                        ParkedReady::Cancelled(member) => {
-                            // Cancelled while parked (the batch's cancel or
-                            // a single-member stop): settle aborted at once.
-                            settle_parked_aborted(
-                                member,
-                                &mut results,
-                                &mut in_flight,
-                                options.registry.as_ref(),
-                            );
+                done = active.next(), if !active.is_empty() => {
+                    if let Some(disposition) = done {
+                        match disposition {
+                            AttemptDisposition::Done(done) => {
+                                settle_attempt(SettleAttemptInputs {
+            done,
+            results: &mut results,
+            pending: &mut pending,
+            in_flight: &mut in_flight,
+            rate_limit: &mut rate_limit,
+            completed_count: &mut completed_count,
+            cancelled,
+            host: &*host,
+            retry_base,
+            registry: options.registry.as_ref(),
+        });
+                            }
+                            AttemptDisposition::Parked(member) => {
+                                // The member awaits a user decision: out of the
+                                // active set (slot freed, clock stopped), into
+                                // the parked wait.
+                                parked_waits.push(park_member(member));
+                            }
                         }
                     }
                 }
-            }
-            _ = batch_cancel.cancelled(), if !cancelled => {
-                cancelled = true;
-            }
-            _ = sleep_until_wake(wake), if wake.is_some() => {}
-            // ADR-004 batch a gap: the foreground batch's stall-watchdog
-            // feed. While members work silently the engine emits no live
-            // event, so the parent turn's stall clock starves (the
-            // session-f1e24e04 shape, swarm edition). Every tick samples
-            // each in-flight member's activity clock; a member that
-            // advanced gets its tracked task's heartbeat bumped (the row
-            // must not read stale) and a touch-only ToolUpdate forwarded
-            // (the volatile signal that resets the parent turn's stall
-            // deadline). A member whose clock is frozen (parked at a gate,
-            // hung) forwards nothing — that member is genuinely silent
-            // and stays watchdog territory, exactly like
-            // `drive_with_activity_forwarding`'s per-child rule.
-            _ = keepalive.tick() => {
-                for state in in_flight.values_mut() {
-                    let Some(tracker) = state.activity.as_ref() else {
-                        continue;
-                    };
-                    let now = tracker.last_activity_ms();
-                    if state.last_seen_activity_ms == Some(now) {
-                        continue;
+                ready = parked_waits.next(), if !parked_waits.is_empty() => {
+                    if let Some(ready) = ready {
+                        match ready {
+                            ParkedReady::Resumed(member) => {
+                                // The gate resolved — the member re-competes for
+                                // a slot (launch-loop capacity gate) with its
+                                // frozen remainder.
+                                ready_queue.push_back(member);
+                            }
+                            ParkedReady::Cancelled(member) => {
+                                // Cancelled while parked (the batch's cancel or
+                                // a single-member stop): settle aborted at once.
+                                settle_parked_aborted(
+                                    member,
+                                    &mut results,
+                                    &mut in_flight,
+                                    options.registry.as_ref(),
+                                );
+                            }
+                        }
                     }
-                    state.last_seen_activity_ms = Some(now);
-                    if let Some(registry) = options.registry.as_ref()
-                        && let Some(task_id) = state.tracked_task_id.as_deref()
-                    {
-                        registry.tasks.heartbeat(task_id);
+                }
+                _ = batch_cancel.cancelled(), if !cancelled => {
+                    cancelled = true;
+                }
+                _ = sleep_until_wake(wake), if wake.is_some() => {}
+                // ADR-004 batch a gap: the foreground batch's stall-watchdog
+                // feed. While members work silently the engine emits no live
+                // event, so the parent turn's stall clock starves (the
+                // session-f1e24e04 shape, swarm edition). Every tick samples
+                // each in-flight member's activity clock; a member that
+                // advanced gets its tracked task's heartbeat bumped (the row
+                // must not read stale) and a touch-only ToolUpdate forwarded
+                // (the volatile signal that resets the parent turn's stall
+                // deadline). A member whose clock is frozen (parked at a gate,
+                // hung) forwards nothing — that member is genuinely silent
+                // and stays watchdog territory, exactly like
+                // `drive_with_activity_forwarding`'s per-child rule.
+                _ = keepalive.tick() => {
+                    for state in in_flight.values_mut() {
+                        let Some(tracker) = state.activity.as_ref() else {
+                            continue;
+                        };
+                        let now = tracker.last_activity_ms();
+                        if state.last_seen_activity_ms == Some(now) {
+                            continue;
+                        }
+                        state.last_seen_activity_ms = Some(now);
+                        if let Some(registry) = options.registry.as_ref()
+                            && let Some(task_id) = state.tracked_task_id.as_deref()
+                        {
+                            registry.tasks.heartbeat(task_id);
+                        }
+                        options.progress.send(crate::tool::ToolUpdate {
+                            kind: crate::tool::ToolUpdateKind::Custom,
+                            text: None,
+                            percent: None,
+                            custom_kind: Some("swarm.activity".to_string()),
+                            custom_data: Some(serde_json::json!({
+                                "agentId": state.agent_id,
+                                "lastActivityMs": now,
+                            })),
+                        });
                     }
-                    options.progress.send(crate::tool::ToolUpdate {
-                        kind: crate::tool::ToolUpdateKind::Custom,
-                        text: None,
-                        percent: None,
-                        custom_kind: Some("swarm.activity".to_string()),
-                        custom_data: Some(serde_json::json!({
-                            "agentId": state.agent_id,
-                            "lastActivityMs": now,
-                        })),
-                    });
                 }
             }
-        }
     }
 
     // Anything still pending only happens after a cancellation. Requeued
@@ -997,7 +997,18 @@ struct SettleAttemptInputs<'a> {
 /// task settles with the matching terminal status; a rate-limit requeue
 /// keeps it running across the backoff.
 fn settle_attempt(inputs: SettleAttemptInputs<'_>) {
-    let SettleAttemptInputs { done, results, pending, in_flight, rate_limit, completed_count, cancelled, host, retry_base, registry } = inputs;
+    let SettleAttemptInputs {
+        done,
+        results,
+        pending,
+        in_flight,
+        rate_limit,
+        completed_count,
+        cancelled,
+        host,
+        retry_base,
+        registry,
+    } = inputs;
     let Some(mut state) = in_flight.remove(&done.index) else {
         return;
     };

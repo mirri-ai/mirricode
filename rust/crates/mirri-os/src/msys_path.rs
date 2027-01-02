@@ -88,17 +88,15 @@ fn translate_msys_path_on_windows(path: &Path, anchor: &Path) -> Option<PathBuf>
     // MSYS home form: no drive segment, so the drive comes from the anchor.
     // Without a drive-qualified anchor there is nothing to anchor to, and
     // guessing a drive would be worse than leaving the path alone.
-    let anchor_drive = anchor
-        .components()
-        .find_map(|component| match component {
-            Component::Prefix(prefix) => match prefix.kind() {
-                std::path::Prefix::Disk(letter) | std::path::Prefix::VerbatimDisk(letter) => {
-                    Some((letter as char).to_ascii_uppercase())
-                }
-                _ => None,
-            },
+    let anchor_drive = anchor.components().find_map(|component| match component {
+        Component::Prefix(prefix) => match prefix.kind() {
+            std::path::Prefix::Disk(letter) | std::path::Prefix::VerbatimDisk(letter) => {
+                Some((letter as char).to_ascii_uppercase())
+            }
             _ => None,
-        })?;
+        },
+        _ => None,
+    })?;
     let rest: Vec<&str> = segments.collect();
     if rest.is_empty() {
         return None;

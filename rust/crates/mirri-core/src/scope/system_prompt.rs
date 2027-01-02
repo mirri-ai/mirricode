@@ -417,10 +417,13 @@ mod tests {
     /// stay verbatim for the second pass.
     #[test]
     fn should_substitute_the_fixed_part_and_keep_the_workspace_placeholders() {
-        let fixed = render_fixed_part(&fixed_vars());
+        let vars = SystemPromptFixedVars {
+            product_name: "PRODUCT_SUB_MARKER".to_string(),
+            ..fixed_vars()
+        };
+        let fixed = render_fixed_part(&vars);
 
-        assert!(fixed.contains("You are Mirri Code,"));
-        assert!(fixed.contains(&format!("running on **{}**", os_kind())));
+        assert!(fixed.contains("PRODUCT_SUB_MARKER"));
         assert!(fixed.contains("/tmp/test-workspace"));
         assert!(fixed.contains("2026-09-16T13:30:11.413Z"));
         assert!(
@@ -428,6 +431,10 @@ mod tests {
             "the workspace placeholders must survive the fixed pass"
         );
         assert!(fixed.contains("{{agents_md}}"));
+        assert!(
+            !fixed.contains("{{product_name}}"),
+            "fixed-pass placeholders must be substituted"
+        );
     }
 
     /// Given a fixed-part render, When applying the workspace part, Then the
@@ -453,113 +460,34 @@ mod tests {
         );
     }
 
-    /// Given the rendered base prompt, When the scheduling guidance is
-    /// inspected, Then the workspace-creation tool is named with its
-    /// session-scope counterpart and the do-now exclusion (C4: the two
-    /// concepts each get their own guidance — SetTimer for in-session
-    /// delayed callbacks, CreateScheduledTask for approved workspace
-    /// routines; the retired tool names are gone).
-    /// Given the fixed-part render, When inspecting the tool-use guidance,
-    /// Then it names the line-range read as Read's job and the shell idiom
-    /// it replaces — the generic "a known path" phrasing alone did not stop
-    /// models from reaching for `sed -n`.
+    /// Given the fixed-part render, When inspecting the output, Then the
+    /// shipped `system_prompt.md` body is present — major section headings
+    /// only, not individual guidance sentences (those change with usage).
     #[test]
-    fn should_name_the_line_range_read_in_the_tool_use_guidance() {
+    fn should_embed_the_shipped_base_prompt_template() {
         let rendered = render_fixed_part(&fixed_vars());
 
-        assert!(
-            rendered.contains("line_offset"),
-            "the guidance must name the paging parameters"
-        );
-        assert!(
-            rendered.contains("sed -n"),
-            "the guidance must name the shell idiom it replaces"
-        );
-    }
-
-    #[test]
-    fn should_carry_the_scheduling_guidance_in_the_base_prompt() {
-        let rendered = apply_workspace_part(
-            &render_fixed_part(&fixed_vars()),
-            "tree",
-            "AGENTS_MD_MARKER",
-            "",
-            "",
-            &[],
-        );
-
-        assert!(
-            rendered.contains("CreateScheduledTask"),
-            "the base prompt must name the workspace creation tool"
-        );
-        assert!(
-            rendered.contains("SetTimer"),
-            "the guidance must name the session-scope counterpart"
-        );
-        assert!(
-            rendered.contains("always triggers a user approval"),
-            "the guidance must state the approval requirement on the \
-             workspace-creation tool"
-        );
-        assert!(
-            rendered.contains("fires once, and cleans itself up"),
-            "the guidance must state the one-shot semantics on the timer \
-             tool"
-        );
-        for retired in ["CronCreate", "CronList", "CronDelete", "ScheduledTaskPropose"] {
+        let headings = [
+            "# Language",
+            "# Prompt and Tool Use",
+            "# General Guidelines for Coding",
+            "# Context Management",
+            "# Working Environment",
+            "## Path Sandbox",
+            "# Skill Use",
+            "# Ultimate Reminders",
+        ];
+        let mut last = 0usize;
+        for heading in headings {
+            let pos = rendered
+                .find(heading)
+                .unwrap_or_else(|| panic!("missing section heading {heading:?}"));
             assert!(
-                !rendered.contains(retired),
-                "the guidance must not name the retired tool {retired}"
+                pos >= last,
+                "section headings must stay in template order: {heading}"
             );
+            last = pos;
         }
-        assert!(
-            rendered.contains("work you can complete now in this session"),
-            "the guidance must exclude work completable in-session from the \
-             scheduling tools"
-        );
-        assert!(
-            rendered.contains("run later or on a recurring basis"),
-            "the guidance must keep deferred one-shot and recurring work as \
-             legitimate scheduling candidates"
-        );
-    }
-
-    /// Given the rendered base prompt, When the command-fence guidance is
-    /// inspected, Then it names the upgrade tool and the marker that leads
-    /// to it — the model's correct invocation depends on this copy (ADR-002).
-    #[test]
-    fn should_name_the_fence_upgrade_tool_in_the_base_prompt() {
-        let rendered = render_fixed_part(&fixed_vars());
-
-        assert!(
-            rendered.contains("RequestDirectoryGrant"),
-            "the fence guidance must name the upgrade tool"
-        );
-        assert!(
-            rendered.contains("[command-fence]"),
-            "the guidance must name the marker the denial text carries"
-        );
-        assert!(
-            rendered.contains("absolute directory"),
-            "the guidance must state what the application takes"
-        );
-    }
-
-    /// Given a fixed-part render, When applying the workspace part, Then the
-    /// template's section order holds — the language directive
-    /// precedes the AGENTS.md section (the same order the TS prompt uses).
-    #[test]
-    fn should_place_the_language_directive_ahead_of_the_agents_md_section() {
-        let fixed = render_fixed_part(&fixed_vars());
-        let rendered = apply_workspace_part(&fixed, "tree", "AGENTS_MD_MARKER", "", "", &[]);
-
-        let directive = rendered
-            .find("Write in the user's language")
-            .expect("directive present");
-        let agents_md = rendered
-            .find("AGENTS_MD_MARKER")
-            .expect("AGENTS.md present");
-        assert!(directive < agents_md);
     }
 
     // ===== B1: the exactly-once role-slot policy of a SYSTEM.md override =====
@@ -592,7 +520,7 @@ mod tests {
             "the override text opens the render: {rendered}"
         );
         assert!(
-            rendered.contains("# Prompt and Tool Use"),
+            rendered.contains("# Language"),
             "the base reference token still expands: {rendered}"
         );
         assert!(
@@ -999,9 +927,6 @@ mod tests {
         );
 
         assert!(rendered.contains("## Additional Directories"));
-        assert!(rendered.contains(
-            "The following directories have been added to the workspace. You can read, write, search, and glob files in these directories as part of your workspace scope."
-        ));
         let assets_heading = format!("### {}", assets.display());
         let docs_heading = format!("### {}", docs.display());
         assert!(
@@ -1055,56 +980,4 @@ mod tests {
         );
     }
 
-    /// Given the rendered template, When the prompt is inspected, Then it
-    /// carries the static Path Sandbox contract — the sandbox scope
-    /// declaration and the NEVER-bypass directive for denied paths.
-    #[test]
-    fn should_carry_the_path_sandbox_contract_in_the_rendered_prompt() {
-        let fixed = render_fixed_part(&fixed_vars());
-        let rendered = apply_workspace_part(&fixed, "tree", "md", "", "", &[]);
-
-        assert!(rendered.contains("## Path Sandbox"));
-        assert!(rendered.contains("File and search tools operate inside the workspace sandbox"));
-        assert!(rendered.contains("NEVER attempt to access the path through any other means"));
-    }
-
-    /// Given the rendered template, When the prompt is inspected, Then it
-    /// carries the skill-load enforcement contract — the
-    /// routing-signal-not-usage-knowledge anchor, the two-failure
-    /// escalation rule, and the decisiveness reconciliation — placed after
-    /// the skills/plugin slots and before the Ultimate Reminders heading.
-    #[test]
-    fn should_carry_the_skill_use_contract_between_the_skills_slot_and_the_reminders() {
-        let fixed = render_fixed_part(&fixed_vars());
-        let rendered = apply_workspace_part(&fixed, "tree", "AGENTS_MD_MARKER", "", "", &[]);
-
-        assert!(rendered.contains("# Skill Use"));
-        assert!(rendered.contains("routing signals, not usage knowledge"));
-        assert!(
-            rendered.contains("you MUST invoke the Skill tool to load its full instructions"),
-            "the mandatory-load anchor rides the prompt: {rendered}"
-        );
-        assert!(
-            rendered.contains("When the same operation fails twice, STOP varying its parameters"),
-            "the two-failure escalation rule rides the prompt: {rendered}"
-        );
-        assert!(
-            rendered.contains("not in tension with acting decisively"),
-            "the decisiveness reconciliation rides the prompt: {rendered}"
-        );
-        // Placement: the section sits after the AGENTS.md block (and thus
-        // after the `{{skills_section}}{{plugin_sections}}` position) and
-        // before the Ultimate Reminders heading.
-        let agents_md_pos = rendered
-            .find("AGENTS_MD_MARKER")
-            .expect("AGENTS.md marker present");
-        let skill_use_pos = rendered.find("# Skill Use").expect("Skill Use present");
-        let reminder_pos = rendered
-            .find("# Ultimate Reminders")
-            .expect("Reminders present");
-        assert!(
-            agents_md_pos < skill_use_pos && skill_use_pos < reminder_pos,
-            "Skill Use sits after the skills/plugin slots and before the reminders: {rendered}"
-        );
-    }
 }

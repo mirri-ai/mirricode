@@ -68,12 +68,9 @@ const SESSIONS_DIR: &str = "sessions";
 /// `created_at` (current Rust `Snapshot`).
 pub async fn run_session_list(_workspace: &str) -> Result<()> {
     let home = mirri_data_dir()?;
-    let sessions = list_sessions_dual_root(
-        &home.join(V3_SESSIONS_DIR),
-        &home.join(SESSIONS_DIR),
-        &home,
-    )
-    .await?;
+    let sessions =
+        list_sessions_dual_root(&home.join(V3_SESSIONS_DIR), &home.join(SESSIONS_DIR), &home)
+            .await?;
 
     if sessions.is_empty() {
         println!("No sessions found.");
@@ -122,10 +119,7 @@ async fn list_sessions_dual_root(
         }
     }
 
-    if sessions.is_empty()
-        && !v3_sessions_dir.exists()
-        && !legacy_sessions_dir.exists()
-    {
+    if sessions.is_empty() && !v3_sessions_dir.exists() && !legacy_sessions_dir.exists() {
         println!(
             "No sessions directory found at {} (or {})",
             v3_sessions_dir.display(),
@@ -690,7 +684,10 @@ mod tests {
         // Then the default configuration is reported with disclosure on and no
         // resident servers — the tier is visible even before any file exists
         assert!(report.contains("No config file found"));
-        assert!(report.contains("progressive-disclosure: enabled"), "{report}");
+        assert!(
+            report.contains("progressive-disclosure: enabled"),
+            "{report}"
+        );
         assert!(report.contains("resident servers: (none)"), "{report}");
     }
 
@@ -980,8 +977,9 @@ mod tests {
         std::fs::create_dir_all(&session_dir).expect("create session dir should succeed");
         std::fs::write(session_dir.join("wire.jsonl"), "{}\n")
             .expect("write wire.jsonl should succeed");
-        let index = mirri_session_index::SessionIndex::open(&temp_dir.path().join("session-index.db"))
-            .expect("open the index");
+        let index =
+            mirri_session_index::SessionIndex::open(&temp_dir.path().join("session-index.db"))
+                .expect("open the index");
         index
             .upsert_session(&mirri_session_index::SessionRow {
                 id: "session-row-only".to_string(),
@@ -1011,17 +1009,18 @@ mod tests {
         drop(index);
 
         // When listing sessions across both roots
-        let sessions = list_sessions_dual_root(&v3_dir, &temp_dir.path().join("sessions"), temp_dir.path())
-            .await
-            .expect("list_sessions_dual_root should succeed");
+        let sessions =
+            list_sessions_dual_root(&v3_dir, &temp_dir.path().join("sessions"), temp_dir.path())
+                .await
+                .expect("list_sessions_dual_root should succeed");
 
         // Then the row-only session is listed (the disk scan alone would
         // have missed it — no state.json exists to find), with the row's
         // creation stamp
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].0, "session-row-only");
-        let listed_instant = chrono::DateTime::parse_from_rfc3339(&sessions[0].1)
-            .expect("the listed stamp parses");
+        let listed_instant =
+            chrono::DateTime::parse_from_rfc3339(&sessions[0].1).expect("the listed stamp parses");
         assert_eq!(
             listed_instant.timestamp(),
             chrono::DateTime::parse_from_rfc3339("2025-07-01T09:00:00Z")

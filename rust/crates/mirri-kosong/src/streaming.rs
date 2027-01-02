@@ -230,22 +230,21 @@ impl SseStream {
         }
 
         loop {
-            let line = match tokio::time::timeout(self.idle_timeout, self.reader.next_data_line())
-                .await
-            {
-                // A data line landed inside the window: reset and continue.
-                Ok(Some(Ok(data))) => data,
-                // `next_data_line` already wraps body errors with the
-                // `error reading SSE stream:` prefix — return as-is.
-                Ok(Some(Err(err))) => return Some(Err(err)),
-                Ok(None) => return None, // EOF
-                Err(_elapsed) => {
-                    return Some(Err(anyhow::anyhow!(
-                        "error reading SSE stream: SSE idle timeout (no data line for {:?})",
-                        self.idle_timeout
-                    )));
-                }
-            };
+            let line =
+                match tokio::time::timeout(self.idle_timeout, self.reader.next_data_line()).await {
+                    // A data line landed inside the window: reset and continue.
+                    Ok(Some(Ok(data))) => data,
+                    // `next_data_line` already wraps body errors with the
+                    // `error reading SSE stream:` prefix — return as-is.
+                    Ok(Some(Err(err))) => return Some(Err(err)),
+                    Ok(None) => return None, // EOF
+                    Err(_elapsed) => {
+                        return Some(Err(anyhow::anyhow!(
+                            "error reading SSE stream: SSE idle timeout (no data line for {:?})",
+                            self.idle_timeout
+                        )));
+                    }
+                };
             let events = self.dispatcher.dispatch(&line);
             let mut iter = events.into_iter();
             if let Some(head) = iter.next() {
@@ -432,8 +431,7 @@ impl AnthropicDispatcher {
                         // the credential is emitted on content_block_stop so
                         // it lands right before the block boundary.
                         if let Some(state) = self.content_blocks.get_mut(&index)
-                            && let Some(signature) =
-                                delta.get("signature").and_then(|s| s.as_str())
+                            && let Some(signature) = delta.get("signature").and_then(|s| s.as_str())
                         {
                             state.signature.push_str(signature);
                         }

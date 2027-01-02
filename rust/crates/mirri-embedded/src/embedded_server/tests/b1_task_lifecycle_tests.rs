@@ -247,7 +247,7 @@ pub(super) fn b1_profiles_server_with_config(
         config,
         None,
     )
-        .with_home_dir(Some(tmp.path().to_path_buf()))
+    .with_home_dir(Some(tmp.path().to_path_buf()))
     .with_task_sweep_tick(sweep_tick);
     (server, tmp)
 }
@@ -273,7 +273,12 @@ pub(super) async fn await_chat_message(mock: &ScriptedLlm, needle: &str) {
     mirri_test_support::wait_for::wait_for_async(
         std::time::Duration::from_secs(15),
         std::time::Duration::from_millis(25),
-        || mock.all_messages().to_string().contains(needle).then_some(()),
+        || {
+            mock.all_messages()
+                .to_string()
+                .contains(needle)
+                .then_some(())
+        },
     )
     .await
     .unwrap_or_else(|_| panic!("no chat call carried {needle:?}: {}", mock.all_messages()));

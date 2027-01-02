@@ -158,7 +158,8 @@ pub struct CollectedStream {
     /// The thinking blocks at block granularity (thinking-replay ADR-006):
     /// each `ThinkPart` closes one block and takes the credential that
     /// arrived for it, if any.
-    pub think_blocks: Vec<ThinkBlock>,    /// Thinking text that arrived as `ThinkDelta`s for a block that has not
+    pub think_blocks: Vec<ThinkBlock>,
+    /// Thinking text that arrived as `ThinkDelta`s for a block that has not
     /// closed yet. Closed blocks carry their text in `think_blocks`; this is
     /// the OPEN block only, so a stream that ends without its boundary still
     /// keeps the thinking the user already saw, in place.
@@ -197,7 +198,6 @@ impl CollectedStream {
             }
         }
     }
-
 }
 
 /// Consume an [`LlmEventStream`], collecting all data into a [`CollectedStream`].

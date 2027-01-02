@@ -617,7 +617,10 @@ pub(crate) fn task_belongs_to_workspace(task: &super::CronTask) -> bool {
 fn restored_tables(
     document: WorkspaceCronDocument,
     options: super::CronOptions,
-) -> (HashMap<String, super::CronTask>, HashMap<String, Vec<RunRecord>>) {
+) -> (
+    HashMap<String, super::CronTask>,
+    HashMap<String, Vec<RunRecord>>,
+) {
     let mut tasks = HashMap::new();
     let mut runs = document.runs;
     for mut task in document.tasks {
@@ -937,8 +940,11 @@ impl WorkspaceCronManager {
                 Some(interval) => super::ScheduleSpec::Interval(interval),
                 None => super::ScheduleSpec::Cron(&cron),
             };
-            let first =
-                super::CronManager::compute_schedule_next_fire_pub(&schedule, Utc::now(), tz.clone())?;
+            let first = super::CronManager::compute_schedule_next_fire_pub(
+                &schedule,
+                Utc::now(),
+                tz.clone(),
+            )?;
             let first_day = super::local_date(first, &tz);
             if ends_at < first_day {
                 return Err(super::CronError::InvalidExpression(
@@ -1866,9 +1872,9 @@ impl WorkspaceCronManager {
                 .runs
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            runs.values().flatten().any(|run| {
-                run.status.is_in_flight() && run.started_at < opened_before
-            })
+            runs.values()
+                .flatten()
+                .any(|run| run.status.is_in_flight() && run.started_at < opened_before)
         };
         if !any_running {
             return Vec::new();
@@ -2400,9 +2406,11 @@ mod tests {
         let back: RunRecord =
             serde_json::from_value(serde_json::to_value(&record).unwrap()).unwrap();
         assert_eq!(back, record);
-        assert_eq!(serde_json::to_value(&record).unwrap()["trigger"], "scheduled");
+        assert_eq!(
+            serde_json::to_value(&record).unwrap()["trigger"],
+            "scheduled"
+        );
     }
-
 
     /// The dev-only adapter over the real carrier crate: the trait is local
     /// to this crate, so the orphan rule allows implementing it for the
@@ -2452,8 +2460,10 @@ mod tests {
             workspace_id: &str,
             rows: &[ScheduledTaskRecord],
         ) -> anyhow::Result<()> {
-            let rows: Vec<mirri_cron_index::ScheduledTaskRow> =
-                rows.iter().map(mirri_cron_index::ScheduledTaskRow::from).collect();
+            let rows: Vec<mirri_cron_index::ScheduledTaskRow> = rows
+                .iter()
+                .map(mirri_cron_index::ScheduledTaskRow::from)
+                .collect();
             self.replace_workspace(workspace_id, &rows)
         }
     }
@@ -2470,10 +2480,7 @@ mod tests {
 
     impl mirri_os::SyncFs for RouteRecordingFs {
         fn read_text(&self, path: &Path) -> anyhow::Result<String> {
-            self.reads
-                .lock()
-                .unwrap()
-                .push(path.to_path_buf());
+            self.reads.lock().unwrap().push(path.to_path_buf());
             self.text
                 .clone()
                 .ok_or_else(|| anyhow::anyhow!("no seeded text"))
@@ -2545,12 +2552,14 @@ mod tests {
         );
         store.remove_files();
         let removals = fs.removals.lock().unwrap();
-        assert_eq!(removals.len(), 2, "tasks.json and its lock sibling are both routed");
+        assert_eq!(
+            removals.len(),
+            2,
+            "tasks.json and its lock sibling are both routed"
+        );
         drop(removals);
-        let not_found = anyhow::Error::new(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            "gone",
-        ));
+        let not_found =
+            anyhow::Error::new(std::io::Error::new(std::io::ErrorKind::NotFound, "gone"));
         assert!(is_not_found(&not_found));
         let other = anyhow::Error::new(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
@@ -3052,7 +3061,9 @@ mod tests {
         let boundary = Utc::now();
         // …and the run opens afterwards — it belongs to this process.
         assert!(matches!(
-            manager.try_open_run(&id, false, opener_for("run-live")).await,
+            manager
+                .try_open_run(&id, false, opener_for("run-live"))
+                .await,
             OpenRunOutcome::Opened(_)
         ));
 
@@ -3082,7 +3093,8 @@ mod tests {
     /// terminal state stays (ADR-021: a late hook never overwrites the
     /// finale).
     #[tokio::test]
-    async fn should_flip_a_run_between_running_and_waiting_approval_without_touching_terminal_states() {
+    async fn should_flip_a_run_between_running_and_waiting_approval_without_touching_terminal_states()
+     {
         let tmp = tempfile::tempdir().unwrap();
         let manager = std::sync::Arc::new(ws_manager(&tmp));
         let id = manager
@@ -3217,9 +3229,7 @@ mod tests {
         // The sweep boundary postdates the record (a previous process's
         // run, from this scheduler's point of view).
         let boundary = Utc::now();
-        let swept = manager
-            .fail_orphan_running_runs("进程重启", boundary)
-            .await;
+        let swept = manager.fail_orphan_running_runs("进程重启", boundary).await;
         assert_eq!(swept, vec![(id.clone(), "run-o".to_string())]);
         assert_eq!(manager.runs(&id)[0].status, RunStatus::Failed);
     }
@@ -3961,7 +3971,8 @@ mod tests {
     fn manager_round_trips_through_sqlite_index() {
         use mirri_cron_index::CronIndex;
         let dir = tempfile::tempdir().unwrap();
-        let index = std::sync::Arc::new(CronIndex::open(&dir.path().join("cron-index.db")).unwrap());
+        let index =
+            std::sync::Arc::new(CronIndex::open(&dir.path().join("cron-index.db")).unwrap());
         let manager = WorkspaceCronManager::open_with_index("ws-1", dir.path(), index.clone());
 
         let options = crate::cron::CronCreateOptions {

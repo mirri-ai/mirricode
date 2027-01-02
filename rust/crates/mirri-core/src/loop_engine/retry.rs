@@ -401,8 +401,8 @@ mod tests {
     use crate::message::{ThinkCredentialKind, ThinkCredentials};
 
     #[tokio::test]
-    async fn should_keep_each_blocks_credential_on_its_own_block_when_a_cut_lands_between_the_credentials_closure_and_the_next_block(
-    ) {
+    async fn should_keep_each_blocks_credential_on_its_own_block_when_a_cut_lands_between_the_credentials_closure_and_the_next_block()
+     {
         // Given a stream that closes block A with a signature, then starts
         // block B and delivers its text, and is CUT before B closes — B's
         // text is delivered to the user
@@ -1075,7 +1075,10 @@ mod tests {
 
         let error = result.expect_err("the auth failure must surface");
         match &error {
-            EngineError::ProviderAuthError { message, provider_id } => {
+            EngineError::ProviderAuthError {
+                message,
+                provider_id,
+            } => {
                 assert_eq!(
                     provider_id.as_deref(),
                     Some("openai"),

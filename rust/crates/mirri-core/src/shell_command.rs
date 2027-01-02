@@ -1116,11 +1116,14 @@ mod tests {
         target.process = Arc::clone(&process) as Arc<dyn DynOsProcess>;
 
         // When
-        let _ = run_shell_command(target, "echo hi", None, Duration::from_secs(30), |_| {})
-            .await;
+        let _ = run_shell_command(target, "echo hi", None, Duration::from_secs(30), |_| {}).await;
 
         // Then
-        let seen = process.seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let seen = process
+            .seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         assert_eq!(seen, vec![Some(stub_fence())]);
     }
 
@@ -1134,11 +1137,14 @@ mod tests {
         target.process = Arc::clone(&process) as Arc<dyn DynOsProcess>;
 
         // When
-        let _ = run_shell_command(target, "echo hi", None, Duration::from_secs(30), |_| {})
-            .await;
+        let _ = run_shell_command(target, "echo hi", None, Duration::from_secs(30), |_| {}).await;
 
         // Then
-        let seen = process.seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let seen = process
+            .seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         assert_eq!(seen, vec![None]);
     }
 }

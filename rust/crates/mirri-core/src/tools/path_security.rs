@@ -1124,8 +1124,7 @@ mod tests {
             panic!("a Git-Bash spelled in-workspace path must be Inside, got {classification:?}");
         };
         assert_eq!(
-            canonical,
-            native,
+            canonical, native,
             "the translated path names the same file the native spelling does"
         );
     }

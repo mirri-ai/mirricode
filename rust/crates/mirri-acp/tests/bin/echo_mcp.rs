@@ -31,7 +31,10 @@ fn main() {
         // A failed marker write must not turn into a silent hang: write
         // what happened to stderr and die loudly (best-effort — stderr is
         // captured by the transport, so the test's timeout is the backstop).
-        eprintln!("echo-mcp: cannot write pid file {}: {error}", path.display());
+        eprintln!(
+            "echo-mcp: cannot write pid file {}: {error}",
+            path.display()
+        );
         std::process::exit(1);
     }
     let stdin = std::io::stdin();

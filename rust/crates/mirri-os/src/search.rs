@@ -235,10 +235,7 @@ impl ContentSearch for RipgrepSearch {
 /// - A domain that no longer exists is dropped. The resolver memo lives as long
 ///   as the process (ADR-3), so a repository removed after discovery is still
 ///   in the memo — and rg fails the whole search on a missing path.
-fn effective_search_roots(
-    resolver: &SearchDomainResolver,
-    params: &SearchParams,
-) -> Vec<PathBuf> {
+fn effective_search_roots(resolver: &SearchDomainResolver, params: &SearchParams) -> Vec<PathBuf> {
     let roots = params.paths.clone();
     if params.include_ignored {
         return roots;
@@ -876,8 +873,7 @@ async fn search_with_ripgrep(
 ) -> anyhow::Result<SearchResult> {
     let roots = effective_search_roots(resolver, params);
     let skipped_ignored_paths = unsearched_ignored_paths(resolver, params);
-    let (rg_search_paths, rg_cwd, _resolve_roots) =
-        rg_invocation(&roots, params.glob.as_deref())?;
+    let (rg_search_paths, rg_cwd, _resolve_roots) = rg_invocation(&roots, params.glob.as_deref())?;
     let search_roots = roots;
 
     // files/count × exclude_line_pattern cannot be answered by rg's own
@@ -1952,7 +1948,11 @@ exit 0
         write_file(&repo, ".gitignore", "/node_modules/\n");
         write_file(&repo, "debug.log", "needle in the log\n");
         std::fs::create_dir_all(repo.join("node_modules")).unwrap();
-        write_file(&repo.join("node_modules"), "pkg.js", "needle in the package\n");
+        write_file(
+            &repo.join("node_modules"),
+            "pkg.js",
+            "needle in the package\n",
+        );
 
         // When the workspace root is searched
         let result = ContentSearch::search(&RipgrepSearch::new(), &search_params(root, "needle"))
@@ -1976,7 +1976,11 @@ exit 0
         let workspace = repo_workspace("/target/\n");
         let root = workspace.path();
         std::fs::create_dir_all(root.join("target")).unwrap();
-        write_file(&root.join("target"), "x.txt", "needle in the build output\n");
+        write_file(
+            &root.join("target"),
+            "x.txt",
+            "needle in the build output\n",
+        );
         std::fs::create_dir_all(root.join("src")).unwrap();
         write_file(&root.join("src"), "a.txt", "needle in the source\n");
 
@@ -2022,7 +2026,10 @@ exit 0
             outer.join("sub/x.txt").to_string_lossy().into_owned(),
         ];
         expected.sort();
-        assert_eq!(paths, expected, "overlapping domains must not double-report");
+        assert_eq!(
+            paths, expected,
+            "overlapping domains must not double-report"
+        );
         assert_eq!(result.total_matches, 2, "the inner file is counted once");
     }
 
@@ -2168,10 +2175,8 @@ exit 0
         mark_repo(&root.join("agg/product-a"));
 
         // When the search roots are expanded for the resolver
-        let roots = effective_search_roots(
-            &SearchDomainResolver::new(),
-            &search_params(root, "needle"),
-        );
+        let roots =
+            effective_search_roots(&SearchDomainResolver::new(), &search_params(root, "needle"));
 
         // Then the caller root stays first and its domain follows as an extra
         // argv path, in the same absolute form rg receives
@@ -2192,10 +2197,8 @@ exit 0
         mark_repo(&outer.join("sub"));
 
         // When the search roots are expanded
-        let roots = effective_search_roots(
-            &SearchDomainResolver::new(),
-            &search_params(root, "needle"),
-        );
+        let roots =
+            effective_search_roots(&SearchDomainResolver::new(), &search_params(root, "needle"));
 
         // Then only the covering domain is kept: the inner repository is
         // reachable through the outer domain's argv path

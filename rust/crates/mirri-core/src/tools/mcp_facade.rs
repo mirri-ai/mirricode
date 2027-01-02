@@ -19,10 +19,10 @@ use crate::tool::{
 };
 use crate::tool_registry::arg_converter::convert_tool_args;
 use crate::tool_registry::args_validator::ToolArgsValidator;
-use crate::tool_registry::{
-    LoadableState, ToolManager, CALL_DYNAMIC_TOOL_NAME, GET_DYNAMIC_TOOLS_NAME,
-};
 use crate::tool_registry::mcp_naming::qualify_tool_name;
+use crate::tool_registry::{
+    CALL_DYNAMIC_TOOL_NAME, GET_DYNAMIC_TOOLS_NAME, LoadableState, ToolManager,
+};
 use crate::turn_flow::TurnToolHandles;
 
 /// Resolved inner MCP target after expanding a `CallDynamicTool` call at prepare time.
@@ -59,9 +59,7 @@ pub(crate) fn expand_call_dynamic_for_prepare(
         .cloned()
         .unwrap_or_else(|| Value::Object(Default::default()));
     if !arguments.is_object() {
-        return Err(
-            "CallDynamicTool `arguments` must be a JSON object when provided.".to_string(),
-        );
+        return Err("CallDynamicTool `arguments` must be a JSON object when provided.".to_string());
     }
     let qualified = tools
         .resolve_mcp_qualified_name(namespace, local_tool)
@@ -223,7 +221,8 @@ impl Tool for GetDynamicToolsTool {
 
 /// `CallDynamicTool` — resolve namespace + tool name, validate args, execute MCP tool.
 pub struct CallDynamicToolTool {
-    #[allow(dead_code)] // Prepare-time expansion uses TurnToolHandles; kept for registry wiring symmetry.
+    #[allow(dead_code)]
+    // Prepare-time expansion uses TurnToolHandles; kept for registry wiring symmetry.
     tool_manager: Weak<RwLock<ToolManager>>,
 }
 
@@ -293,9 +292,8 @@ fn resolve_manager(
     if let Some(scope) = ctx.turn_scope.as_ref() {
         return Ok(Arc::clone(scope.tools()));
     }
-    weak.upgrade().ok_or_else(|| {
-        "MCP unified façade tools are not configured for this agent.".to_string()
-    })
+    weak.upgrade()
+        .ok_or_else(|| "MCP unified façade tools are not configured for this agent.".to_string())
 }
 
 fn format_get_dynamic_tools(
@@ -340,7 +338,10 @@ fn format_get_dynamic_tools(
                 continue;
             }
         }
-        by_server.entry(server).or_default().push((local, truncate_desc(desc)));
+        by_server
+            .entry(server)
+            .or_default()
+            .push((local, truncate_desc(desc)));
     }
 
     if by_server.is_empty() {
@@ -434,7 +435,8 @@ mod tests {
             }),
         );
         assert_eq!(
-            tm.resolve_mcp_qualified_name("atlassian", "jira_get_issue").as_deref(),
+            tm.resolve_mcp_qualified_name("atlassian", "jira_get_issue")
+                .as_deref(),
             Some(qualified.as_str())
         );
     }
@@ -464,10 +466,7 @@ mod tests {
             Err(err) => err,
             Ok(_) => panic!("expected policy absent rejection"),
         };
-        assert!(
-            err.contains("not available"),
-            "unexpected: {err}"
-        );
+        assert!(err.contains("not available"), "unexpected: {err}");
     }
 
     fn facade_tool_manager_with_atlassian_stub() -> (ToolManager, String) {
@@ -509,10 +508,7 @@ mod tests {
             "arguments": {}
         });
         match expand_call_dynamic_for_prepare(&tools, Some(&handles), &bad) {
-            Err(err) => assert!(
-                err.contains("invalid arguments"),
-                "unexpected: {err}"
-            ),
+            Err(err) => assert!(err.contains("invalid arguments"), "unexpected: {err}"),
             Ok(_) => panic!("expected schema validation error for missing required q"),
         }
     }

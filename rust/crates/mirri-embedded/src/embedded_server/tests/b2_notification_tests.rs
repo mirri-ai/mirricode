@@ -39,7 +39,7 @@ fn b2_server_with_factory(
     let config = Arc::new(RwLock::new(parsed));
     let server =
         EmbeddedServer::with_providers(manager, Some(factory), None, None, None, config, None)
-        .with_home_dir(Some(tmp.path().to_path_buf()))
+            .with_home_dir(Some(tmp.path().to_path_buf()))
             .with_task_sweep_tick(tick)
             .with_cron_tick(tick);
     (server, tmp)
@@ -890,7 +890,7 @@ async fn should_suppress_notifications_for_tasks_killed_at_session_close() {
         config,
         None,
     )
-        .with_home_dir(Some(tmp.path().to_path_buf()))
+    .with_home_dir(Some(tmp.path().to_path_buf()))
     .with_task_sweep_tick(Duration::from_millis(50));
     server_b
         .call_method("session.resume", json!({ "sessionId": &session_id }))
@@ -964,7 +964,7 @@ async fn should_suppress_notifications_when_print_mode_drains() {
         config,
         None,
     )
-        .with_home_dir(Some(tmp.path().to_path_buf()))
+    .with_home_dir(Some(tmp.path().to_path_buf()))
     .with_task_sweep_tick(Duration::from_millis(50));
     let created = server
         .call_method("session.create", json!({}))
@@ -1133,7 +1133,7 @@ async fn should_silently_reappend_undelivered_notifications_on_resume() {
         config,
         None,
     )
-        .with_home_dir(Some(tmp.path().to_path_buf()))
+    .with_home_dir(Some(tmp.path().to_path_buf()))
     .with_task_sweep_tick(Duration::from_millis(50));
     server_b
         .call_method("session.resume", json!({ "sessionId": &session_id }))
@@ -1632,7 +1632,7 @@ async fn should_not_create_an_llm_on_ticks_after_the_delivery_settles() {
         config,
         None,
     )
-        .with_home_dir(Some(tmp.path().to_path_buf()))
+    .with_home_dir(Some(tmp.path().to_path_buf()))
     .with_task_sweep_tick(Duration::from_millis(50));
     let created = server
         .call_method("session.create", json!({}))
@@ -1675,12 +1675,12 @@ async fn should_not_create_an_llm_on_ticks_after_the_delivery_settles() {
 /// existing cron e2e family uses).
 fn seed_overdue_cron_task(session: &mirri_core::SessionScope, session_id: &str, prompt: &str) {
     session.cron().restore_tasks([mirri_core::cron::CronTask {
-            session_id: session_id.to_string(),
-            recurring: false,
-            created_at: chrono::Utc::now() - chrono::Duration::minutes(10),
-            scope: mirri_core::cron::TaskScope::Session,
-            ..mirri_core::cron::cron_task_base("cron-b2", "* * * * *", prompt)
-        }]);
+        session_id: session_id.to_string(),
+        recurring: false,
+        created_at: chrono::Utc::now() - chrono::Duration::minutes(10),
+        scope: mirri_core::cron::TaskScope::Session,
+        ..mirri_core::cron::cron_task_base("cron-b2", "* * * * *", prompt)
+    }]);
     session.cron().set_next_fire_at(
         "cron-b2",
         Some(chrono::Utc::now() - chrono::Duration::minutes(1)),
@@ -1790,10 +1790,9 @@ fn seed_overdue_cron_task_with_recurring(
         created_at: chrono::Utc::now() - chrono::Duration::minutes(10),
         ..mirri_core::cron::cron_task_base(&id, "* * * * *", prompt)
     }]);
-    session.cron().set_next_fire_at(
-        &id,
-        Some(chrono::Utc::now() - chrono::Duration::minutes(1)),
-    );
+    session
+        .cron()
+        .set_next_fire_at(&id, Some(chrono::Utc::now() - chrono::Duration::minutes(1)));
     id
 }
 
@@ -1835,12 +1834,8 @@ async fn should_not_inject_a_held_fire_when_a_recurring_task_is_deleted_mid_turn
         .get_session(&SessionId::new(&session_id))
         .await
         .expect("session is live");
-    let task_id = seed_overdue_cron_task_with_recurring(
-        &session,
-        &session_id,
-        "check the deployment",
-        true,
-    );
+    let task_id =
+        seed_overdue_cron_task_with_recurring(&session, &session_id, "check the deployment", true);
 
     // Then across several ticks while the gate holds, the fire is held
     wait_for_held_fire(&server, &session_id, &task_id).await;
@@ -1873,11 +1868,7 @@ async fn should_not_inject_a_held_fire_when_a_recurring_task_is_deleted_mid_turn
         !all.contains("check the deployment"),
         "the deleted task's prompt must never reach the model: {all}"
     );
-    assert_eq!(
-        mock.chat_call_count(),
-        1,
-        "only the original busy turn ran"
-    );
+    assert_eq!(mock.chat_call_count(), 1, "only the original busy turn ran");
 }
 
 /// Given a busy main-agent turn with a one-shot cron fire already held,
@@ -1921,12 +1912,8 @@ async fn should_not_inject_a_held_one_shot_fire_when_its_task_is_deleted_after_f
         .get_session(&SessionId::new(&session_id))
         .await
         .expect("session is live");
-    let task_id = seed_overdue_cron_task_with_recurring(
-        &session,
-        &session_id,
-        "check the deployment",
-        false,
-    );
+    let task_id =
+        seed_overdue_cron_task_with_recurring(&session, &session_id, "check the deployment", false);
 
     // Then across several ticks while the gate holds, the fire is held
     wait_for_held_fire(&server, &session_id, &task_id).await;
@@ -1960,11 +1947,7 @@ async fn should_not_inject_a_held_one_shot_fire_when_its_task_is_deleted_after_f
         !all.contains("check the deployment"),
         "the deleted task's prompt must never reach the model: {all}"
     );
-    assert_eq!(
-        mock.chat_call_count(),
-        1,
-        "only the original busy turn ran"
-    );
+    assert_eq!(mock.chat_call_count(), 1, "only the original busy turn ran");
 }
 
 /// Given an idle session whose steer buffer holds a MIXED set (a user steer
@@ -2531,7 +2514,7 @@ async fn should_not_redeliver_a_subagent_notification_after_the_session_is_resum
         config,
         None,
     )
-        .with_home_dir(Some(tmp.path().to_path_buf()))
+    .with_home_dir(Some(tmp.path().to_path_buf()))
     .with_task_sweep_tick(Duration::from_millis(50));
     let created = server_a
         .call_method("session.create", json!({ "title": "resume no-replay" }))
@@ -2632,7 +2615,7 @@ async fn should_not_redeliver_a_subagent_notification_after_the_session_is_resum
         config,
         None,
     )
-        .with_home_dir(Some(tmp.path().to_path_buf()))
+    .with_home_dir(Some(tmp.path().to_path_buf()))
     .with_task_sweep_tick(Duration::from_millis(50));
     server_b
         .call_method("session.resume", json!({ "sessionId": &session_id }))
@@ -2691,7 +2674,7 @@ async fn should_not_redeliver_a_subagent_notification_after_the_session_is_resum
         config,
         None,
     )
-        .with_home_dir(Some(tmp.path().to_path_buf()))
+    .with_home_dir(Some(tmp.path().to_path_buf()))
     .with_task_sweep_tick(Duration::from_millis(50));
     server_c
         .call_method("session.resume", json!({ "sessionId": &session_id }))
@@ -3085,7 +3068,7 @@ async fn should_not_re_park_a_pre_fix_subagent_notification_steer_into_main_on_r
         parsed.default_model = Some(super::TEST_DEFAULT_MODEL.to_string());
         let config = Arc::new(RwLock::new(parsed));
         EmbeddedServer::with_providers(manager, None, None, None, None, config, None)
-        .with_home_dir(Some(tmp.path().to_path_buf()))
+            .with_home_dir(Some(tmp.path().to_path_buf()))
             .with_task_sweep_tick(Duration::from_millis(50))
     };
     let build_server_b = || {
@@ -3305,7 +3288,7 @@ async fn should_silently_reappend_a_notification_whose_steer_was_flushed_but_nev
         parsed.default_model = Some(super::TEST_DEFAULT_MODEL.to_string());
         let config = Arc::new(RwLock::new(parsed));
         EmbeddedServer::with_providers(manager, None, None, None, None, config, None)
-        .with_home_dir(Some(tmp.path().to_path_buf()))
+            .with_home_dir(Some(tmp.path().to_path_buf()))
             .with_task_sweep_tick(Duration::from_millis(50))
     };
     let build_server_b = || {
@@ -3639,7 +3622,7 @@ async fn should_silently_reappend_undelivered_subagent_notifications_on_resume()
         config,
         None,
     )
-        .with_home_dir(Some(tmp.path().to_path_buf()))
+    .with_home_dir(Some(tmp.path().to_path_buf()))
     .with_task_sweep_tick(Duration::from_millis(50));
     server_b
         .call_method("session.resume", json!({ "sessionId": &session_id }))
@@ -4624,9 +4607,10 @@ async fn seed_overdue_one_shot(
         created_at: chrono::Utc::now() - chrono::Duration::minutes(10),
         ..mirri_core::cron::cron_task_base(task_id, "* * * * *", prompt)
     }]);
-    session
-        .cron()
-        .set_next_fire_at(task_id, Some(chrono::Utc::now() - chrono::Duration::minutes(1)));
+    session.cron().set_next_fire_at(
+        task_id,
+        Some(chrono::Utc::now() - chrono::Duration::minutes(1)),
+    );
 }
 
 /// Given two sessions under ONE server sharing one scheduler tick, when
@@ -4734,7 +4718,10 @@ async fn should_hold_a_manual_trigger_while_the_session_is_busy_and_deliver_on_i
         .expect("send");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while mock.chat_call_count() < 1 {
-        assert!(tokio::time::Instant::now() < deadline, "the busy turn must start");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the busy turn must start"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
@@ -4745,17 +4732,18 @@ async fn should_hold_a_manual_trigger_while_the_session_is_busy_and_deliver_on_i
         .await
         .expect("session is live");
     session.cron().restore_tasks([mirri_core::cron::CronTask {
-            session_id: session_id.clone(),
-            recurring: true,
-            created_at: chrono::Utc::now() - chrono::Duration::minutes(10),
-            scope: mirri_core::cron::TaskScope::Session,
-            ..mirri_core::cron::cron_task_base("cron-gate", "*/5 * * * *", "gated manual fire")
-        }]);
+        session_id: session_id.clone(),
+        recurring: true,
+        created_at: chrono::Utc::now() - chrono::Duration::minutes(10),
+        scope: mirri_core::cron::TaskScope::Session,
+        ..mirri_core::cron::cron_task_base("cron-gate", "*/5 * * * *", "gated manual fire")
+    }]);
     // The natural schedule sits far in the future — only the manual
     // trigger can deliver this fire.
-    session
-        .cron()
-        .set_next_fire_at("cron-gate", Some(chrono::Utc::now() + chrono::Duration::days(1)));
+    session.cron().set_next_fire_at(
+        "cron-gate",
+        Some(chrono::Utc::now() + chrono::Duration::days(1)),
+    );
     drop(session);
 
     let triggered = server
@@ -4782,7 +4770,10 @@ async fn should_hold_a_manual_trigger_while_the_session_is_busy_and_deliver_on_i
     // Then the held fire is delivered on the first idle tick
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
-        if recorded_all(&mock).to_string().contains("gated manual fire") {
+        if recorded_all(&mock)
+            .to_string()
+            .contains("gated manual fire")
+        {
             break;
         }
         assert!(
@@ -4847,7 +4838,10 @@ async fn should_redeliver_a_held_fire_when_the_session_closes_and_reopens() {
         .expect("send");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while mock.chat_call_count() < 1 {
-        assert!(tokio::time::Instant::now() < deadline, "the busy turn must start");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the busy turn must start"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
@@ -4867,9 +4861,10 @@ async fn should_redeliver_a_held_fire_when_the_session_closes_and_reopens() {
         created_at: chrono::Utc::now() - chrono::Duration::minutes(10),
         ..mirri_core::cron::cron_task_base("cron-held", "* * * * *", "held across the close")
     }]);
-    session
-        .cron()
-        .set_next_fire_at("cron-held", Some(chrono::Utc::now() - chrono::Duration::minutes(2)));
+    session.cron().set_next_fire_at(
+        "cron-held",
+        Some(chrono::Utc::now() - chrono::Duration::minutes(2)),
+    );
     drop(session);
     // Let the scheduler tick: the fire is detected and held (never
     // injected while the gate holds).
@@ -4980,12 +4975,12 @@ async fn should_cascade_clear_held_fires_when_the_session_is_deleted() {
         .await
         .expect("session is live");
     session.cron().restore_tasks([mirri_core::cron::CronTask {
-            session_id: session_id.clone(),
-            recurring: true,
-            created_at: chrono::Utc::now() - chrono::Duration::minutes(10),
-            scope: mirri_core::cron::TaskScope::Session,
-            ..mirri_core::cron::cron_task_base("cron-doomed", "0 0 1 1 *", "never naturally")
-        }]);
+        session_id: session_id.clone(),
+        recurring: true,
+        created_at: chrono::Utc::now() - chrono::Duration::minutes(10),
+        scope: mirri_core::cron::TaskScope::Session,
+        ..mirri_core::cron::cron_task_base("cron-doomed", "0 0 1 1 *", "never naturally")
+    }]);
     session
         .cron()
         .hold_fire(mirri_core::cron::CronFire {
@@ -5000,7 +4995,7 @@ async fn should_cascade_clear_held_fires_when_the_session_is_deleted() {
             scheduled_at: None,
             late_by_ms: None,
             scope: mirri_core::cron::TaskScope::Session,
-        ended: false,
+            ended: false,
         })
         .await;
     drop(session);
@@ -5017,7 +5012,9 @@ async fn should_cascade_clear_held_fires_when_the_session_is_deleted() {
     // task, and the whole wire log left with it (the V4 cascade criterion:
     // the deletion path took the session, not a bare task remove).
     let manager = server.session_manager();
-    let session_dir = manager.persistence().session_dir(&SessionId::new(&session_id));
+    let session_dir = manager
+        .persistence()
+        .session_dir(&SessionId::new(&session_id));
     assert!(
         !session_dir.is_dir(),
         "the deleted session's directory must be gone: {}",
@@ -5064,7 +5061,10 @@ async fn should_merge_a_new_due_fire_into_the_held_one_while_busy() {
         .expect("send");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while mock.chat_call_count() < 1 {
-        assert!(tokio::time::Instant::now() < deadline, "the busy turn must start");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the busy turn must start"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
@@ -5076,12 +5076,12 @@ async fn should_merge_a_new_due_fire_into_the_held_one_while_busy() {
         .await
         .expect("session is live");
     session.cron().restore_tasks([mirri_core::cron::CronTask {
-            session_id: session_id.clone(),
-            recurring: true,
-            created_at: chrono::Utc::now() - chrono::Duration::minutes(10),
-            scope: mirri_core::cron::TaskScope::Session,
-            ..mirri_core::cron::cron_task_base("cron-merge", "* * * * *", "merge me")
-        }]);
+        session_id: session_id.clone(),
+        recurring: true,
+        created_at: chrono::Utc::now() - chrono::Duration::minutes(10),
+        scope: mirri_core::cron::TaskScope::Session,
+        ..mirri_core::cron::cron_task_base("cron-merge", "* * * * *", "merge me")
+    }]);
     session
         .cron()
         .set_next_fire_at("cron-merge", Some(chrono::Utc::now()));
@@ -5258,7 +5258,10 @@ async fn should_report_held_true_when_a_manual_trigger_queues_behind_a_busy_turn
         .expect("send");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while mock.chat_call_count() < 1 {
-        assert!(tokio::time::Instant::now() < deadline, "the busy turn must start");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the busy turn must start"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
@@ -5268,15 +5271,16 @@ async fn should_report_held_true_when_a_manual_trigger_queues_behind_a_busy_turn
         .await
         .expect("session is live");
     session.cron().restore_tasks([mirri_core::cron::CronTask {
-            session_id: session_id.clone(),
-            recurring: true,
-            created_at: chrono::Utc::now() - chrono::Duration::minutes(10),
-            scope: mirri_core::cron::TaskScope::Session,
-            ..mirri_core::cron::cron_task_base("cron-key", "*/5 * * * *", "gated manual fire")
-        }]);
-    session
-        .cron()
-        .set_next_fire_at("cron-key", Some(chrono::Utc::now() + chrono::Duration::days(1)));
+        session_id: session_id.clone(),
+        recurring: true,
+        created_at: chrono::Utc::now() - chrono::Duration::minutes(10),
+        scope: mirri_core::cron::TaskScope::Session,
+        ..mirri_core::cron::cron_task_base("cron-key", "*/5 * * * *", "gated manual fire")
+    }]);
+    session.cron().set_next_fire_at(
+        "cron-key",
+        Some(chrono::Utc::now() + chrono::Duration::days(1)),
+    );
     drop(session);
 
     // When the trigger runs while the turn holds the flow (busy branch)
@@ -5300,7 +5304,10 @@ async fn should_report_held_true_when_a_manual_trigger_queues_behind_a_busy_turn
     release.send(()).expect("the gate receiver is alive");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
-        if recorded_all(&mock).to_string().contains("gated manual fire") {
+        if recorded_all(&mock)
+            .to_string()
+            .contains("gated manual fire")
+        {
             break;
         }
         assert!(

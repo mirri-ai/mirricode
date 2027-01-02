@@ -146,7 +146,9 @@ mod tests {
     #[test]
     fn should_return_immediately_when_condition_holds() {
         let started = Instant::now();
-        let result = wait_for(Duration::from_secs(10), Duration::from_millis(1), || Some(42));
+        let result = wait_for(Duration::from_secs(10), Duration::from_millis(1), || {
+            Some(42)
+        });
         assert_eq!(result.expect("condition holds"), 42);
         assert!(
             started.elapsed() < Duration::from_secs(5),
@@ -165,9 +167,11 @@ mod tests {
     #[tokio::test]
     async fn should_return_immediately_when_the_async_condition_holds() {
         let started = std::time::Instant::now();
-        let result = wait_for_async(Duration::from_secs(10), Duration::from_millis(1), || Some(7))
-            .await
-            .expect("condition holds");
+        let result = wait_for_async(Duration::from_secs(10), Duration::from_millis(1), || {
+            Some(7)
+        })
+        .await
+        .expect("condition holds");
         assert_eq!(result, 7);
         assert!(started.elapsed() < Duration::from_secs(5), "must not wait");
     }
@@ -202,18 +206,15 @@ mod tests {
         // Given a counter that only reaches 2 after the first poll
         let polls = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
         // When polled through wait_for_async_result
-        let result = wait_for_async_result(
-            Duration::from_secs(2),
-            Duration::from_millis(1),
-            || {
+        let result =
+            wait_for_async_result(Duration::from_secs(2), Duration::from_millis(1), || {
                 let polls = std::sync::Arc::clone(&polls);
                 async move {
                     let seen = polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                     (seen >= 2).then_some(seen)
                 }
-            },
-        )
-        .await;
+            })
+            .await;
         // Then the second poll's value is returned
         assert_eq!(result.expect("the async predicate holds"), 2);
     }

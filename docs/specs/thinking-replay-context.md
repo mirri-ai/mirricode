@@ -17,7 +17,7 @@
 | Anthropic SSE 调度：`thinking_delta` → `ThinkDelta`；**`signature_delta` 落入 `_ => Vec::new()` 被丢弃**；`redacted_thinking` 块类型未处理 | `rust/crates/mirri-kosong/src/streaming.rs:394`（thinking_delta）、`rust/crates/mirri-kosong/src/streaming.rs:413`（签名/未识别增量丢弃） |
 | OpenAI 兼容 SSE 调度：`reasoning_content` 增量 → `ThinkDelta`（仅出站方向；请求侧无此字段） | `rust/crates/mirri-kosong/src/openai.rs:201` |
 | Google SSE 调度：`thought: true` part 的 `text` → `ThinkDelta`；**`thoughtSignature` 字段未读取** | `rust/crates/mirri-kosong/src/google.rs:206`（process_part）、`rust/crates/mirri-kosong/src/google.rs:209`（thought 分支） |
-| OpenAI Responses SSE 调度：`response.reasoning.delta` → `ThinkDelta`；**`response.output_item.done` 的 `encrypted_content` 未读取**（调度器只处理 text/tool_call/output_item.added/completed/incomplete 六类） | `rust/crates/mirri-kosong/src/openai_responses.rs:150`（事件路由表） |
+| OpenAI Responses SSE 调度：`response.reasoning.delta` / `response.reasoning_summary_text.delta` → `ThinkDelta`；零 delta 时 `response.reasoning_summary_text.done` / `response.output_item.done`（reasoning 的 `summary`）可 fallback 一次全文；流式 `output_item.done` **不**读 `encrypted_content`，`encrypted_content` 仍仅 `response.completed` 的 `output[]` reasoning 项 | `rust/crates/mirri-kosong/src/openai_responses.rs`（`OpenAIResponsesDispatcher` 路由表） |
 | 共享泵：`ThinkDelta` 缓冲、`ThinkPart` 块级发射（顺序保持） | `rust/crates/mirri-embedded/src/providers/convert.rs:107`、`rust/crates/mirri-embedded/src/providers/convert.rs:226` |
 | 引擎侧收集：`ThinkPart` 归并进 `think_parts`，`ChatResult.think_text` 整段返回 | `rust/crates/mirri-core/src/loop_engine/shared.rs:281`、`rust/crates/mirri-core/src/loop_engine/retry.rs:154` |
 | 步落账：非空 `think_text` 记为 `LoopEvent::ThinkPart`，先于正文记录（顺序：think → text） | `rust/crates/mirri-core/src/loop_engine/turn_step.rs:722` |

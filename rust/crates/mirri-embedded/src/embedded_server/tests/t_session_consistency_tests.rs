@@ -1638,4 +1638,3 @@ fn journal_turn_ended_reasons(
         })
         .collect()
 }
-

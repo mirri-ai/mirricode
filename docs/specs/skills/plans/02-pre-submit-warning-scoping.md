@@ -536,6 +536,12 @@ git commit -m "chore: changeset for pre-submit warning scoping fix"
 
 Task 1 → Task 2 → Task 3 串行（接口依赖：Task 2/3 消费 Task 1 的产物；Task 3 修改的 `applyTextToEditor` 在 Task 2 同一文件附近）。Task 4 依赖前三个全部完成。无并行批次。
 
+## 执行状态
+
+- **状态：** ✅ 已落地（主线代码树；对应 G8 / SDR-007 / ADR-009）。
+- **证据：** `apps/mirri-web/src/lib/skillMention.ts`（`collectSkillMentionAttrs`、`backfillSkillMentionTargets`）；`inlineReferences.ts`（`findInvalidSkillMentionAttrs`）；`Composer.vue` 警示/移除换轨；`findInvalidInlineReferences` / `removeInvalidInlineReferences` 已退役。
+- **验证：** `apps/mirri-web` typecheck + vitest（`skill-mention.test.ts`、`inline-references.test.ts`）。
+
 ## Self-Review 结论
 
 - **Spec 覆盖**：ADR-009 决策 1（节点校验）→ Task 1+2；决策 2（紧凑 token 退役 + 草稿回填）→ Task 3（含初始挂载的一次性 skills 就绪回填，堵住刷新窗口的草稿降级）；SDR-007「移除永不触碰普通文本」→ Task 2 `removeInvalidRefs` 两阶段节点删除。`with_skills` 回放路径不受影响（无任务，符合 ADR「不受影响」断言）。

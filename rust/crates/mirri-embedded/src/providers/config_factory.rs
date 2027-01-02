@@ -72,7 +72,11 @@ impl ConfigAwareLlmFactory {
     /// home-scoped consumers in `home` (when given).
     pub fn new(config: Arc<RwLock<ServerConfig>>, home: Option<PathBuf>) -> Self {
         let credentials = resolve_credential_store(home.as_deref());
-        Self { config, home, credentials }
+        Self {
+            config,
+            home,
+            credentials,
+        }
     }
 
     /// Resolve a known alias through its configured provider and construct
@@ -162,7 +166,7 @@ impl ConfigAwareLlmFactory {
                             "provider '{provider_id}' has no base URL configured; please configure a \
                              base URL for provider '{provider_id}' (Settings → Providers → \
                              {provider_id}, or the baseUrl field in config.toml)",
-                        ))
+                        ));
                     }
                 },
             },
@@ -591,7 +595,10 @@ const FIRST_PARTY_PROVIDER_IDS: &[&str] = &[
 /// missing-base-url configuration error). The official endpoints mirror
 /// the static defaults [`ProviderLlmFactory`] served for the env-driven
 /// path.
-pub(crate) fn first_party_default_base_url(provider_id: &str, provider_type: &str) -> Option<String> {
+pub(crate) fn first_party_default_base_url(
+    provider_id: &str,
+    provider_type: &str,
+) -> Option<String> {
     if !FIRST_PARTY_PROVIDER_IDS.contains(&provider_id) {
         return None;
     }
@@ -605,8 +612,6 @@ pub(crate) fn first_party_default_base_url(provider_id: &str, provider_type: &st
         _ => None,
     }
 }
-
-
 
 /// The explicit-credentials configuration error (#186): the engine only
 /// uses credentials the user explicitly configured (the credential store
@@ -834,7 +839,10 @@ mod tests {
         let factory = ConfigAwareLlmFactory::new(
             alias_config(ProviderEntry {
                 r#type: Some("openai".to_string()),
-                env: Some(HashMap::from([("OPENAI_API_KEY".to_string(), "sk-test".to_string())])),
+                env: Some(HashMap::from([(
+                    "OPENAI_API_KEY".to_string(),
+                    "sk-test".to_string(),
+                )])),
                 base_url: Some("https://proxy.example.com".to_string()),
                 ..Default::default()
             }),
@@ -861,7 +869,10 @@ mod tests {
             alias_config_with_model(
                 ProviderEntry {
                     r#type: Some("openai".to_string()),
-                    env: Some(HashMap::from([("OPENAI_API_KEY".to_string(), "sk-test".to_string())])),
+                    env: Some(HashMap::from([(
+                        "OPENAI_API_KEY".to_string(),
+                        "sk-test".to_string(),
+                    )])),
                     base_url: Some("https://proxy.example.com".to_string()),
                     ..Default::default()
                 },
@@ -892,7 +903,10 @@ mod tests {
                 "kimi",
                 ProviderEntry {
                     r#type: Some("kimi".to_string()),
-                    env: Some(HashMap::from([("MIRRI_API_KEY".to_string(), "kimi-test".to_string())])),
+                    env: Some(HashMap::from([(
+                        "MIRRI_API_KEY".to_string(),
+                        "kimi-test".to_string(),
+                    )])),
                     ..Default::default()
                 },
                 "kimi-latest",
@@ -955,7 +969,9 @@ mod tests {
 
         // Then the creation failed with the guidance — the provider is
         // named, the action text is there, and never the env-var face
-        let err = result.err().expect("the external failure must fail creation");
+        let err = result
+            .err()
+            .expect("the external failure must fail creation");
         assert!(err.contains("rakuten"), "the provider is named: {err}");
         assert!(
             err.contains("resource_name") || err.contains("az login"),
@@ -1060,7 +1076,10 @@ mod tests {
         let factory = ConfigAwareLlmFactory::new(
             alias_config(ProviderEntry {
                 r#type: Some("openai".to_string()),
-                env: Some(HashMap::from([("OPENAI_API_KEY".to_string(), "sk-test".to_string())])),
+                env: Some(HashMap::from([(
+                    "OPENAI_API_KEY".to_string(),
+                    "sk-test".to_string(),
+                )])),
                 ..Default::default()
             }),
             Some(home.path().to_path_buf()),
@@ -1095,7 +1114,10 @@ mod tests {
         let factory = ConfigAwareLlmFactory::new(
             official_openai_config(ProviderEntry {
                 r#type: Some("openai".to_string()),
-                env: Some(HashMap::from([("OPENAI_API_KEY".to_string(), "sk-test".to_string())])),
+                env: Some(HashMap::from([(
+                    "OPENAI_API_KEY".to_string(),
+                    "sk-test".to_string(),
+                )])),
                 ..Default::default()
             }),
             Some(home.path().to_path_buf()),
@@ -1113,7 +1135,7 @@ mod tests {
 
     #[test]
     fn should_create_llm_with_the_default_base_url_when_the_provider_is_official_anthropic_or_google()
-    {
+     {
         // Given configs whose aliases resolve through the first-party
         // `anthropic` and `google-genai` providers with no baseUrl
         let _guard = mirri_test_support::env::lock();
@@ -1148,7 +1170,9 @@ mod tests {
             // When an LLM is created for the alias
             let llm = factory
                 .create_llm(&first_party_agent_config(provider_id))
-                .unwrap_or_else(|e| panic!("the official {provider_id} provider keeps its default base URL: {e}"));
+                .unwrap_or_else(|e| {
+                    panic!("the official {provider_id} provider keeps its default base URL: {e}")
+                });
 
             // Then the adapter was built
             assert_eq!(llm.model_name(), "GLM-5.3-Coding");
@@ -1168,7 +1192,10 @@ mod tests {
                 r#type: Some("openai".to_string()),
                 env: Some(HashMap::from([
                     ("OPENAI_API_KEY".to_string(), "sk-test".to_string()),
-                    ("OPENAI_BASE_URL".to_string(), "https://gw.example.test/v1".to_string()),
+                    (
+                        "OPENAI_BASE_URL".to_string(),
+                        "https://gw.example.test/v1".to_string(),
+                    ),
                 ])),
                 ..Default::default()
             }),
@@ -1332,7 +1359,9 @@ mod tests {
         store
             .set(
                 "rakuten",
-                mirri_credentials::CredentialValue::Key { key: "store-key".into() },
+                mirri_credentials::CredentialValue::Key {
+                    key: "store-key".into(),
+                },
             )
             .expect("store set");
         let factory = ConfigAwareLlmFactory::new(
@@ -1406,7 +1435,10 @@ mod tests {
             err.contains("rakuten") && err.contains("credential"),
             "the error names the provider and the missing credential: {err}"
         );
-        assert!(!err.contains("MIRRI_API_KEY"), "never the env-var face: {err}");
+        assert!(
+            !err.contains("MIRRI_API_KEY"),
+            "never the env-var face: {err}"
+        );
         let requests = server.received_requests().await.expect("requests");
         assert_eq!(
             requests.len(),
@@ -1599,7 +1631,9 @@ mod tests {
         store
             .set(
                 "kimi",
-                mirri_credentials::CredentialValue::Key { key: "store-key".into() },
+                mirri_credentials::CredentialValue::Key {
+                    key: "store-key".into(),
+                },
             )
             .expect("store set");
         let factory = ConfigAwareLlmFactory::new(
@@ -1669,7 +1703,10 @@ mod tests {
         let factory = ConfigAwareLlmFactory::new(
             alias_config(ProviderEntry {
                 r#type: Some("openai".to_string()),
-                env: Some(HashMap::from([("OPENAI_API_KEY".to_string(), "sk-test".to_string())])),
+                env: Some(HashMap::from([(
+                    "OPENAI_API_KEY".to_string(),
+                    "sk-test".to_string(),
+                )])),
                 ..Default::default()
             }),
             Some(home.path().to_path_buf()),
@@ -1712,7 +1749,10 @@ mod tests {
         let factory = ConfigAwareLlmFactory::new(
             alias_config(ProviderEntry {
                 r#type: Some("openai".to_string()),
-                env: Some(HashMap::from([("OPENAI_API_KEY".to_string(), "sk-test".to_string())])),
+                env: Some(HashMap::from([(
+                    "OPENAI_API_KEY".to_string(),
+                    "sk-test".to_string(),
+                )])),
                 base_url: Some("https://proxy.example.com".to_string()),
                 ..Default::default()
             }),
@@ -1745,7 +1785,10 @@ mod tests {
         let factory = ConfigAwareLlmFactory::new(
             alias_config(ProviderEntry {
                 r#type: Some("openai".to_string()),
-                env: Some(HashMap::from([("OPENAI_API_KEY".to_string(), "sk-test".to_string())])),
+                env: Some(HashMap::from([(
+                    "OPENAI_API_KEY".to_string(),
+                    "sk-test".to_string(),
+                )])),
                 base_url: Some("https://proxy.example.com".to_string()),
                 ..Default::default()
             }),
@@ -1778,7 +1821,10 @@ mod tests {
         let factory = ConfigAwareLlmFactory::new(
             alias_config(ProviderEntry {
                 r#type: Some("openai".to_string()),
-                env: Some(HashMap::from([("OPENAI_API_KEY".to_string(), "sk-test".to_string())])),
+                env: Some(HashMap::from([(
+                    "OPENAI_API_KEY".to_string(),
+                    "sk-test".to_string(),
+                )])),
                 ..Default::default()
             }),
             Some(home.path().to_path_buf()),
@@ -1868,7 +1914,10 @@ mod tests {
         let factory = ConfigAwareLlmFactory::new(
             alias_config(ProviderEntry {
                 r#type: Some("anthropic".to_string()),
-                env: Some(HashMap::from([("ANTHROPIC_API_KEY".to_string(), "sk-test".to_string())])),
+                env: Some(HashMap::from([(
+                    "ANTHROPIC_API_KEY".to_string(),
+                    "sk-test".to_string(),
+                )])),
                 base_url: Some(format!("{}/v1", server.uri())),
                 ..Default::default()
             }),
@@ -1908,7 +1957,10 @@ mod tests {
         let factory = ConfigAwareLlmFactory::new(
             alias_config(ProviderEntry {
                 r#type: Some("anthropic".to_string()),
-                env: Some(HashMap::from([("ANTHROPIC_API_KEY".to_string(), "sk-test".to_string())])),
+                env: Some(HashMap::from([(
+                    "ANTHROPIC_API_KEY".to_string(),
+                    "sk-test".to_string(),
+                )])),
                 base_url: Some(format!("{}/v1", server.uri())),
                 media_file_refs: Some(false),
                 ..Default::default()
@@ -2188,7 +2240,8 @@ mod tests {
     }
 
     #[test]
-    fn should_attach_a_thinking_intent_resolved_from_the_provider_endpoint_when_building_an_openai_adapter() {
+    fn should_attach_a_thinking_intent_resolved_from_the_provider_endpoint_when_building_an_openai_adapter()
+     {
         // Given a config whose openai-type provider points at MiMo's endpoint
         // And an agent asking for an explicit off
         let home = tempfile::tempdir().expect("tempdir");
@@ -2223,5 +2276,4 @@ mod tests {
             .expect("request builds");
         assert_eq!(request["thinking"], serde_json::json!({"type": "disabled"}));
     }
-
 }

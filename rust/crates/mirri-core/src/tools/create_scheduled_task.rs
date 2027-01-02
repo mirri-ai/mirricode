@@ -378,7 +378,8 @@ impl Tool for CreateScheduledTaskTool {
                     // pretending a creation was raised.
                     let Some(creator) = creator else {
                         return ToolResult::error(
-                            "CreateScheduledTask 未接入宿主创建器（无法创建工作区定时任务）".to_string(),
+                            "CreateScheduledTask 未接入宿主创建器（无法创建工作区定时任务）"
+                                .to_string(),
                         );
                     };
                     match creator.create(draft).await {
@@ -501,9 +502,8 @@ mod tests {
         fn create(
             &self,
             draft: ScheduledTaskDraft,
-        ) -> std::pin::Pin<
-            Box<dyn std::future::Future<Output = Result<String, String>> + Send + '_>,
-        > {
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send + '_>>
+        {
             Box::pin(async move {
                 self.0.lock().unwrap().push(draft);
                 Ok("cron-created-1".to_string())
@@ -649,8 +649,7 @@ mod tests {
     /// the documented refusal answers before anything else.
     #[tokio::test]
     async fn should_refuse_creations_when_scheduling_is_disabled() {
-        let tool = CreateScheduledTaskTool::new("ws".to_string())
-            .with_scheduling_disabled(true);
+        let tool = CreateScheduledTaskTool::new("ws".to_string()).with_scheduling_disabled(true);
         let execution = tool
             .resolve_execution(serde_json::json!({"cron": "0 9 * * *", "prompt": "p"}))
             .expect("resolve");

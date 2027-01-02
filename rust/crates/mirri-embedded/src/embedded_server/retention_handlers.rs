@@ -450,8 +450,7 @@ impl EmbeddedServer {
                     .list_ids(&manager.metadata_workspace_id())
                     .await
                 {
-                    let Some(record) =
-                        manager.metadata_store().get(&SessionId::new(&row_id)).await
+                    let Some(record) = manager.metadata_store().get(&SessionId::new(&row_id)).await
                     else {
                         continue;
                     };

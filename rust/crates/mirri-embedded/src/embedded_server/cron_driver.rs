@@ -301,7 +301,12 @@ impl EmbeddedServer {
             // the concurrency skip) and spawns the execution turn — the
             // same fire-and-forget posture the dispatch answers with.
             let spawner = self.workspace_run_spawner();
-            spawner.execute(&workspace_id, &params.task_id, mirri_core::cron::RunTrigger::RunNow, None);
+            spawner.execute(
+                &workspace_id,
+                &params.task_id,
+                mirri_core::cron::RunTrigger::RunNow,
+                None,
+            );
             self.emit_server_event(mirri_core::ServerEvent::CronWorkspaceChanged { workspace_id });
             return super::responses::to_result(super::responses::CronTriggerResult {
                 triggered: true,
@@ -390,26 +395,26 @@ impl EmbeddedServer {
             // [`spawn_held_redelivery`] — the abort of the very turn the
             // fire queued behind must not strand it).
             spawn_held_redelivery(SpawnHeldRedeliveryInputs {
-        registry: Arc::clone(&self.registry),
-        turn_flows: Arc::clone(&self.turn_flows),
-        activity_trackers: Arc::clone(&self.activity_trackers),
-        steer_buffers: Arc::clone(&self.steer_buffers),
-        compaction_handles: Arc::clone(&self.compaction_handles),
-        usage_model_key_handles: Arc::clone(&self.usage_model_key_handles),
-        llm_factory: self.llm_factory.clone(),
-        in_flight_turns: Arc::clone(&self.in_flight_turns),
-        index: self.session_index(),
-        flag_registry: Arc::clone(self.flag_registry()),
-        goal_chain_states: Arc::clone(&self.goal_chain_states),
-        goal_chain_resources: self.goal_chain_resources(),
-        provider_auth_failures: Arc::clone(&self.provider_auth_failures),
-        server_config: Arc::clone(&self.config),
-        turn_stall_timeout: self.turn_stall_timeout,
-        turn_backstop_timeout: self.turn_backstop_timeout,
-        tool_result_home: self.home_dir().map(ToOwned::to_owned),
-        sid: session_id.clone(),
-        target_agent_id: target_agent_id.clone(),
-    });
+                registry: Arc::clone(&self.registry),
+                turn_flows: Arc::clone(&self.turn_flows),
+                activity_trackers: Arc::clone(&self.activity_trackers),
+                steer_buffers: Arc::clone(&self.steer_buffers),
+                compaction_handles: Arc::clone(&self.compaction_handles),
+                usage_model_key_handles: Arc::clone(&self.usage_model_key_handles),
+                llm_factory: self.llm_factory.clone(),
+                in_flight_turns: Arc::clone(&self.in_flight_turns),
+                index: self.session_index(),
+                flag_registry: Arc::clone(self.flag_registry()),
+                goal_chain_states: Arc::clone(&self.goal_chain_states),
+                goal_chain_resources: self.goal_chain_resources(),
+                provider_auth_failures: Arc::clone(&self.provider_auth_failures),
+                server_config: Arc::clone(&self.config),
+                turn_stall_timeout: self.turn_stall_timeout,
+                turn_backstop_timeout: self.turn_backstop_timeout,
+                tool_result_home: self.home_dir().map(ToOwned::to_owned),
+                sid: session_id.clone(),
+                target_agent_id: target_agent_id.clone(),
+            });
             return super::responses::to_result(super::responses::CronTriggerResult {
                 triggered: true,
                 task_id: params.task_id,
@@ -458,29 +463,29 @@ impl EmbeddedServer {
             };
             let flow_config = cron_flow_config(&session, &target_agent_id, &server_config).await;
             inject_cron_prompt(InjectCronPromptInputs {
-        registry: &registry,
-        turn_flows: &turn_flows,
-        activity_trackers: &activity_trackers,
-        steer_buffers: &steer_buffers,
-        compaction_handles: &compaction_handles,
-        usage_model_key_handles: &usage_model_key_handles,
-        llm_factory: &llm_factory,
-        in_flight_turns: &in_flight_turns,
-        index: settle_index,
-        flag_registry: &flag_registry,
-        goal_chain_states: &goal_chain_states,
-        goal_chain_resources: &goal_chain_resources,
-        provider_auth_failures: &provider_auth_failures,
-        session_id: &session_id,
-        target_agent_id: &target_agent_id,
-        flow_config,
-        fire,
-        reject_asks: fire_reject_asks,
-        workspace_run: fire_is_workspace,
-        turn_stall_timeout,
-        turn_backstop_timeout,
-        tool_result_home,
-    })
+                registry: &registry,
+                turn_flows: &turn_flows,
+                activity_trackers: &activity_trackers,
+                steer_buffers: &steer_buffers,
+                compaction_handles: &compaction_handles,
+                usage_model_key_handles: &usage_model_key_handles,
+                llm_factory: &llm_factory,
+                in_flight_turns: &in_flight_turns,
+                index: settle_index,
+                flag_registry: &flag_registry,
+                goal_chain_states: &goal_chain_states,
+                goal_chain_resources: &goal_chain_resources,
+                provider_auth_failures: &provider_auth_failures,
+                session_id: &session_id,
+                target_agent_id: &target_agent_id,
+                flow_config,
+                fire,
+                reject_asks: fire_reject_asks,
+                workspace_run: fire_is_workspace,
+                turn_stall_timeout,
+                turn_backstop_timeout,
+                tool_result_home,
+            })
             .await;
         });
         super::responses::to_result(super::responses::CronTriggerResult {
@@ -858,29 +863,29 @@ pub(super) async fn schedule_session_cron_pass(
         // `EmbeddedServer::turn_flow_config_for`.
         let flow_config = cron_flow_config(&session, &target_agent_id, &server_config).await;
         inject_cron_prompt(InjectCronPromptInputs {
-        registry: &registry,
-        turn_flows: &turn_flows,
-        activity_trackers: &activity_trackers,
-        steer_buffers: &steer_buffers,
-        compaction_handles: &compaction_handles,
-        usage_model_key_handles: &usage_model_key_handles,
-        llm_factory: &llm_factory,
-        in_flight_turns: &in_flight_turns,
-        index: settle_index.clone(),
-        flag_registry: &flag_registry,
-        goal_chain_states: &goal_chain_states,
-        goal_chain_resources: &goal_chain_resources,
-        provider_auth_failures: &provider_auth_failures,
-        session_id: &sid,
-        target_agent_id: &target_agent_id,
-        flow_config,
-        fire: fire.clone(),
-        reject_asks: fire_reject_asks_for(&session, &fire),
-        workspace_run: fire.is_workspace(),
-        turn_stall_timeout,
-        turn_backstop_timeout,
-        tool_result_home: tool_result_home.clone(),
-    })
+            registry: &registry,
+            turn_flows: &turn_flows,
+            activity_trackers: &activity_trackers,
+            steer_buffers: &steer_buffers,
+            compaction_handles: &compaction_handles,
+            usage_model_key_handles: &usage_model_key_handles,
+            llm_factory: &llm_factory,
+            in_flight_turns: &in_flight_turns,
+            index: settle_index.clone(),
+            flag_registry: &flag_registry,
+            goal_chain_states: &goal_chain_states,
+            goal_chain_resources: &goal_chain_resources,
+            provider_auth_failures: &provider_auth_failures,
+            session_id: &sid,
+            target_agent_id: &target_agent_id,
+            flow_config,
+            fire: fire.clone(),
+            reject_asks: fire_reject_asks_for(&session, &fire),
+            workspace_run: fire.is_workspace(),
+            turn_stall_timeout,
+            turn_backstop_timeout,
+            tool_result_home: tool_result_home.clone(),
+        })
         .await;
         // The injection turn settled (or never started) — clear the
         // hold (C.4's write-before-inject settle). M3: the early-exit
@@ -926,7 +931,29 @@ struct InjectAndClearHeldInputs<'a> {
 /// (C.4's write-before-inject settle). The drain's per-fire body, split out
 /// so the abort-time redelivery below can reuse it verbatim.
 async fn inject_and_clear_held(inputs: InjectAndClearHeldInputs<'_>) {
-    let InjectAndClearHeldInputs { registry, turn_flows, activity_trackers, steer_buffers, compaction_handles, usage_model_key_handles, llm_factory, in_flight_turns, index, flag_registry, goal_chain_states, goal_chain_resources, provider_auth_failures, server_config, turn_stall_timeout, turn_backstop_timeout, tool_result_home, sid, target_agent_id, fire, session } = inputs;
+    let InjectAndClearHeldInputs {
+        registry,
+        turn_flows,
+        activity_trackers,
+        steer_buffers,
+        compaction_handles,
+        usage_model_key_handles,
+        llm_factory,
+        in_flight_turns,
+        index,
+        flag_registry,
+        goal_chain_states,
+        goal_chain_resources,
+        provider_auth_failures,
+        server_config,
+        turn_stall_timeout,
+        turn_backstop_timeout,
+        tool_result_home,
+        sid,
+        target_agent_id,
+        fire,
+        session,
+    } = inputs;
     // The outer session-halt gate (turn-cancellation-and-halt §5): a halted
     // session's holds stay held — skip the injection AND the settle, so the
     // fire keeps its durable hold (a "clear" here would lose it; the revive's
@@ -1024,7 +1051,27 @@ pub(crate) struct SpawnHeldRedeliveryInputs {
 /// resume path and the watcher gives up after the turn backstop horizon —
 /// a pathological session pays one watcher, never an unbounded retry loop.
 pub(crate) fn spawn_held_redelivery(inputs: SpawnHeldRedeliveryInputs) {
-    let SpawnHeldRedeliveryInputs { registry, turn_flows, activity_trackers, steer_buffers, compaction_handles, usage_model_key_handles, llm_factory, in_flight_turns, index, flag_registry, goal_chain_states, goal_chain_resources, provider_auth_failures, server_config, turn_stall_timeout, turn_backstop_timeout, tool_result_home, sid, target_agent_id } = inputs;
+    let SpawnHeldRedeliveryInputs {
+        registry,
+        turn_flows,
+        activity_trackers,
+        steer_buffers,
+        compaction_handles,
+        usage_model_key_handles,
+        llm_factory,
+        in_flight_turns,
+        index,
+        flag_registry,
+        goal_chain_states,
+        goal_chain_resources,
+        provider_auth_failures,
+        server_config,
+        turn_stall_timeout,
+        turn_backstop_timeout,
+        tool_result_home,
+        sid,
+        target_agent_id,
+    } = inputs;
     /// The give-up horizon: the longest a turn may legitimately stay
     /// in flight before its backstop reclaims it.
     const HELD_WAIT_CEILING: std::time::Duration = std::time::Duration::from_secs(3600);
@@ -1092,28 +1139,28 @@ pub(crate) fn spawn_held_redelivery(inputs: SpawnHeldRedeliveryInputs) {
         cron.purge_deleted_held().await;
         for fire in cron.held_fires() {
             inject_and_clear_held(InjectAndClearHeldInputs {
-        registry: &registry,
-        turn_flows: &turn_flows,
-        activity_trackers: &activity_trackers,
-        steer_buffers: &steer_buffers,
-        compaction_handles: &compaction_handles,
-        usage_model_key_handles: &usage_model_key_handles,
-        llm_factory: &llm_factory,
-        in_flight_turns: &in_flight_turns,
-        index: index.clone(),
-        flag_registry: &flag_registry,
-        goal_chain_states: &goal_chain_states,
-        goal_chain_resources: &goal_chain_resources,
-        provider_auth_failures: &provider_auth_failures,
-        server_config: &server_config,
-        turn_stall_timeout,
-        turn_backstop_timeout,
-        tool_result_home: tool_result_home.clone(),
-        sid: &sid,
-        target_agent_id: &target_agent_id,
-        fire: &fire,
-        session: &session,
-    })
+                registry: &registry,
+                turn_flows: &turn_flows,
+                activity_trackers: &activity_trackers,
+                steer_buffers: &steer_buffers,
+                compaction_handles: &compaction_handles,
+                usage_model_key_handles: &usage_model_key_handles,
+                llm_factory: &llm_factory,
+                in_flight_turns: &in_flight_turns,
+                index: index.clone(),
+                flag_registry: &flag_registry,
+                goal_chain_states: &goal_chain_states,
+                goal_chain_resources: &goal_chain_resources,
+                provider_auth_failures: &provider_auth_failures,
+                server_config: &server_config,
+                turn_stall_timeout,
+                turn_backstop_timeout,
+                tool_result_home: tool_result_home.clone(),
+                sid: &sid,
+                target_agent_id: &target_agent_id,
+                fire: &fire,
+                session: &session,
+            })
             .await;
         }
     });
@@ -1209,7 +1256,30 @@ pub(crate) struct InjectCronPromptInputs<'a> {
 /// retry would spin forever; the next NATURAL fire of the task rides its
 /// normal schedule).
 pub(crate) async fn inject_cron_prompt(inputs: InjectCronPromptInputs<'_>) -> InjectedStatus {
-    let InjectCronPromptInputs { registry, turn_flows, activity_trackers, steer_buffers, compaction_handles, usage_model_key_handles, llm_factory, in_flight_turns, index, flag_registry, goal_chain_states, goal_chain_resources, provider_auth_failures, session_id, target_agent_id, flow_config, fire, reject_asks, workspace_run, turn_stall_timeout, turn_backstop_timeout, tool_result_home } = inputs;
+    let InjectCronPromptInputs {
+        registry,
+        turn_flows,
+        activity_trackers,
+        steer_buffers,
+        compaction_handles,
+        usage_model_key_handles,
+        llm_factory,
+        in_flight_turns,
+        index,
+        flag_registry,
+        goal_chain_states,
+        goal_chain_resources,
+        provider_auth_failures,
+        session_id,
+        target_agent_id,
+        flow_config,
+        fire,
+        reject_asks,
+        workspace_run,
+        turn_stall_timeout,
+        turn_backstop_timeout,
+        tool_result_home,
+    } = inputs;
     let Ok(session) = resolve_session_via(registry, session_id).await else {
         return InjectedStatus::Injected;
     };
@@ -1292,8 +1362,35 @@ pub(crate) struct InjectCronPromptIntoSessionInputs<'a> {
 /// directly instead of re-resolving (a resolve would also work — the
 /// session is routable — but passing the Arc keeps the fire's target
 /// explicit and avoids a lookup whose result is already in hand).
-pub(crate) async fn inject_cron_prompt_into_session(inputs: InjectCronPromptIntoSessionInputs<'_>) -> InjectedStatus {
-    let InjectCronPromptIntoSessionInputs { registry, session, turn_flows, activity_trackers, steer_buffers, compaction_handles, usage_model_key_handles, llm_factory, in_flight_turns, index, flag_registry, goal_chain_states, goal_chain_resources, provider_auth_failures, session_id, target_agent_id, flow_config, fire, reject_asks, workspace_run, turn_stall_timeout, turn_backstop_timeout, tool_result_home, run_approval_wait_hook } = inputs;
+pub(crate) async fn inject_cron_prompt_into_session(
+    inputs: InjectCronPromptIntoSessionInputs<'_>,
+) -> InjectedStatus {
+    let InjectCronPromptIntoSessionInputs {
+        registry,
+        session,
+        turn_flows,
+        activity_trackers,
+        steer_buffers,
+        compaction_handles,
+        usage_model_key_handles,
+        llm_factory,
+        in_flight_turns,
+        index,
+        flag_registry,
+        goal_chain_states,
+        goal_chain_resources,
+        provider_auth_failures,
+        session_id,
+        target_agent_id,
+        flow_config,
+        fire,
+        reject_asks,
+        workspace_run,
+        turn_stall_timeout,
+        turn_backstop_timeout,
+        tool_result_home,
+        run_approval_wait_hook,
+    } = inputs;
     // C.2a (stage-1 batch-2): the lateness mark is stamped HERE — at the
     // injection site, never at fire time — so a fire held through a busy
     // window, a restart, or a closed session's redelivery computes its
@@ -1532,17 +1629,30 @@ pub(crate) async fn inject_cron_prompt_into_session(inputs: InjectCronPromptInto
 
     let turn_end = run_engine_turn(RunEngineTurnInputs {
         flow_handle,
-        turn_origin: Some(mirri_core::permission::TurnOriginContext::Cron { reject_asks, workspace: workspace_run, readonly: fire.readonly, task_id: fire.task_id.clone(), }),
+        turn_origin: Some(mirri_core::permission::TurnOriginContext::Cron {
+            reject_asks,
+            workspace: workspace_run,
+            readonly: fire.readonly,
+            task_id: fire.task_id.clone(),
+        }),
         agent_hook_engine: agent.hook_engine(),
         external_hook_env,
         flag_registry: Arc::clone(flag_registry),
         agent_tools,
         memory,
-        llm_resolver: std::sync::Arc::new(mirri_core::FixedLlmResolver::with_alias(llm, model_alias)),
+        llm_resolver: std::sync::Arc::new(mirri_core::FixedLlmResolver::with_alias(
+            llm,
+            model_alias,
+        )),
         prompt: vec![mirri_core::ContentPart::Text { text: prompt }],
         origin: PromptOrigin::CronJob,
         with_skills: None,
-        live_callback: Some(super::event_relay::live_chunk_callback( &artifacts.event_bus, agent_id.as_str(), session_id, Some(turn_id.clone()), )),
+        live_callback: Some(super::event_relay::live_chunk_callback(
+            &artifacts.event_bus,
+            agent_id.as_str(),
+            session_id,
+            Some(turn_id.clone()),
+        )),
         wire_turn_id: turn_id.clone(),
         wire_recorder: Some(Arc::clone(&session) as Arc<dyn mirri_core::WireOpRecorder>),
         permission_manager,
@@ -1554,7 +1664,10 @@ pub(crate) async fn inject_cron_prompt_into_session(inputs: InjectCronPromptInto
         stall_timeout: turn_stall_timeout,
         backstop_timeout: turn_backstop_timeout,
         turn_abort_guard: None,
-        session_halted: Some(Arc::new({ let session = Arc::clone(&session); move || session.is_halted() })),
+        session_halted: Some(Arc::new({
+            let session = Arc::clone(&session);
+            move || session.is_halted()
+        })),
         stall_log_ids: (session_id.to_string(), agent_id.to_string()),
         workspace_paths: session.workspace_paths(),
         command_fence_config: session.config().command_fence_config.clone(),

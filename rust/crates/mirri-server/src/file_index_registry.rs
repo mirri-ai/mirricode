@@ -14,8 +14,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::time::Instant;
 
 use mirri_os::file_index::{
-    build_index_streaming, match_positions, score_entry, split_scoped_query, FileIndex,
-    FileIndexEntry, IndexKind, IndexWatcher, MAX_INDEX_ENTRIES,
+    FileIndex, FileIndexEntry, IndexKind, IndexWatcher, MAX_INDEX_ENTRIES, build_index_streaming,
+    match_positions, score_entry, split_scoped_query,
 };
 use tokio::sync::{Mutex, oneshot};
 
@@ -297,7 +297,9 @@ impl FileIndexRegistry {
             // 分批换代：search 读到的永远是「已扫到部分」。
             while let Some(batch) = batch_rx.recv().await {
                 let mut roots = inner.roots.lock().await;
-                let Some(entry) = roots.get_mut(&root) else { break };
+                let Some(entry) = roots.get_mut(&root) else {
+                    break;
+                };
                 if entry.generation != generation {
                     break;
                 }
@@ -457,6 +459,11 @@ mod tests {
         )
         .await
         .expect("the background index rebuild lands in time");
-        assert!(answer.0.iter().any(|h| h.rel_path == "src/components/New.vue"));
+        assert!(
+            answer
+                .0
+                .iter()
+                .any(|h| h.rel_path == "src/components/New.vue")
+        );
     }
 }

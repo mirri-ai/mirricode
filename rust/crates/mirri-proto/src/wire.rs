@@ -235,11 +235,7 @@ pub enum WireOp {
             skip_serializing_if = "Option::is_none"
         )]
         duration_ms: Option<u64>,
-        #[serde(
-            rename = "endedAtMs",
-            default,
-            skip_serializing_if = "Option::is_none"
-        )]
+        #[serde(rename = "endedAtMs", default, skip_serializing_if = "Option::is_none")]
         ended_at: Option<u64>,
     },
 
@@ -665,11 +661,7 @@ pub enum WireOp {
         id: String,
         #[serde(rename = "lastFiredAt")]
         last_fired_at: u64,
-        #[serde(
-            rename = "fireCount",
-            default,
-            skip_serializing_if = "Option::is_none"
-        )]
+        #[serde(rename = "fireCount", default, skip_serializing_if = "Option::is_none")]
         fire_count: Option<u32>,
     },
     /// Hold a fired cron prompt on the task side (C.4 held-fires-on-close,

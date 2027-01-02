@@ -1009,7 +1009,15 @@ impl PermissionPolicy for SwarmModeAgentSwarmApprovePolicy {
 /// The file and search tools whose explicit `path` argument falls under the
 /// workspace sandbox boundary (plan D1 — the same six tools `classify_tool_path`
 /// migrates).
-const BOUNDARY_TOOLS: &[&str] = &["Read", "Write", "Edit", "Glob", "Grep", "ReadMediaFile"];
+const BOUNDARY_TOOLS: &[&str] = &[
+    "Read",
+    "Write",
+    "StrReplace",
+    "Edit",
+    "Glob",
+    "Grep",
+    "ReadMediaFile",
+];
 
 /// The macOS TCC protected home-directory categories (US-BH11 / B-ADR-17):
 /// touching any of these from a sandboxed process can trigger a system
@@ -1098,7 +1106,10 @@ impl BashExecutionDirectoryAskPolicy {
 /// `normalize_for_comparison` (which only folds the drive letter and the
 /// verbatim prefix, and is Windows-gated at the semantic layer).
 pub(crate) fn fold_path_spelling(text: &str) -> String {
-    let mut s: String = text.chars().map(|c| if c == '\\' { '/' } else { c }).collect();
+    let mut s: String = text
+        .chars()
+        .map(|c| if c == '\\' { '/' } else { c })
+        .collect();
     // MSYS drive form: "/c/..." -> "c:/...".
     let bytes = s.as_bytes();
     if bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b'/' {
@@ -1299,7 +1310,8 @@ impl BashExecutionDirectoryAskPolicy {
                 }
                 PathBuf::from(token)
             };
-            if let Some(category) = self.resolve_protected_category(&expanded, &canonical_categories)
+            if let Some(category) =
+                self.resolve_protected_category(&expanded, &canonical_categories)
             {
                 return Some((expanded, category));
             }
@@ -1502,7 +1514,8 @@ impl PermissionPolicy for WorkspaceBoundaryPolicy {
         if !BOUNDARY_TOOLS.contains(&ctx.tool_name) {
             return PermissionPolicyResult::Pass;
         }
-        // Read's canonical shape is `reads[]` (one or more files); Write /
+        // Read's canonical shape is top-level `path` (legacy `reads[]` may
+        // still appear); Write /
         // Edit / Glob / Grep / ReadMediaFile keep the top-level `path`.
         // Collect the candidate paths from whichever shape the args carry,
         // then adjudicate the first outside one — a missed shape here makes
@@ -1766,7 +1779,8 @@ impl PermissionPolicy for RequestDirectoryGrantAskPolicy {
     }
 }
 
-pub struct FallbackAskPolicy;impl PermissionPolicy for FallbackAskPolicy {
+pub struct FallbackAskPolicy;
+impl PermissionPolicy for FallbackAskPolicy {
     fn name(&self) -> &str {
         "fallback-ask"
     }
@@ -3024,8 +3038,32 @@ mod tests {
         }
     }
 
-    /// Given a Read call in the canonical `reads[]` shape (the only shape the
-    /// pipeline hands the policy chain after preflight hoisting), When an
+    /// Given a Read call with top-level `path`, When the target is outside
+    /// the sandbox, Then the boundary policy asks with the parent grant_dir.
+    #[test]
+    fn should_ask_when_read_path_targets_an_outside_path() {
+        let (root, outside, file) = outside_file_fixture();
+        let policy =
+            WorkspaceBoundaryPolicy::new(Some(Arc::new(WorkspacePaths::new(root.path().into()))));
+        let args = serde_json::json!({ "path": file });
+        match evaluate_boundary(&policy, "Read", &args, &[]) {
+            PermissionPolicyResult::Ask {
+                reason, grant_dir, ..
+            } => {
+                assert_eq!(
+                    reason.as_deref(),
+                    Some("the path is outside the workspace sandbox")
+                );
+                assert_eq!(
+                    grant_dir.as_deref(),
+                    Some(outside.path().canonicalize().unwrap().as_path())
+                );
+            }
+            other => panic!("an outside read path must ask, got {other:?}"),
+        }
+    }
+
+    /// Given a legacy Read call using single-entry `reads[]` (replay / pre-hoist args), When an
     /// entry targets a file outside the sandbox, Then the boundary policy
     /// still asks with the parent grant_dir — the extraction must not
     /// silently Pass just because the path moved off the top-level `path`
@@ -3053,7 +3091,7 @@ mod tests {
         }
     }
 
-    /// Given a Read call in the canonical `reads[]` shape where every entry
+    /// Given a legacy Read call using multi-entry `reads[]` where every entry
     /// targets a file outside the sandbox, When the first entry's ask is
     /// resolved (the boundary policy consults entries in order and stops at
     /// the first outside target), Then the ask names that entry's parent as
@@ -3083,9 +3121,9 @@ mod tests {
         }
     }
 
-    /// Given a Read call in the canonical `reads[]` shape whose entries are
+    /// Given a legacy Read call using multi-entry `reads[]` whose entries are
     /// all inside the sandbox, When the boundary policy evaluates it, Then it
-    /// passes — the reads[] extraction must not turn inside reads into asks.
+    /// passes — legacy reads[] extraction must not turn inside reads into asks.
     #[test]
     fn should_pass_when_every_reads_entry_is_inside_the_workspace() {
         let root = tempfile::tempdir().unwrap();
@@ -3103,25 +3141,24 @@ mod tests {
         assert!(matches!(result, PermissionPolicyResult::Pass));
     }
 
-    /// Given an Edit call in the canonical `changes[]` shape, When the path
-    /// is outside the sandbox, Then the boundary policy still asks with the
-    /// parent grant_dir — Edit's canonical shape keeps the top-level `path`
-    /// key, and the extraction must not regress it either.
+    /// Given an Edit call targeting a path outside the sandbox, When the
+    /// boundary policy evaluates it, Then it asks with the parent grant_dir.
     #[test]
-    fn should_ask_when_an_edit_targets_an_outside_path_in_the_changes_shape() {
+    fn should_ask_when_an_edit_targets_an_outside_path() {
         let (root, outside, file) = outside_file_fixture();
         let policy =
             WorkspaceBoundaryPolicy::new(Some(Arc::new(WorkspacePaths::new(root.path().into()))));
         let args = serde_json::json!({
             "path": file,
-            "changes": [{ "old": "s3cret", "new": "renamed" }]
+            "old_string": "s3cret",
+            "new_string": "renamed"
         });
         match evaluate_boundary(&policy, "Edit", &args, &[]) {
             PermissionPolicyResult::Ask { grant_dir, .. } => assert_eq!(
                 grant_dir.as_deref(),
                 Some(outside.path().canonicalize().unwrap().as_path())
             ),
-            other => panic!("an outside edit must ask in the changes[] shape, got {other:?}"),
+            other => panic!("an outside edit must ask, got {other:?}"),
         }
     }
 
@@ -4007,7 +4044,11 @@ mod tests {
             ("/c/Users/me/Desktop", "c:/users/me/desktop"),
         ];
         for (spelling, expected) in cases {
-            assert_eq!(fold_path_spelling(spelling), expected, "spelling: {spelling}");
+            assert_eq!(
+                fold_path_spelling(spelling),
+                expected,
+                "spelling: {spelling}"
+            );
         }
     }
 
@@ -4088,10 +4129,17 @@ mod tests {
             let (_, category) = policy
                 .protected_hit_in_command_text(&format!("cp a {token}"))
                 .unwrap_or_else(|| panic!("drive-less spelling must hit: {token}"));
-            assert_eq!(category, os_home.join("Desktop"), "grant target for {token}");
+            assert_eq!(
+                category,
+                os_home.join("Desktop"),
+                "grant target for {token}"
+            );
         }
         let hit = policy.protected_hit_in_command_text(r"cp a D:\Users\me\Desktop");
-        assert!(hit.is_none(), "a mismatched drive must not hit, got {hit:?}");
+        assert!(
+            hit.is_none(),
+            "a mismatched drive must not hit, got {hit:?}"
+        );
     }
 
     /// Given a Windows protected system category (System32 / Program
@@ -4152,7 +4200,7 @@ mod tests {
     /// pass (US-PG2 b2).
     #[test]
     fn should_hit_a_system_category_spelling_in_the_command_text_with_the_home_hit_taking_precedence()
-    {
+     {
         let (_home, policy, os_home) = home_fixture();
         let (expanded, grant) = policy
             .protected_hit_in_command_text(r#"cp a "C:\Windows\System32\x""#)

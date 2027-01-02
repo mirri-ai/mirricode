@@ -17,8 +17,7 @@ use uuid::Uuid;
 
 use crate::tool::{ToolOutput, ToolResult};
 use crate::tools::file_io_meta::{
-    split_edit_meta_suffix, split_read_meta_suffix, split_write_meta_suffix,
-    truncate_utf8_prefix,
+    split_edit_meta_suffix, split_read_meta_suffix, split_write_meta_suffix, truncate_utf8_prefix,
 };
 
 /// Maximum UTF-8 **bytes** of tool output text allowed inline in model context.
@@ -334,7 +333,7 @@ mod tests {
 
     #[test]
     fn should_preserve_read_meta_tail_when_body_plus_meta_exceeds_max_bytes() {
-        use crate::tools::file_io_meta::{append_read_meta, read_batch_meta, READ_META_START};
+        use crate::tools::file_io_meta::{READ_META_START, append_read_meta, read_batch_meta};
 
         let dir = tempfile::tempdir().unwrap();
         let truncator = ToolResultTruncator::new(dir.path());
@@ -359,9 +358,7 @@ mod tests {
 
     #[test]
     fn should_preserve_write_meta_tail_when_body_plus_meta_exceeds_max_bytes() {
-        use crate::tools::file_io_meta::{
-            append_write_meta, write_success_meta, WRITE_META_START,
-        };
+        use crate::tools::file_io_meta::{WRITE_META_START, append_write_meta, write_success_meta};
 
         let dir = tempfile::tempdir().unwrap();
         let truncator = ToolResultTruncator::new(dir.path());

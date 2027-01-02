@@ -277,12 +277,13 @@ disable_model_prompts = true
 
 ## `progressive-disclosure`
 
-`progressive-disclosure` 控制 MCP 工具的披露策略：工具默认不直接进入模型的工具列表，模型通过 `select_tools` 按需加载（工具表只增不重排，缓存前缀稳定）。该段在会话创建时读取，修改后对新会话生效。
+`progressive-disclosure` 控制 MCP 工具的披露策略：工具默认不直接进入模型的工具列表，模型通过 `GetDynamicTools` 发现、`CallDynamicTool` 调用（统一 façade，见下表 `mcpUnifiedFacade`）；关闭 façade 时回退 `select_tools` 按需加载（工具表只增不重排，缓存前缀稳定）。该段在会话创建时读取，修改后对新会话生效。
 
 | 字段 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `enabled` | `boolean` | `true` | 是否启用按需披露。<br>・`true`：MCP 工具进延迟目录，模型看到每个 server 一行的目录和 `select_tools`，需要时加载<br>・`false`：所有 MCP 工具完整进入每次请求的工具列表（旧行为） |
+| `enabled` | `boolean` | `true` | 是否启用按需披露。<br>・`true`：MCP 工具进延迟目录，模型只看到「发现/调用」入口，需要时检索加载<br>・`false`：所有 MCP 工具完整进入每次请求的工具列表（旧行为，同时强制关闭 façade） |
 | `resident_servers` | `array<string>` | `[]` | 常驻 MCP server 名单（用 `mcp.json` 里的 server 名）。<br>・名单内 server 的工具注册即进工具表，不走延迟目录<br>・不绕过 `enabledTools` / `mcp.json` 的 `disabledTools` 过滤<br>・仅在 `enabled = true` 时有意义 |
+| `mcpUnifiedFacade` | `boolean` | `true` | 是否启用 MCP 统一 façade（`GetDynamicTools` + `CallDynamicTool` 两入口）。<br>・`true`：工具表不含 `mcp__…` 限定名行；模型误调裸名/限定名时引擎在预检阶段展开为等价的 `CallDynamicTool` 调用（歧义同名与策略禁用除外）<br>・`false`：回退 F-25 行为 —— 模型经 `select_tools` 按限定名加载后直调<br>・披露关闭时强制 `false` |
 
 ```toml
 [progressive-disclosure]
