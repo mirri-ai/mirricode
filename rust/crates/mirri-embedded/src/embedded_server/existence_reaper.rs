@@ -147,7 +147,9 @@ mod tests {
         let db = tmp.path().join("session-index.db");
         let index = SessionIndex::open(&db).unwrap();
         let now = chrono::Utc::now();
-        index.record_tombstones(&[("session_marked".to_string(), now)]).unwrap();
+        index
+            .record_tombstones(&[("session_marked".to_string(), now)])
+            .unwrap();
 
         let reaped = reap_tombstoned_directories(&sessions_root, &index);
 
@@ -175,7 +177,9 @@ mod tests {
         std::fs::create_dir_all(&sessions_root).unwrap();
         let index = SessionIndex::open(&tmp.path().join("session-index.db")).unwrap();
         let now = chrono::Utc::now();
-        index.record_tombstones(&[("session_vanished".to_string(), now)]).unwrap();
+        index
+            .record_tombstones(&[("session_vanished".to_string(), now)])
+            .unwrap();
 
         let reaped = reap_tombstoned_directories(&sessions_root, &index);
 

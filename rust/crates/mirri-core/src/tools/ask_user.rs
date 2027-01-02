@@ -394,7 +394,16 @@ struct DeliverQuestionInputs {
 }
 
 async fn deliver_question_with_reconnect(inputs: DeliverQuestionInputs) -> DeliverOutcome {
-    let DeliverQuestionInputs { callback_slot, mut gate_rx, kernel, request_id, payload, cancel, task_status, wait_ceiling } = inputs;
+    let DeliverQuestionInputs {
+        callback_slot,
+        mut gate_rx,
+        kernel,
+        request_id,
+        payload,
+        cancel,
+        task_status,
+        wait_ceiling,
+    } = inputs;
     // The broken-channel clock: `None` until the first channel-class
     // failure; once set, every retry sleep advances towards the deadline.
     let mut channel_deadline: Option<tokio::time::Instant> = None;
@@ -691,16 +700,23 @@ impl Tool for AskUserQuestionTool {
                                         // 一致, 但投递期间不再撤销 gate。
                                         let response = match gate {
                                             Some((kernel, request_id, receiver)) => {
-                                                let outcome = deliver_question_with_reconnect(DeliverQuestionInputs {
-        callback_slot: Arc::clone(&callback_slot),
-        gate_rx: receiver,
-        kernel: kernel.clone(),
-        request_id,
-        payload: question_ask_payload(&input, request_id),
-        cancel: None,
-        task_status: Some((tasks.clone(), task_id.clone())),
-        wait_ceiling: question_channel_wait,
-    })
+                                                let outcome = deliver_question_with_reconnect(
+                                                    DeliverQuestionInputs {
+                                                        callback_slot: Arc::clone(&callback_slot),
+                                                        gate_rx: receiver,
+                                                        kernel: kernel.clone(),
+                                                        request_id,
+                                                        payload: question_ask_payload(
+                                                            &input, request_id,
+                                                        ),
+                                                        cancel: None,
+                                                        task_status: Some((
+                                                            tasks.clone(),
+                                                            task_id.clone(),
+                                                        )),
+                                                        wait_ceiling: question_channel_wait,
+                                                    },
+                                                )
                                                 .await;
                                                 match outcome {
                                                     DeliverOutcome::Delivered(Ok(resp)) => {
@@ -879,9 +895,7 @@ impl Tool for AskUserQuestionTool {
                     }
                 ) {
                     return Box::pin(async move {
-                        ToolResult::error(
-                            crate::permission::CRON_ASK_DENY_MESSAGE.to_string(),
-                        )
+                        ToolResult::error(crate::permission::CRON_ASK_DENY_MESSAGE.to_string())
                     }) as ToolFuture;
                 }
                 // ADR-006: the gate wait registers its WaitingGate entry
@@ -934,17 +948,18 @@ impl Tool for AskUserQuestionTool {
                                 // 重连, gate receiver 与 ctx.cancel 并联 —
                                 // 等待环期间用户经 question.answer 先行作答
                                 // 直接收尾, 取消沿既有语义收尾。
-                                let outcome = deliver_question_with_reconnect(DeliverQuestionInputs {
-        callback_slot: Arc::clone(&callback_slot),
-        gate_rx: receiver,
-        kernel: kernel.clone(),
-        request_id,
-        payload: question_ask_payload(&input, request_id),
-        cancel: Some(ctx.cancel.clone()),
-        task_status: None,
-        wait_ceiling: question_channel_wait,
-    })
-                                .await;
+                                let outcome =
+                                    deliver_question_with_reconnect(DeliverQuestionInputs {
+                                        callback_slot: Arc::clone(&callback_slot),
+                                        gate_rx: receiver,
+                                        kernel: kernel.clone(),
+                                        request_id,
+                                        payload: question_ask_payload(&input, request_id),
+                                        cancel: Some(ctx.cancel.clone()),
+                                        task_status: None,
+                                        wait_ceiling: question_channel_wait,
+                                    })
+                                    .await;
                                 match outcome {
                                     DeliverOutcome::Delivered(r) => {
                                         // reverse-RPC 响应先到: 记入 gate (迟到的新
@@ -1305,7 +1320,10 @@ mod tests {
                     },
                 ))
                 .await;
-                assert!(result.is_error, "the unattended ask is a failure: {result:?}");
+                assert!(
+                    result.is_error,
+                    "the unattended ask is a failure: {result:?}"
+                );
                 let text = match result.output {
                     crate::tool::ToolOutput::Text(text) => text,
                     other => panic!("expected text output, got {other:?}"),

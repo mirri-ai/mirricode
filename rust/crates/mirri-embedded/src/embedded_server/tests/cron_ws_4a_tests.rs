@@ -17,7 +17,9 @@ use super::*;
 /// a stale task is dropped by the next `check_due` (the retain in the fire
 /// path), so a literal date works only until that date plus a week.
 fn recent_created_at() -> String {
-    chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.9fZ").to_string()
+    chrono::Utc::now()
+        .format("%Y-%m-%dT%H:%M:%S%.9fZ")
+        .to_string()
 }
 
 /// A home-rooted test server: `for_workspace_root` assembles the full
@@ -94,7 +96,9 @@ async fn should_create_a_workspace_task_through_cron_add_with_workspace_id() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].id, task_id);
     assert!(
-        rows[0].body.contains(&format!("\"workspaceId\":\"{workspace_id}\"")),
+        rows[0]
+            .body
+            .contains(&format!("\"workspaceId\":\"{workspace_id}\"")),
         "the row carries the workspace scope"
     );
     let _ = tmp;
@@ -426,8 +430,7 @@ async fn should_record_a_skipped_run_when_a_workspace_task_is_triggered_manually
         Duration::from_millis(20),
         || {
             let runs = cron.runs(&task_id);
-            runs
-                .iter()
+            runs.iter()
                 .find(|run| run.status != mirri_core::cron::RunStatus::Running)
                 .cloned()
         },
@@ -506,7 +509,11 @@ async fn should_remove_the_cron_store_when_the_workspace_is_deleted() {
     );
     let index = server.shared_cron_index().expect("the shared cron index");
     assert!(
-        index.list_workspace(&other_id).unwrap().iter().any(|r| r.id == task_id),
+        index
+            .list_workspace(&other_id)
+            .unwrap()
+            .iter()
+            .any(|r| r.id == task_id),
         "the task landed in the index rows"
     );
 
@@ -628,7 +635,8 @@ fn seed_legacy_cron_document(home: &std::path::Path, workspace_id: &str) {
 /// into the shared SQLite index, `cron.listAll` serves them, and the frozen
 /// archive file survives untouched (ADR-020).
 #[tokio::test]
-async fn given_a_legacy_json_document_when_the_engine_boots_then_tasks_live_in_sqlite_and_the_file_survives() {
+async fn given_a_legacy_json_document_when_the_engine_boots_then_tasks_live_in_sqlite_and_the_file_survives()
+ {
     let home = tempfile::tempdir().unwrap();
     // The bucket key is the registry id — derived from the workspace root
     // the same way bootstrap derives it, so the legacy file exists BEFORE
@@ -670,9 +678,7 @@ async fn given_a_legacy_json_document_when_the_engine_boots_then_tasks_live_in_s
             .iter()
             .any(|g| g["tasks"]
                 .as_array()
-                .is_some_and(|tasks| tasks
-                    .iter()
-                    .any(|row| row["id"] == json!("cron-legacy-1")))),
+                .is_some_and(|tasks| tasks.iter().any(|row| row["id"] == json!("cron-legacy-1")))),
         "the legacy task shows in the aggregate: {listed}"
     );
 
@@ -689,7 +695,8 @@ async fn given_a_legacy_json_document_when_the_engine_boots_then_tasks_live_in_s
 /// a task deleted from SQLite is NOT resurrected by a re-read of the frozen
 /// archive (B1).
 #[tokio::test]
-async fn given_the_import_already_ran_when_the_engine_reboots_then_the_archive_never_overrides_sqlite() {
+async fn given_the_import_already_ran_when_the_engine_reboots_then_the_archive_never_overrides_sqlite()
+ {
     let home = tempfile::tempdir().unwrap();
     // The bucket key derivation mirrors the first test: seed BEFORE the
     // server exists (the import rides the census-settled task).
@@ -710,9 +717,7 @@ async fn given_the_import_already_ran_when_the_engine_reboots_then_the_archive_n
         .call_method("cron.listAll", json!({}))
         .await
         .expect("cron.listAll settles the import");
-    let index = server
-        .shared_cron_index()
-        .expect("the shared cron index");
+    let index = server.shared_cron_index().expect("the shared cron index");
     let rows = index.list_all().unwrap();
     assert!(
         rows.iter().any(|r| r.id == "cron-legacy-1"),
@@ -960,11 +965,9 @@ async fn should_not_reimport_the_workspace_local_archive_on_a_later_boot() {
             .as_array()
             .expect("workspaces array")
             .iter()
-            .any(|g| g["tasks"]
-                .as_array()
-                .is_some_and(|tasks| tasks
-                    .iter()
-                    .any(|row| row["id"] == json!("cron-acp-legacy-1")))),
+            .any(|g| g["tasks"].as_array().is_some_and(|tasks| tasks
+                .iter()
+                .any(|row| row["id"] == json!("cron-acp-legacy-1")))),
         "the frozen archive did not resurrect the deleted task: {listed}"
     );
     let index2 = server2
@@ -1001,7 +1004,10 @@ async fn should_list_a_task_whose_workspace_runtime_was_never_built() {
             last_opened_at: recent_created_at(),
         });
     assert!(
-        server.workspace_registry().built_runtime(&other_id).is_none(),
+        server
+            .workspace_registry()
+            .built_runtime(&other_id)
+            .is_none(),
         "the precondition holds: the runtime was never built"
     );
     // The durable row, written directly through the index's write face —
@@ -1043,11 +1049,12 @@ async fn should_list_a_task_whose_workspace_runtime_was_never_built() {
         .unwrap_or_else(|| panic!("the never-built workspace groups in: {listed}"));
     let tasks = group["tasks"].as_array().expect("the group's tasks");
     assert!(
-        tasks.iter().any(|task| task["id"] == json!("cron-unbuilt-1")),
+        tasks
+            .iter()
+            .any(|task| task["id"] == json!("cron-unbuilt-1")),
         "the task appears in the never-built workspace's group: {group}"
     );
 }
-
 
 /// Given a registered-but-never-built workspace, when `cron.add` targets it,
 /// then the runtime builds on demand and the task persists — A14's
@@ -1068,7 +1075,12 @@ async fn cron_add_into_a_never_built_workspace_builds_it_on_demand() {
             created_at: recent_created_at(),
             last_opened_at: recent_created_at(),
         });
-    assert!(server.workspace_registry().built_runtime(&other_id).is_none());
+    assert!(
+        server
+            .workspace_registry()
+            .built_runtime(&other_id)
+            .is_none()
+    );
 
     let added = server
         .call_method(
@@ -1097,9 +1109,7 @@ async fn cron_add_into_a_never_built_workspace_builds_it_on_demand() {
     let rows = server
         .shared_cron_index()
         .expect("the shared cron index")
-        .list_workspace(
-            &mirri_core::encode_work_dir_key(other_root.path()),
-        )
+        .list_workspace(&mirri_core::encode_work_dir_key(other_root.path()))
         .expect("list the workspace's rows");
     assert!(rows.iter().any(|row| row.id == task_id));
 
@@ -1117,7 +1127,10 @@ async fn cron_add_into_a_never_built_workspace_builds_it_on_demand() {
         .await
         .expect_err("cron.add must refuse an unregistered workspace");
     let message = format!("{refused}");
-    assert!(message.contains("not found"), "the refusal says not found: {message}");
+    assert!(
+        message.contains("not found"),
+        "the refusal says not found: {message}"
+    );
 }
 
 // --- batch 2 (A9): edit / pause / resume over the RPC face ---

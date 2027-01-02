@@ -78,7 +78,7 @@ pub fn parse_pattern(pattern: &str) -> Option<ParsedPattern> {
 }
 
 /// Match a tool name against a glob pattern using [`globset`] semantics.
-fn match_tool_name(pattern: &str, tool_name: &str) -> bool {
+fn match_tool_name_glob(pattern: &str, tool_name: &str) -> bool {
     match Glob::new(pattern) {
         Ok(glob) => GlobSetBuilder::new()
             .add(glob)
@@ -86,6 +86,19 @@ fn match_tool_name(pattern: &str, tool_name: &str) -> bool {
             .map(|set| set.is_match(tool_name))
             .unwrap_or_else(|_| pattern == tool_name),
         Err(_) => pattern == tool_name,
+    }
+}
+
+/// `StrReplace` renamed from `Edit`; permission rules written for either name
+/// must apply to both.
+fn match_tool_name(pattern: &str, tool_name: &str) -> bool {
+    if match_tool_name_glob(pattern, tool_name) {
+        return true;
+    }
+    match tool_name {
+        "StrReplace" => match_tool_name_glob(pattern, "Edit"),
+        "Edit" => match_tool_name_glob(pattern, "StrReplace"),
+        _ => false,
     }
 }
 
@@ -192,6 +205,14 @@ mod tests {
     #[test]
     fn should_match_when_tool_name_equals_pattern() {
         assert!(match_permission_rule("Read", "Read", None));
+    }
+
+    #[test]
+    fn should_match_str_replace_when_permission_rule_targets_edit() {
+        assert!(match_permission_rule("Edit", "StrReplace", None));
+        assert!(match_permission_rule("Edit*", "StrReplace", None));
+        assert!(match_permission_rule("!Edit", "Write", None));
+        assert!(!match_permission_rule("!Edit", "StrReplace", None));
     }
 
     #[test]

@@ -168,7 +168,11 @@ fn gate_open(config: &CommandFenceConfig) -> bool {
 /// A pre-authorized entry is skipped when it cannot be resolved to an
 /// absolute path: `~`-rooted and absolute entries resolve, a relative entry
 /// has no defined base and would silently allow the wrong directory.
-fn allow_roots(workspace: &WorkspacePaths, config: &CommandFenceConfig, home: &Path) -> Vec<PathBuf> {
+fn allow_roots(
+    workspace: &WorkspacePaths,
+    config: &CommandFenceConfig,
+    home: &Path,
+) -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = Vec::with_capacity(2 + config.preauthorized_dirs.len());
     roots.push(workspace.root().to_path_buf());
     roots.extend(workspace.additional());
@@ -467,9 +471,11 @@ mod tests {
 
         // Then
         let mut expected = vec![root, additional];
-        expected.extend(ADR_002_SEVEN.iter().map(|entry| {
-            home.join(entry.strip_prefix("~/").expect("entries are ~-rooted"))
-        }));
+        expected.extend(
+            ADR_002_SEVEN
+                .iter()
+                .map(|entry| home.join(entry.strip_prefix("~/").expect("entries are ~-rooted"))),
+        );
         assert_eq!(fenced_roots(&resolution), expected);
     }
 
@@ -528,12 +534,8 @@ mod tests {
         };
 
         // When
-        let resolution = CommandFencePolicy::resolve(
-            &PermissionMode::Yolo,
-            &workspace,
-            &config,
-            &home,
-        );
+        let resolution =
+            CommandFencePolicy::resolve(&PermissionMode::Yolo, &workspace, &config, &home);
 
         // Then
         let roots = fenced_roots(&resolution);
@@ -619,10 +621,9 @@ mod config_tests {
     #[test]
     fn should_parse_the_camel_case_field_spelling_when_the_section_is_typed() {
         // Given / When
-        let config: CommandFenceConfig = toml::from_str(
-            "enabled = true\npreauthorizedDirs = [\"/opt/tool\"]\n",
-        )
-        .expect("camelCase keys parse");
+        let config: CommandFenceConfig =
+            toml::from_str("enabled = true\npreauthorizedDirs = [\"/opt/tool\"]\n")
+                .expect("camelCase keys parse");
 
         // Then
         assert!(config.enabled);

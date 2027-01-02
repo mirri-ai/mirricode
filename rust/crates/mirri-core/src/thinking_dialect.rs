@@ -125,9 +125,7 @@ pub fn infer_dialect_from_endpoint(base_url: &str, model: &str) -> Option<Thinki
     if host_matches(&host, "minimax.io") {
         return Some(ThinkingDialect::ThinkingType);
     }
-    if host_matches(&host, "dashscope.aliyuncs.com")
-        || host_matches(&host, "aliyuncs.com")
-    {
+    if host_matches(&host, "dashscope.aliyuncs.com") || host_matches(&host, "aliyuncs.com") {
         return Some(ThinkingDialect::EnableThinking);
     }
     if host.contains("moonshot")
@@ -260,10 +258,22 @@ mod tests {
         // Given the canonical and tolerated spellings
         // When parsed
         // Then each maps to its dialect and an unknown value is rejected
-        assert_eq!(ThinkingDialect::parse("thinking_type"), Some(ThinkingDialect::ThinkingType));
-        assert_eq!(ThinkingDialect::parse("thinking.type"), Some(ThinkingDialect::ThinkingType));
-        assert_eq!(ThinkingDialect::parse(" ReasoningEffort "), Some(ThinkingDialect::ReasoningEffort));
-        assert_eq!(ThinkingDialect::parse("enable-thinking"), Some(ThinkingDialect::EnableThinking));
+        assert_eq!(
+            ThinkingDialect::parse("thinking_type"),
+            Some(ThinkingDialect::ThinkingType)
+        );
+        assert_eq!(
+            ThinkingDialect::parse("thinking.type"),
+            Some(ThinkingDialect::ThinkingType)
+        );
+        assert_eq!(
+            ThinkingDialect::parse(" ReasoningEffort "),
+            Some(ThinkingDialect::ReasoningEffort)
+        );
+        assert_eq!(
+            ThinkingDialect::parse("enable-thinking"),
+            Some(ThinkingDialect::EnableThinking)
+        );
         assert_eq!(ThinkingDialect::parse("native"), None);
     }
 
@@ -284,7 +294,10 @@ mod tests {
         // When resolved without any config setting
         // Then each answers its documented dialect
         assert_eq!(
-            infer_dialect_from_endpoint("https://token-plan-cn.xiaomimimo.com/v1", "mimo-v2.6-flash"),
+            infer_dialect_from_endpoint(
+                "https://token-plan-cn.xiaomimimo.com/v1",
+                "mimo-v2.6-flash"
+            ),
             Some(ThinkingDialect::ThinkingType)
         );
         assert_eq!(
@@ -300,7 +313,10 @@ mod tests {
             Some(ThinkingDialect::ThinkingType)
         );
         assert_eq!(
-            infer_dialect_from_endpoint("https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen3.5-plus"),
+            infer_dialect_from_endpoint(
+                "https://dashscope.aliyuncs.com/compatible-mode/v1",
+                "qwen3.5-plus"
+            ),
             Some(ThinkingDialect::EnableThinking)
         );
     }
@@ -323,7 +339,10 @@ mod tests {
         // Given a gateway host the builtin table does not know
         // When resolved
         // Then no dialect is claimed
-        assert_eq!(infer_dialect_from_endpoint("https://gateway.example.test/v1", "mimo-x"), None);
+        assert_eq!(
+            infer_dialect_from_endpoint("https://gateway.example.test/v1", "mimo-x"),
+            None
+        );
         assert_eq!(infer_dialect_from_endpoint("", "anything"), None);
     }
 
@@ -333,7 +352,10 @@ mod tests {
         // "none" effort tier
         // When resolved from the Kimi host
         // Then no off spelling is claimed for it
-        assert_eq!(infer_dialect_from_endpoint("https://api.moonshot.cn/v1", "kimi-k3"), None);
+        assert_eq!(
+            infer_dialect_from_endpoint("https://api.moonshot.cn/v1", "kimi-k3"),
+            None
+        );
         // And a K2 model on the same host still resolves
         assert_eq!(
             infer_dialect_from_endpoint("https://api.moonshot.cn/v1", "kimi-k2.6"),
@@ -441,7 +463,10 @@ mod tests {
             "some-model",
         );
         let effective = effective_capabilities(&["thinking".to_string()], &intent);
-        assert_eq!(effective, vec!["thinking".to_string(), ALWAYS_THINKING.to_string()]);
+        assert_eq!(
+            effective,
+            vec!["thinking".to_string(), ALWAYS_THINKING.to_string()]
+        );
     }
 
     #[test]

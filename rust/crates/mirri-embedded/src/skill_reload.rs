@@ -28,8 +28,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use mirri_core::{ServerConfig, SkillCatalogDiff, diff_skill_catalogs};
 use crate::workspace_registry::WorkspaceRuntime;
+use mirri_core::{ServerConfig, SkillCatalogDiff, diff_skill_catalogs};
 use serde_json::{Value, json};
 
 /// Capacity of the workspace-level skill-catalog change broadcast — the
@@ -239,21 +239,20 @@ impl SkillReloadOrchestrator {
 
             let after = catalog.snapshot();
             let diff = diff_skill_catalogs(&before, &after);
-            let changed = !(diff.added.is_empty()
-                && diff.removed.is_empty()
-                && diff.updated.is_empty());
-                if !changed {
-                    // The diff gate (decision 4): an unchanged catalog
-                    // means no notification and no session pending. The
-                    // rescan itself still ran — the config-write
-                    // semantics ("replay takes effect") are unchanged by
-                    // the gate.
-                    return SkillReloadOutcome {
-                        diff,
-                        sessions_marked: 0,
-                    };
-                }
-                diff
+            let changed =
+                !(diff.added.is_empty() && diff.removed.is_empty() && diff.updated.is_empty());
+            if !changed {
+                // The diff gate (decision 4): an unchanged catalog
+                // means no notification and no session pending. The
+                // rescan itself still ran — the config-write
+                // semantics ("replay takes effect") are unchanged by
+                // the gate.
+                return SkillReloadOutcome {
+                    diff,
+                    sessions_marked: 0,
+                };
+            }
+            diff
         };
 
         // Park the refresh signal on every live session of this
@@ -345,9 +344,9 @@ async fn mark_sessions_async(scope: &Arc<mirri_core::WorkspaceScope>) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mirri_test_support::env;
     use mirri_core::SessionId;
     use mirri_core::scope::SessionMetadata;
+    use mirri_test_support::env;
 
     /// A session resolver that knows nothing — the isolated test registry's
     /// attribution fallback (no shared session index in these tests).
@@ -424,18 +423,17 @@ mod tests {
         });
         let registry = crate::workspace_registry::WorkspaceRegistry::new(
             Arc::new(NoopResolver),
-            Arc::new(move |reg| {
-                crate::bootstrap::build_workspace_runtime(reg, &shared)
-            }),
+            Arc::new(move |reg| crate::bootstrap::build_workspace_runtime(reg, &shared)),
         );
-        registry.register_and_build(crate::workspace_registry::WorkspaceRegistration {
-            id: id.to_string(),
-            root: workspace_root.path().to_path_buf(),
-            name: None,
-            created_at: "2026-01-01T00:00:00Z".to_string(),
-            last_opened_at: "2026-01-01T00:00:00Z".to_string(),
-        })
-        .expect("workspace runtime build")
+        registry
+            .register_and_build(crate::workspace_registry::WorkspaceRegistration {
+                id: id.to_string(),
+                root: workspace_root.path().to_path_buf(),
+                name: None,
+                created_at: "2026-01-01T00:00:00Z".to_string(),
+                last_opened_at: "2026-01-01T00:00:00Z".to_string(),
+            })
+            .expect("workspace runtime build")
     }
 
     /// Given a workspace with two skills, when a third skill directory is
@@ -447,8 +445,16 @@ mod tests {
         let workspace_root = tempfile::tempdir().expect("workspace tempdir");
         let home = tempfile::tempdir().expect("home tempdir");
         let isolated_home = tempfile::tempdir().expect("isolated $HOME tempdir");
-        write_skill(&workspace_root.path().join(".agents/skills"), "alpha", "first");
-        write_skill(&workspace_root.path().join(".agents/skills"), "beta", "second");
+        write_skill(
+            &workspace_root.path().join(".agents/skills"),
+            "alpha",
+            "first",
+        );
+        write_skill(
+            &workspace_root.path().join(".agents/skills"),
+            "beta",
+            "second",
+        );
 
         let runtime = with_pinned_home(isolated_home.path(), || {
             built_runtime(&workspace_root, &home, "ws-add")
@@ -464,14 +470,15 @@ mod tests {
         let session_id = SessionId::new("reload-test-session");
         let session = runtime
             .scope
-            .create_session(
-                session_id.clone(),
-                SessionMetadata::default(),
-            )
+            .create_session(session_id.clone(), SessionMetadata::default())
             .await
             .expect("session create");
 
-        write_skill(&workspace_root.path().join(".agents/skills"), "gamma", "third");
+        write_skill(
+            &workspace_root.path().join(".agents/skills"),
+            "gamma",
+            "third",
+        );
 
         let orchestrator = SkillReloadOrchestrator::new();
         let mut events = orchestrator.subscribe();
@@ -522,7 +529,11 @@ mod tests {
         let workspace_root = tempfile::tempdir().expect("workspace tempdir");
         let home = tempfile::tempdir().expect("home tempdir");
         let isolated_home = tempfile::tempdir().expect("isolated $HOME tempdir");
-        write_skill(&workspace_root.path().join(".agents/skills"), "alpha", "first");
+        write_skill(
+            &workspace_root.path().join(".agents/skills"),
+            "alpha",
+            "first",
+        );
 
         let runtime = with_pinned_home(isolated_home.path(), || {
             built_runtime(&workspace_root, &home, "ws-quiet")
@@ -571,12 +582,20 @@ mod tests {
         let workspace_root = tempfile::tempdir().expect("workspace tempdir");
         let home = tempfile::tempdir().expect("home tempdir");
         let isolated_home = tempfile::tempdir().expect("isolated $HOME tempdir");
-        write_skill(&workspace_root.path().join(".agents/skills"), "alpha", "first");
+        write_skill(
+            &workspace_root.path().join(".agents/skills"),
+            "alpha",
+            "first",
+        );
 
         let runtime = with_pinned_home(isolated_home.path(), || {
             built_runtime(&workspace_root, &home, "ws-concurrent")
         });
-        write_skill(&workspace_root.path().join(".agents/skills"), "beta", "second");
+        write_skill(
+            &workspace_root.path().join(".agents/skills"),
+            "beta",
+            "second",
+        );
 
         let orchestrator = Arc::new(SkillReloadOrchestrator::new());
 

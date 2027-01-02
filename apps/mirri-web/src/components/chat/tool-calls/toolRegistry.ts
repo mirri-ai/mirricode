@@ -19,7 +19,9 @@ export function resolveToolRenderer(tool: ToolCall): ToolRenderer {
   if (isMcpFacadeToolName(tool.name)) return McpDynamicTool;
   const name = normalizeToolName(tool.name);
   if (name === 'read') return ReadTool;
-  if (name === 'edit' || name === 'write' || name === 'multi_edit') return EditTool;
+  if (name === 'edit' || name === 'str_replace' || name === 'write' || name === 'multi_edit') {
+    return EditTool;
+  }
   // NOTE: normalizeToolName() folds `agent`/`subagent` into the canonical
   // `task` kind (see lib/toolMeta.ts NAME_ALIASES). Both the single `Agent`
   // dispatch and `AgentSwarm` render through the SAME DelegationCard —

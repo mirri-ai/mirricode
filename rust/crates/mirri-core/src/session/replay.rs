@@ -1204,7 +1204,9 @@ mod tests {
         // behind the same user message the wire log carries
         let user_message = json!({"role": "user", "content": [{"type": "text", "text": "hello"}]});
         let mut live = ContextMemory::new();
-        live.append_message(parse_context_message(&user_message, None).expect("user message parses"));
+        live.append_message(
+            parse_context_message(&user_message, None).expect("user message parses"),
+        );
         for event in &step_events {
             live.append_loop_event(event.clone());
         }
@@ -1243,7 +1245,8 @@ mod tests {
     }
 
     #[test]
-    fn should_drop_vacuous_step_when_log_ends_before_anything_was_delivered() {        // Given a wire log whose only step event is a bare step.begin —
+    fn should_drop_vacuous_step_when_log_ends_before_anything_was_delivered() {
+        // Given a wire log whose only step event is a bare step.begin —
         // nothing sendable was recorded before the process died
         let mut state = AgentState::new();
         state.conversation.messages.push(json!({

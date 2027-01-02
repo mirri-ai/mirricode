@@ -398,7 +398,10 @@ async fn should_approve_when_resolved_via_harness() {
     // Then the awaiting gate observes the approved decision
     let decision = approval_task.await.expect("approval task completes");
     assert!(
-        matches!(decision, mirri_core::ApprovalDecision::Approved { label: None }),
+        matches!(
+            decision,
+            mirri_core::ApprovalDecision::Approved { label: None }
+        ),
         "expected Approved, got {decision:?}"
     );
 }
@@ -434,7 +437,10 @@ async fn should_return_answer_when_answered_via_harness() {
     else {
         panic!("expected QuestionAsked, got {event:?}");
     };
-    assert_eq!(questions[0]["question"], "What is the answer to everything?");
+    assert_eq!(
+        questions[0]["question"],
+        "What is the answer to everything?"
+    );
     assert_ne!(request_id, Uuid::nil());
 
     // When the harness answers the question

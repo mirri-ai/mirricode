@@ -74,30 +74,29 @@ function buildHunkDiffLines(hunks: EditHunk[]): DiffViewLine[] | null {
 
 /**
  * Build a line diff for an Edit/Write tool call from its input. An Edit renders
- * the canonical `changes[]` batch (one diff per hunk, divider-separated, an
- * `all: true` hunk reduced to a marker row); an Edit without that batch falls
- * back to the legacy single `old_string`/`new_string` pair. Returns null for any
- * other tool, for operations a from-args diff cannot represent (legacy
- * replace_all, append), and when the inputs are too large to diff cheaply.
+ * the canonical `old_string`/`new_string` pair (or a replace-all marker row
+ * when `replace_all: true`), and also supports historical `changes[]` batches
+ * (one diff per hunk, divider-separated, an `all: true` hunk reduced to a
+ * marker row). Returns null for any other tool, for Write, and when the inputs
+ * are too large to diff cheaply.
  */
 export function buildEditDiffLines(tool: { name: string; arg: string }): DiffViewLine[] | null {
   const kind = normalizeToolName(tool.name);
-  if (kind !== 'edit' && kind !== 'write') return null;
+  if (kind !== 'edit' && kind !== 'str_replace' && kind !== 'write') return null;
   const d = parseArg(tool.arg);
   if (!d) return null;
-  if (kind === 'edit') {
-    // Canonical shape wins: when `changes[]` is present it is the only diff
-    // source, and a malformed batch degrades to null rather than to the legacy
-    // keys (which the engine rejects alongside `changes`).
+  if (kind === 'edit' || kind === 'str_replace') {
+    // Historical multi-hunk `changes[]` batch (kept for older transcripts).
     if (Array.isArray(d.changes) && d.changes.length > 0) {
       const hunks = readHunks(d.changes);
       return hunks ? buildHunkDiffLines(hunks) : null;
     }
-    // Legacy sessions and pre-canonical tool shapes carry one string pair.
-    if (d.replace_all === true) return null;
     const before = typeof d.old_string === 'string' ? d.old_string : undefined;
     const after = typeof d.new_string === 'string' ? d.new_string : undefined;
     if (before === undefined || after === undefined) return null;
+    if (d.replace_all === true) {
+      return [{ type: 'hunk', text: REPLACE_ALL_MARKER }];
+    }
     return buildDiffLines(before, after);
   }
   // Write only reports the new content (and whether it appended); the client

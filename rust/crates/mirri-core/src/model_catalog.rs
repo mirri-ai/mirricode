@@ -372,10 +372,8 @@ mod tests {
         let caps = resolve_media_capability(&["dynamically_loaded_tools".into()], "some-model");
         assert!(!caps.image_in && !caps.video_in && !caps.audio_in);
         assert!(caps.dynamically_loaded_tools);
-        let caps = resolve_media_capability(
-            &[PROVIDER_TOOL_SEARCH_CAPABILITY.to_string()],
-            "some-model",
-        );
+        let caps =
+            resolve_media_capability(&[PROVIDER_TOOL_SEARCH_CAPABILITY.to_string()], "some-model");
         assert!(caps.dynamically_loaded_tools);
     }
 

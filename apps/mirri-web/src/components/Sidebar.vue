@@ -17,7 +17,9 @@ import {
 import { copyTextToClipboard } from '../lib/clipboard';
 import {
   loadCollapsedWorkspaces,
+  loadPinnedSectionCollapsed,
   saveCollapsedWorkspaces,
+  savePinnedSectionCollapsed,
 } from '../lib/storage';
 import { moveInOrder, type DropPosition, type WorkspaceSortMode } from '../lib/workspaceOrder';
 import type {
@@ -211,6 +213,16 @@ const allCollapsed = computed(
     props.groups.length > 0 &&
     props.groups.every((g) => collapsedIds.value.has(g.workspace.id)),
 );
+
+// ---------------------------------------------------------------------------
+// Global pinned section collapse (persisted)
+// ---------------------------------------------------------------------------
+const pinnedSectionCollapsed = ref(loadPinnedSectionCollapsed());
+
+function togglePinnedSectionCollapsed(): void {
+  pinnedSectionCollapsed.value = !pinnedSectionCollapsed.value;
+  savePinnedSectionCollapsed(pinnedSectionCollapsed.value);
+}
 
 // ---------------------------------------------------------------------------
 // In-group expand / collapse (show-more pagination)
@@ -646,31 +658,62 @@ const showNewWorkspaceButton = false;
                workspace group below (browsing by project keeps working). Hidden
                entirely when nothing is pinned. -->
           <div v-if="pinnedSessions.length > 0" class="pinned-section" data-test-id="pinned-section">
-            <div class="side-section-label">
-              <span class="side-section-title">{{ t('sidebar.pinnedSection') }}</span>
-            </div>
+            <button
+              type="button"
+              class="pinned-section-head"
+              data-test-id="pinned-section-toggle"
+              :aria-expanded="!pinnedSectionCollapsed"
+              aria-controls="pinned-section-list"
+              :title="
+                pinnedSectionCollapsed
+                  ? t('sidebar.expandPinnedSection')
+                  : t('sidebar.collapsePinnedSection')
+              "
+              @click.stop="togglePinnedSectionCollapsed"
+            >
+              <Icon class="pinned-section-icon" name="pushpin" size="sm" />
+              <span class="pinned-section-label">{{ t('sidebar.pinnedSection') }}</span>
+              <span
+                v-if="pinnedSectionCollapsed"
+                class="pinned-section-count"
+                aria-hidden="true"
+              >{{ pinnedSessions.length }}</span>
+              <Icon
+                class="pinned-section-chevron"
+                :name="pinnedSectionCollapsed ? 'chevron-right' : 'chevron-down'"
+                size="sm"
+              />
+            </button>
             <!-- A plain list would teleport on pin/unpin: TransitionGroup's
                  `-move` hook animates the surviving rows into their new slots,
                  so the section re-reads as one block that shifts. The moving
                  rows are `position: relative` for the duration of the FLIP
                  transform, and the enter/leave fades keep the boundary soft. -->
-            <TransitionGroup name="pinned" tag="div" class="pinned-list">
-              <SessionRow
-                v-for="s in pinnedSessions"
-                :key="s.id"
-                :session="s"
-                :active="s.id === activeId"
-                :approval-count="pendingBySession[s.id]?.approvals ?? 0"
-                :question-count="pendingBySession[s.id]?.questions ?? 0"
-                :unread="unreadBySession[s.id] ?? false"
-                :workspace-name="s.workspaceName"
-                @select="onSelectSession"
-                @rename="(id, title) => emit('rename', id, title)"
-                @archive="(id) => emit('archive', id)"
-                @pin="(id, color) => emit('pin', id, color)"
-                @unpin="(id) => emit('unpin', id)"
-              />
-            </TransitionGroup>
+            <div
+              id="pinned-section-list"
+              class="pinned-section-body"
+              :class="{ collapsed: pinnedSectionCollapsed }"
+              :inert="pinnedSectionCollapsed"
+            >
+              <TransitionGroup name="pinned" tag="div" class="pinned-list">
+                <SessionRow
+                  v-for="s in pinnedSessions"
+                  :key="s.id"
+                  :session="s"
+                  :active="s.id === activeId"
+                  :approval-count="pendingBySession[s.id]?.approvals ?? 0"
+                  :question-count="pendingBySession[s.id]?.questions ?? 0"
+                  :unread="unreadBySession[s.id] ?? false"
+                  :workspace-name="s.workspaceName"
+                  show-workspace-subtitle
+                  @select="onSelectSession"
+                  @rename="(id, title) => emit('rename', id, title)"
+                  @archive="(id) => emit('archive', id)"
+                  @pin="(id, color) => emit('pin', id, color)"
+                  @unpin="(id) => emit('unpin', id)"
+                />
+              </TransitionGroup>
+            </div>
           </div>
 
           <div class="side-section-label">
@@ -1050,6 +1093,79 @@ const showNewWorkspaceButton = false;
   padding-bottom: var(--space-2);
   margin-bottom: var(--space-2);
   border-bottom: 1px solid var(--color-line);
+}
+
+/* Collapsible header — mirrors workspace-group rhythm (inset row, sunken hover)
+   while keeping the section label's uppercase tone. */
+.pinned-section-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  width: 100%;
+  margin: 0 0 var(--space-1);
+  padding: var(--space-1) var(--space-2);
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: none;
+  font: inherit;
+  font-size: var(--text-sm);
+  font-weight: 500;
+  letter-spacing: .08em;
+  text-transform: uppercase;
+  color: var(--faint);
+  cursor: pointer;
+  user-select: none;
+  text-align: left;
+}
+.pinned-section-head:hover {
+  background: var(--color-surface-sunken);
+  color: var(--dim);
+}
+.pinned-section-head:focus-visible {
+  outline: none;
+  box-shadow: var(--p-focus-ring);
+}
+.pinned-section-icon {
+  flex: none;
+  color: var(--color-text-muted);
+  margin-right: calc(var(--sb-gutter, 16px) - 14px - var(--space-1));
+}
+.pinned-section-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pinned-section-count {
+  flex: none;
+  font-size: var(--text-xs);
+  font-weight: var(--weight-medium);
+  letter-spacing: 0;
+  text-transform: none;
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-muted);
+  padding: 0 6px;
+  border-radius: var(--radius-pill);
+  background: var(--color-surface-sunken);
+}
+.pinned-section-chevron {
+  flex: none;
+  color: var(--color-text-muted);
+  opacity: 0.65;
+  transition: transform var(--duration-base) var(--ease-out);
+}
+.pinned-section-head:hover .pinned-section-chevron {
+  opacity: 1;
+}
+
+.pinned-section-body {
+  height: auto;
+  overflow: hidden;
+  transition: height var(--duration-base) var(--ease-out);
+}
+.pinned-section-body.collapsed {
+  height: 0;
 }
 
 /* Pin/unpin FLIP: the surviving rows glide to their new slots while the

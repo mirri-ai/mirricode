@@ -992,8 +992,8 @@ mod tests {
     }
 
     #[test]
-    fn should_attribute_the_assistant_row_of_a_cron_turn_when_the_wire_origin_carries_fire_metadata(
-    ) {
+    fn should_attribute_the_assistant_row_of_a_cron_turn_when_the_wire_origin_carries_fire_metadata()
+     {
         // The scheduled-fire write stamps the FULL fire metadata onto the
         // message origin (jobId / cron / coalescedCount / …), while
         // `PromptOrigin::CronJob` is a unit variant whose canonical

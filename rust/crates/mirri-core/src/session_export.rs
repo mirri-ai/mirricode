@@ -369,10 +369,7 @@ impl SessionExporter {
         if let Some(dir) = self.find_session_dir_in_root(&v3_root, session_id) {
             return dir;
         }
-        let workspace_local_root = self
-            .home_dir
-            .join(".mirri")
-            .join(V3_SESSIONS_SUBDIR);
+        let workspace_local_root = self.home_dir.join(".mirri").join(V3_SESSIONS_SUBDIR);
         if let Some(dir) = self.find_session_dir_in_root(&workspace_local_root, session_id) {
             return dir;
         }
@@ -664,9 +661,8 @@ impl SessionExporter {
         // async `get` bridges through the blocking executor — the same
         // single-quick-call posture the port's own doc prescribes.
         if let Some(store) = &self.metadata_store
-            && let Some(record) = futures::executor::block_on(
-                store.get(&crate::scope::SessionId::new(session_id)),
-            )
+            && let Some(record) =
+                futures::executor::block_on(store.get(&crate::scope::SessionId::new(session_id)))
         {
             let first_activity = Some(record.created_at);
             let last_activity = Some(record.updated_at);
@@ -1617,118 +1613,114 @@ mod tests {
         assert_eq!(result.manifest.title.as_deref(), Some("legacy session"));
     }
 
+    /// Given a session whose metadata ROW exists (an injected store) but whose
+    /// directory carries NO `state.json` (the post-ADR-006 shape), when the
+    /// session is exported, then the manifest's title and activity stamps come
+    /// from the ROW — the row is the metadata source of truth (existence check
+    /// 7/11 migrates to the metadata row); a row-less session keeps the
+    /// state.json fallback.
+    #[test]
+    fn should_read_the_manifest_facts_from_the_metadata_row_when_state_json_is_missing() {
+        // Given an exporter with an in-memory metadata store carrying the
+        // session's row, and a session directory with only a wire log
+        let home = TempDir::new().unwrap();
+        make_session_dir(&home, "sess-row-only", &[("wire.jsonl", "line1\n")]);
+        let store: Arc<dyn crate::session::metadata_port::MetadataStorePort> =
+            Arc::new(crate::session::metadata_port::InMemoryMetadataStore::new());
+        let updated = DateTime::parse_from_rfc3339("2025-06-02T11:30:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        futures::executor::block_on(store.apply(
+            &crate::scope::SessionId::new("sess-row-only"),
+            "wd_export_test",
+            crate::session::metadata_port::MetadataPatch {
+                title: Some("Row-backed session".to_string()),
+                updated_at: Some(updated),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
 
-/// Given a session whose metadata ROW exists (an injected store) but whose
-/// directory carries NO `state.json` (the post-ADR-006 shape), when the
-/// session is exported, then the manifest's title and activity stamps come
-/// from the ROW — the row is the metadata source of truth (existence check
-/// 7/11 migrates to the metadata row); a row-less session keeps the
-/// state.json fallback.
-#[test]
-fn should_read_the_manifest_facts_from_the_metadata_row_when_state_json_is_missing() {
-    // Given an exporter with an in-memory metadata store carrying the
-    // session's row, and a session directory with only a wire log
-    let home = TempDir::new().unwrap();
-    make_session_dir(&home, "sess-row-only", &[("wire.jsonl", "line1\n")]);
-    let store: Arc<dyn crate::session::metadata_port::MetadataStorePort> = Arc::new(
-        crate::session::metadata_port::InMemoryMetadataStore::new(),
-    );
-    let updated = DateTime::parse_from_rfc3339("2025-06-02T11:30:00Z")
-        .unwrap()
-        .with_timezone(&Utc);
-    futures::executor::block_on(store.apply(
-        &crate::scope::SessionId::new("sess-row-only"),
-        "wd_export_test",
-        crate::session::metadata_port::MetadataPatch {
-            title: Some("Row-backed session".to_string()),
-            updated_at: Some(updated),
-            ..Default::default()
-        },
-    ))
-    .unwrap();
+        let exporter =
+            SessionExporter::with_mirri_home(home.path()).with_metadata_store(Arc::clone(&store));
+        let payload = ExportSessionPayload {
+            session_id: "sess-row-only".into(),
+            output_path: None,
+            include_global_log: None,
+            include_desktop_log: None,
+            version: "1.0.0".into(),
+            desktop_version: None,
+            install_source: None,
+            shell_env: None,
+        };
 
-    let exporter = SessionExporter::with_mirri_home(home.path())
-        .with_metadata_store(Arc::clone(&store));
-    let payload = ExportSessionPayload {
-        session_id: "sess-row-only".into(),
-        output_path: None,
-        include_global_log: None,
-        include_desktop_log: None,
-        version: "1.0.0".into(),
-        desktop_version: None,
-        install_source: None,
-        shell_env: None,
-    };
+        // When exporting
+        let result = exporter.export(payload, None).unwrap();
 
-    // When exporting
-    let result = exporter.export(payload, None).unwrap();
+        // Then the manifest carries the ROW's facts (no state.json existed to
+        // read — the fallback alone would have answered nothing)
+        assert_eq!(result.manifest.title.as_deref(), Some("Row-backed session"));
+        // The row's created_at is store-stamped on the inserting apply (the
+        // port's output-only rule) — assert it EXISTS, not a fixture value.
+        assert!(
+            result.manifest.session_first_activity.is_some(),
+            "the row's store-stamped created_at is the first activity"
+        );
+        let last = result
+            .manifest
+            .session_last_activity
+            .expect("the row's updated_at is the last activity");
+        assert_eq!(last.timestamp(), updated.timestamp());
+    }
 
-    // Then the manifest carries the ROW's facts (no state.json existed to
-    // read — the fallback alone would have answered nothing)
-    assert_eq!(result.manifest.title.as_deref(), Some("Row-backed session"));
-    // The row's created_at is store-stamped on the inserting apply (the
-    // port's output-only rule) — assert it EXISTS, not a fixture value.
-    assert!(
-        result.manifest.session_first_activity.is_some(),
-        "the row's store-stamped created_at is the first activity"
-    );
-    let last = result
-        .manifest
-        .session_last_activity
-        .expect("the row's updated_at is the last activity");
-    assert_eq!(last.timestamp(), updated.timestamp());
-}
+    /// Given a session whose ROW and `state.json` DISAGREE (a stale state
+    /// document left behind after the row was written), when the session is
+    /// exported through an injected store, then the manifest carries the ROW's
+    /// facts — the row wins over the legacy document, never the reverse.
+    #[test]
+    fn should_prefer_the_row_over_a_stale_state_json_when_both_exist() {
+        // Given a session directory whose state.json claims the OLD title,
+        // and a row carrying the NEW one
+        let home = TempDir::new().unwrap();
+        make_session_dir(
+            &home,
+            "sess-conflict",
+            &[
+                (
+                    "state.json",
+                    "{\"title\":\"stale state title\",\"created_at\":\"2024-01-01T00:00:00Z\",\"updated_at\":\"2024-01-01T00:00:00Z\"}",
+                ),
+                ("wire.jsonl", "line1\n"),
+            ],
+        );
+        let store: Arc<dyn crate::session::metadata_port::MetadataStorePort> =
+            Arc::new(crate::session::metadata_port::InMemoryMetadataStore::new());
+        futures::executor::block_on(store.apply(
+            &crate::scope::SessionId::new("sess-conflict"),
+            "wd_export_test",
+            crate::session::metadata_port::MetadataPatch {
+                title: Some("the row's title".to_string()),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
 
-/// Given a session whose ROW and `state.json` DISAGREE (a stale state
-/// document left behind after the row was written), when the session is
-/// exported through an injected store, then the manifest carries the ROW's
-/// facts — the row wins over the legacy document, never the reverse.
-#[test]
-fn should_prefer_the_row_over_a_stale_state_json_when_both_exist() {
-    // Given a session directory whose state.json claims the OLD title,
-    // and a row carrying the NEW one
-    let home = TempDir::new().unwrap();
-    make_session_dir(
-        &home,
-        "sess-conflict",
-        &[
-            (
-                "state.json",
-                "{\"title\":\"stale state title\",\"created_at\":\"2024-01-01T00:00:00Z\",\"updated_at\":\"2024-01-01T00:00:00Z\"}",
-            ),
-            ("wire.jsonl", "line1\n"),
-        ],
-    );
-    let store: Arc<dyn crate::session::metadata_port::MetadataStorePort> = Arc::new(
-        crate::session::metadata_port::InMemoryMetadataStore::new(),
-    );
-    futures::executor::block_on(store.apply(
-        &crate::scope::SessionId::new("sess-conflict"),
-        "wd_export_test",
-        crate::session::metadata_port::MetadataPatch {
-            title: Some("the row's title".to_string()),
-            ..Default::default()
-        },
-    ))
-    .unwrap();
+        let exporter = SessionExporter::with_mirri_home(home.path()).with_metadata_store(store);
+        let payload = ExportSessionPayload {
+            session_id: "sess-conflict".into(),
+            output_path: None,
+            include_global_log: None,
+            include_desktop_log: None,
+            version: "1.0.0".into(),
+            desktop_version: None,
+            install_source: None,
+            shell_env: None,
+        };
 
-    let exporter =
-        SessionExporter::with_mirri_home(home.path()).with_metadata_store(store);
-    let payload = ExportSessionPayload {
-        session_id: "sess-conflict".into(),
-        output_path: None,
-        include_global_log: None,
-        include_desktop_log: None,
-        version: "1.0.0".into(),
-        desktop_version: None,
-        install_source: None,
-        shell_env: None,
-    };
+        // When exporting
+        let result = exporter.export(payload, None).unwrap();
 
-    // When exporting
-    let result = exporter.export(payload, None).unwrap();
-
-    // Then the manifest carries the ROW's title
-    assert_eq!(result.manifest.title.as_deref(), Some("the row's title"));
-}
+        // Then the manifest carries the ROW's title
+        assert_eq!(result.manifest.title.as_deref(), Some("the row's title"));
+    }
 }

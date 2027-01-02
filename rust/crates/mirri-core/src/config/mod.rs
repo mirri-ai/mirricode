@@ -1275,9 +1275,7 @@ impl ServerConfig {
         // An unrecognized `thinking_off` falls through the resolution chain
         // (a typo must not disable reasoning control), so the doctor is the
         // only place that can report it did nothing.
-        let recognized = |raw: &str| {
-            crate::thinking_dialect::ThinkingDialect::parse(raw).is_some()
-        };
+        let recognized = |raw: &str| crate::thinking_dialect::ThinkingDialect::parse(raw).is_some();
         let accepted = crate::thinking_dialect::ThinkingDialect::ALL.join(", ");
         if let Some(providers) = &self.providers {
             for (id, entry) in providers {

@@ -419,35 +419,36 @@ impl EmbeddedServer {
         let aliases: Vec<(String, Value)> = models
             .iter()
             .filter_map(|(model_id, raw)| {
-                super::models_dev_import::models_dev_alias_record_with_wire(raw, Some(wire))
-                    .map(|record| {
-                    let mut alias = serde_json::Map::new();
-                    alias.insert("provider".to_string(), json!(target_id));
-                    alias.insert("model".to_string(), json!(model_id));
-                    alias.insert("max_context_size".to_string(), json!(record.context));
-                    if !record.capabilities.is_empty() {
-                        alias.insert("capabilities".to_string(), json!(record.capabilities));
-                    }
-                    if let Some(max_output_size) = record.max_output_size {
-                        alias.insert("max_output_size".to_string(), json!(max_output_size));
-                    }
-                    if let Some(reasoning_key) = record.reasoning_key {
-                        alias.insert("reasoning_key".to_string(), json!(reasoning_key));
-                    }
-                    if let Some(support_efforts) = record.support_efforts {
-                        alias.insert("support_efforts".to_string(), json!(support_efforts));
-                    }
-                    if let Some(thinking_off) = record.thinking_off {
-                        // The raw-document spelling contract: keys written
-                        // through `set_raw_section_entry` must be snake_case
-                        // (raw_toml.rs). The camelCase spelling was accepted on
-                        // READ as a serde alias, but persisted next to a later
-                        // struct-path `thinking_off` it failed every subsequent
-                        // load with serde's duplicate-field rejection.
-                        alias.insert("thinking_off".to_string(), json!(thinking_off));
-                    }
-                    (format!("{target_id}/{model_id}"), Value::Object(alias))
-                })
+                super::models_dev_import::models_dev_alias_record_with_wire(raw, Some(wire)).map(
+                    |record| {
+                        let mut alias = serde_json::Map::new();
+                        alias.insert("provider".to_string(), json!(target_id));
+                        alias.insert("model".to_string(), json!(model_id));
+                        alias.insert("max_context_size".to_string(), json!(record.context));
+                        if !record.capabilities.is_empty() {
+                            alias.insert("capabilities".to_string(), json!(record.capabilities));
+                        }
+                        if let Some(max_output_size) = record.max_output_size {
+                            alias.insert("max_output_size".to_string(), json!(max_output_size));
+                        }
+                        if let Some(reasoning_key) = record.reasoning_key {
+                            alias.insert("reasoning_key".to_string(), json!(reasoning_key));
+                        }
+                        if let Some(support_efforts) = record.support_efforts {
+                            alias.insert("support_efforts".to_string(), json!(support_efforts));
+                        }
+                        if let Some(thinking_off) = record.thinking_off {
+                            // The raw-document spelling contract: keys written
+                            // through `set_raw_section_entry` must be snake_case
+                            // (raw_toml.rs). The camelCase spelling was accepted on
+                            // READ as a serde alias, but persisted next to a later
+                            // struct-path `thinking_off` it failed every subsequent
+                            // load with serde's duplicate-field rejection.
+                            alias.insert("thinking_off".to_string(), json!(thinking_off));
+                        }
+                        (format!("{target_id}/{model_id}"), Value::Object(alias))
+                    },
+                )
             })
             .collect();
         // An entry whose every model is unusable is the TS "no importable
@@ -556,10 +557,8 @@ impl EmbeddedServer {
                 provider_record.insert("base_url".to_string(), json!(base_url));
             }
             if !effective_tombstones.is_empty() {
-                provider_record.insert(
-                    "removed_model_ids".to_string(),
-                    json!(effective_tombstones),
-                );
+                provider_record
+                    .insert("removed_model_ids".to_string(), json!(effective_tombstones));
             }
             // Runtime credential adoption (R2): a record about to be
             // written with a non-empty `api_key` moves the key into the
@@ -572,11 +571,7 @@ impl EmbeddedServer {
                 self.credentials(),
             );
             config
-                .set_raw_section_entry(
-                    "providers",
-                    &target_id,
-                    Some(&provider_record),
-                )
+                .set_raw_section_entry("providers", &target_id, Some(&provider_record))
                 .map_err(engine_error)?;
 
             // The configured model ids of this provider (any alias whose

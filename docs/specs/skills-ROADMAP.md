@@ -101,5 +101,6 @@
 |---|---|---|
 | B8 web 技能管理页（Rust + web） | D-32（用户级逐技能启停配置 + 技能管理 RPC + web 管理页，含 `extra_skill_dirs` 编辑；对应提案 2/3） | **引擎面 ✅（2026-09-13，B8 Rust 轨 R1-R9）**：`disabled_skills` config 键三处同改、`SkillCatalog` 用户禁用集、`skill.list` enabled 字段、`skill.getContent`/`skill.setEnabled` RPC（五环齐）、`agent.activateSkill`/SkillTool 禁用门控、`extra_skill_dirs` 装配消费 + config 写后热 resync；web 管理页待 web 轨（W1-W7）。实现事实见 [skills-context.md](skills-context.md) §9 |
 | B11 执行环境核验与补齐（跨域批次） | D-19/D-20/D-21（文档站占位符与插件 env 字段勘误，`MIRRI_*` 为规范名；即本域 §2 的 G1/G2/G4/G5 与缺陷 D1 的核验处置） | 进行中 |
+| skill-improve · 包可读 + mirri 标记 | 计划 [plans/07-skill-package-access-and-mirri-markup.md](skills/plans/07-skill-package-access-and-mirri-markup.md)（SDR-012 草案）：mirri 标签写出、kimi 双读、激活挂载 `skill.path`、占位符展开 | **MVP ✅（2026-12-29）**：Task 1–4 核心；全局 catalog 挂载、`includes`、嵌套深度、flow 类型门等待后续 |
 
 **留档（D-7 已裁决不做，本程序范围外）**：`merge_all_available_skills` 在 rust 引擎无消费方（发现为"后到者胜"，无 TS 的源分组合并）——web 开关既有，行为差异见 [skills-context.md](skills-context.md) §9.4；shadowing 优先级对齐 TS source priority 常量的漂移同此留档。

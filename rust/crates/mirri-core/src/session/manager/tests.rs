@@ -2811,7 +2811,10 @@ async fn should_replay_a_flushed_user_steer_row_field_identical_to_the_live_appe
     // drained `steer_pending`, so nothing re-parks (the durable append
     // already re-materialized the row).
     assert!(
-        manager.replayed_pending_steers(&session_id).await.is_empty(),
+        manager
+            .replayed_pending_steers(&session_id)
+            .await
+            .is_empty(),
         "a flushed steer must not re-park on resume"
     );
 }
@@ -2941,10 +2944,7 @@ async fn should_re_park_exactly_the_live_parked_set_when_resuming_after_a_mixed_
         .collect();
     assert_eq!(
         texts,
-        vec![
-            "notification A".to_string(),
-            "notification C".to_string(),
-        ],
+        vec!["notification A".to_string(), "notification C".to_string(),],
         "the replayed pending set must equal the live parked set: {texts:?}"
     );
     assert!(
@@ -4846,9 +4846,16 @@ async fn should_write_row_before_creating_wire_log_when_session_materializes() {
             _workspace_id: &str,
             _touched: crate::session::metadata_port::MetadataPatch,
         ) -> Result<(), crate::session::metadata_port::MetadataStoreError> {
-            let path = self.wire_log_path.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let path = self
+                .wire_log_path
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
             let saw = path.as_ref().is_some_and(|p| p.exists());
-            *self.saw_log_during_apply.lock().unwrap_or_else(|e| e.into_inner()) = saw;
+            *self
+                .saw_log_during_apply
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = saw;
             Ok(())
         }
         async fn delete(
@@ -4883,7 +4890,8 @@ async fn should_write_row_before_creating_wire_log_when_session_materializes() {
     *probe
         .wire_log_path
         .lock()
-        .unwrap_or_else(|e| e.into_inner()) = Some(manager.persistence().wire_log_path(session.id()));
+        .unwrap_or_else(|e| e.into_inner()) =
+        Some(manager.persistence().wire_log_path(session.id()));
 
     // When the session materializes (the first send's trigger)
     let materialized = manager.materialize_session(session.id()).await.unwrap();
@@ -4891,7 +4899,10 @@ async fn should_write_row_before_creating_wire_log_when_session_materializes() {
 
     // Then the row write ran while the wire log did not yet exist.
     assert!(
-        !*probe.saw_log_during_apply.lock().unwrap_or_else(|e| e.into_inner()),
+        !*probe
+            .saw_log_during_apply
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()),
         "the metadata row must be written BEFORE the wire log is created"
     );
     // And after materialization both exist (the log's creation followed).
@@ -5063,7 +5074,10 @@ async fn should_resume_the_row_metadata_when_state_json_is_missing() {
     // never a panic on the absent state.json
     let metadata = session.metadata().await;
     assert_eq!(metadata.title, "row-derived title");
-    assert!(metadata.is_custom_title, "a derived title must survive as custom");
+    assert!(
+        metadata.is_custom_title,
+        "a derived title must survive as custom"
+    );
     assert_eq!(metadata.updated_at, updated);
     let mut resumed_tags = metadata.tags.iter().cloned().collect::<Vec<_>>();
     resumed_tags.sort();
@@ -5136,7 +5150,6 @@ fn wire_log_of(manager: &SessionManager, session_id: &SessionId) -> std::path::P
     manager.persistence().wire_log_path(session_id)
 }
 
-
 // ---------------------------------------------------------------------------
 // Pin writes (SDR-016/017, ADR-006 Task 15)
 // ---------------------------------------------------------------------------
@@ -5178,7 +5191,10 @@ async fn should_pin_without_refreshing_recency() {
         .unwrap();
     let before = manager.metadata_store().get(&id).await.unwrap();
 
-    manager.set_pin(&id, Some(mirri_proto::PinColor::Blue)).await.unwrap();
+    manager
+        .set_pin(&id, Some(mirri_proto::PinColor::Blue))
+        .await
+        .unwrap();
 
     let row = manager.metadata_store().get(&id).await.unwrap();
     assert!(row.pinned);
@@ -5213,7 +5229,10 @@ async fn should_not_refresh_pinned_at_on_repeated_pin() {
         .await
         .unwrap();
 
-    manager.set_pin(&id, Some(mirri_proto::PinColor::Red)).await.unwrap();
+    manager
+        .set_pin(&id, Some(mirri_proto::PinColor::Red))
+        .await
+        .unwrap();
 
     let row = manager.metadata_store().get(&id).await.unwrap();
     assert_eq!(
@@ -5233,7 +5252,10 @@ async fn should_not_refresh_pinned_at_on_repeated_pin() {
 #[tokio::test]
 async fn should_clear_the_trio_when_unpinned() {
     let (manager, id) = pin_test_manager().await;
-    manager.set_pin(&id, Some(mirri_proto::PinColor::Green)).await.unwrap();
+    manager
+        .set_pin(&id, Some(mirri_proto::PinColor::Green))
+        .await
+        .unwrap();
 
     manager.clear_pin(&id).await.unwrap();
 
@@ -5529,7 +5551,9 @@ async fn should_resume_a_session_parked_under_a_stale_bucket() {
     wire.push_str("{\"created_at\":1,\"protocol_version\":\"2.0\",\"type\":\"metadata\"}\n");
     wire.push_str(&serde_json::to_string(&model_record_op()).unwrap());
     wire.push('\n');
-    tokio::fs::write(old_dir.join("wire.jsonl"), wire).await.unwrap();
+    tokio::fs::write(old_dir.join("wire.jsonl"), wire)
+        .await
+        .unwrap();
 
     // And a manager whose own bucket is a DIFFERENT one
     let workspace = Arc::new(WorkspaceScope::new(

@@ -3,6 +3,8 @@ export default {
     read: '读取',
     bash: '运行',
     edit: '编辑',
+    str_replace: 'StrReplace',
+    multi_edit: 'Multi-edit',
     write: '写入',
     grep: '搜索',
     glob: '查找',

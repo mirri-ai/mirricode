@@ -280,8 +280,12 @@ async fn should_keep_the_run_session_listed_when_the_server_restarts() {
         .manager
         .persistence()
         .wire_log_path(&mirri_core::SessionId::new(&session_ref));
-    let body = std::fs::read_to_string(&wire_log)
-        .unwrap_or_else(|e| panic!("the wire log survives the restart: {} ({e})", wire_log.display()));
+    let body = std::fs::read_to_string(&wire_log).unwrap_or_else(|e| {
+        panic!(
+            "the wire log survives the restart: {} ({e})",
+            wire_log.display()
+        )
+    });
     assert!(
         body.contains("turn.prompt"),
         "the restarted session still carries the run's turn: {body}"
@@ -431,7 +435,9 @@ async fn should_report_a_no_op_when_the_run_session_is_opened_through_the_legacy
         .iter()
         .find(|run| run.status == mirri_core::cron::RunStatus::Succeeded)
         .and_then(|terminal| terminal.session_ref.clone())
-        .unwrap_or_else(|| panic!("the terminal run carries the execution session's ref: {runs:?}"));
+        .unwrap_or_else(|| {
+            panic!("the terminal run carries the execution session's ref: {runs:?}")
+        });
     // The session is already persisted and listed before the call.
     assert!(
         listed_session_row(&server, json!({ "excludeEmpty": true }), &session_ref)
@@ -460,7 +466,10 @@ async fn should_report_a_no_op_when_the_run_session_is_opened_through_the_legacy
         )
         .await
         .expect("cron.run.open again");
-    assert_eq!(again["materialized"], false, "the repeated open stays a no-op");
+    assert_eq!(
+        again["materialized"], false,
+        "the repeated open stays a no-op"
+    );
     assert!(
         listed_session_row(&server, json!({ "excludeEmpty": true }), &session_ref)
             .await
@@ -523,7 +532,10 @@ async fn should_record_the_trigger_and_the_scheduled_moment_when_a_task_fires() 
         "the scheduler tick is the recorded trigger: {run:?}"
     );
     let scheduled_at = run.scheduled_at.expect("the schedule moment is recorded");
-    assert!(run.started_at >= scheduled_at, "launch delay is non-negative");
+    assert!(
+        run.started_at >= scheduled_at,
+        "launch delay is non-negative"
+    );
     let _ = tmp;
 }
 
@@ -671,7 +683,10 @@ async fn should_show_waiting_approval_while_a_manual_run_is_parked_and_resume_af
                 cron.runs(&task_id)
             )
         });
-    let session_ref = parked.session_ref.clone().expect("the record names its session");
+    let session_ref = parked
+        .session_ref
+        .clone()
+        .expect("the record names its session");
     // The ask is pending on the execution session's gate — decide it
     // through the shared dispatch.
     let rows = server
@@ -777,8 +792,7 @@ async fn should_terminate_in_flight_runs_when_the_workspace_is_deleted() {
         .find(|row| row.id == task_id)
         .expect("the terminated task's row");
     assert!(
-        row.body.contains("\"status\":\"rejected\"")
-            && row.body.contains("工作区已删除"),
+        row.body.contains("\"status\":\"rejected\"") && row.body.contains("工作区已删除"),
         "the termination persisted into the row body: {}",
         row.body
     );
@@ -858,7 +872,9 @@ async fn should_keep_the_run_session_when_the_scheduler_pass_runs() {
     );
     // The run record survives too (the audit trail).
     assert!(
-        cron.runs(&task_id).iter().any(|run| run.status == mirri_core::cron::RunStatus::Succeeded),
+        cron.runs(&task_id)
+            .iter()
+            .any(|run| run.status == mirri_core::cron::RunStatus::Succeeded),
         "the run record survives: {:?}",
         cron.runs(&task_id)
     );
@@ -940,7 +956,11 @@ async fn should_run_the_full_create_to_approval_chain_through_the_real_tool() {
     assert_eq!(display["recurring"], true);
     assert_eq!(display["permission_mode"], "manual");
     assert_eq!(display["title"], "每夜巡检");
-    assert!(display["workspace_id"].as_str().is_some_and(|id| !id.is_empty()));
+    assert!(
+        display["workspace_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
+    );
     // Nothing exists before the decision.
     let cron = ws_cron(&server);
     assert!(cron.list().is_empty(), "no task before approval");
@@ -1202,7 +1222,11 @@ async fn should_recover_from_a_stale_running_record_after_the_server_restarts() 
     );
     mock.push_text("recovered patrol done");
     let fires = drive_cron_pass_capture(&restarted).await;
-    assert_eq!(fires.len(), 1, "the recovered task fires exactly once: {fires:?}");
+    assert_eq!(
+        fires.len(),
+        1,
+        "the recovered task fires exactly once: {fires:?}"
+    );
     let fire = fires[0].clone();
     restarted
         .workspace_run_spawner()
@@ -1606,7 +1630,6 @@ async fn should_refuse_the_run_when_the_task_workdir_escapes_the_workspace_root(
 // `InjectedStatus::Dropped` arm names the model in the run's
 // `skip_reason`.
 
-
 /// Given a fired cron task, when the run's turn settles, then the
 /// execution session HAS a metadata row — written at creation and refreshed
 /// at settle — carrying the run's title, the `cron-task:<id>` tag and the
@@ -1670,11 +1693,15 @@ async fn should_write_the_row_for_a_cron_execution_session_when_the_run_settles(
         .get_session(&session_id)
         .unwrap_or_else(|| panic!("the execution session owns a metadata row: {session_id}"));
     assert!(
-        row.title.as_deref().is_some_and(|title| !title.trim().is_empty()),
+        row.title
+            .as_deref()
+            .is_some_and(|title| !title.trim().is_empty()),
         "the row carries the run session's title: {row:?}"
     );
     assert!(
-        row.tags.iter().any(|tag| tag == &format!("cron-task:{task_id}")),
+        row.tags
+            .iter()
+            .any(|tag| tag == &format!("cron-task:{task_id}")),
         "the row keeps the cron-task tag: {:?}",
         row.tags
     );
@@ -1708,9 +1735,7 @@ fn session_created_payload(
 /// previous run's — is skipped, so the assertion is "this session is
 /// announced", not "it is the first frame").
 async fn wait_for_session_created(
-    events: &mut tokio::sync::broadcast::Receiver<
-        mirri_transport::frame::JsonRpcNotification,
-    >,
+    events: &mut tokio::sync::broadcast::Receiver<mirri_transport::frame::JsonRpcNotification>,
     session_id: &str,
 ) -> mirri_transport::frame::JsonRpcNotification {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);

@@ -1004,16 +1004,23 @@ async fn should_match_session_domain_wire_shapes_across_backends_when_sessions_a
             .await
         };
         assert_eq!(
-            pin, Ok(Value::Null),
+            pin,
+            Ok(Value::Null),
             "session.pin ({engine}): the klient noResult wire spelling is JSON null"
         );
         let unpin = if engine == "server" {
             call_server(&server, "session.unpin", json!({ "sessionId": session_id })).await
         } else {
-            call_embedded(&embedded, "session.unpin", json!({ "session_id": session_id })).await
+            call_embedded(
+                &embedded,
+                "session.unpin",
+                json!({ "session_id": session_id }),
+            )
+            .await
         };
         assert_eq!(
-            unpin, Ok(Value::Null),
+            unpin,
+            Ok(Value::Null),
             "session.unpin ({engine}): the klient noResult wire spelling is JSON null"
         );
     }
@@ -2542,7 +2549,13 @@ async fn should_pin_the_w8_workspace_trust_wire_faces_on_a_two_workspace_server(
     mirri_test_support::wait_for::wait_for_async_result(
         std::time::Duration::from_secs(5),
         std::time::Duration::from_millis(20),
-        || async { second_pool.list_connections().await.is_empty().then_some(()) },
+        || async {
+            second_pool
+                .list_connections()
+                .await
+                .is_empty()
+                .then_some(())
+        },
     )
     .await
     .expect("the untrusted workspace's project server never disconnected");
@@ -2895,7 +2908,7 @@ async fn should_keep_skill_activation_origin_payload_when_session_is_restored_fr
     // body is the row's content string.
     let text = activation["content"].as_str().unwrap_or_default();
     assert!(
-        text.contains("<kimi-skill-loaded name=\"contract-skill\""),
+        text.contains("<mirri-skill-loaded name=\"contract-skill\""),
         "the rendered prompt body must survive the restore: {text}"
     );
 }

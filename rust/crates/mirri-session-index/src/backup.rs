@@ -536,7 +536,10 @@ mod tests {
         // Explicit mtimes an hour apart — filesystem mtime granularity
         // never enters the picture, so no sleep separates the writes.
         set_modified(&newest, std::time::UNIX_EPOCH + Duration::from_secs(3_600));
-        set_modified(&previous, std::time::UNIX_EPOCH + Duration::from_secs(7_200));
+        set_modified(
+            &previous,
+            std::time::UNIX_EPOCH + Duration::from_secs(7_200),
+        );
 
         assert_eq!(latest_backup(&db_path), Some(previous));
     }

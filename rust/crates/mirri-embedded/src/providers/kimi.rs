@@ -1174,10 +1174,7 @@ mod tests {
             // Not a load: the first line is content, not the load contract.
             // The later line names a declared tool on purpose — only the
             // FIRST line may be parsed.
-            messages.push(Message::tool_result(
-                "call_read",
-                "fn main() {}\nmcp__x__y",
-            ));
+            messages.push(Message::tool_result("call_read", "fn main() {}\nmcp__x__y"));
             messages.push(Message::user("thanks"));
             messages
         });
@@ -1200,7 +1197,10 @@ mod tests {
         );
         // And the message sequence is the plain OpenAI one
         assert_eq!(
-            request["messages"].as_array().expect("messages array").len(),
+            request["messages"]
+                .as_array()
+                .expect("messages array")
+                .len(),
             5,
             "got: {request}"
         );
@@ -1266,7 +1266,10 @@ mod tests {
             "an `Already available:` result must not declare anything, got: {request}"
         );
         assert_eq!(
-            request["messages"].as_array().expect("messages array").len(),
+            request["messages"]
+                .as_array()
+                .expect("messages array")
+                .len(),
             5,
             "got: {request}"
         );

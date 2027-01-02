@@ -141,7 +141,7 @@ async function phase_realTaskLoop(
   const marksBefore = notifications.length;
 
   // —— 轮 1：Edit 把 kebab-case 函数追加进 src/utils.ts ——
-  provider.nextToolCall('Edit', {
+  provider.nextToolCall('StrReplace', {
     path: 'src/utils.ts',
     old_string: UTILS_ORIGINAL,
     new_string: UTILS_ORIGINAL + UTILS_NEW_FUNCTION,
@@ -200,7 +200,10 @@ async function phase_realTaskLoop(
   );
   const historyText = JSON.stringify(history.messages);
   assert.ok(history.messages.length >= 3, 'the history contains the full exchange (user, tool records, summary)');
-  assert.ok(historyText.includes('Edit'), 'the history records the Edit tool call');
+  assert.ok(
+    historyText.includes('StrReplace'),
+    'the history records the StrReplace tool call',
+  );
   assert.ok(historyText.includes('Bash'), 'the history records the Bash tool call');
   console.log('▶ journey-04 [R7]: message history carries the full tool records');
 }

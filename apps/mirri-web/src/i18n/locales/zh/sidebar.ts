@@ -23,6 +23,8 @@ export default {
   archive: '归档',
   pinned: '已置顶',
   pinnedSection: '已置顶',
+  collapsePinnedSection: '折叠已置顶区',
+  expandPinnedSection: '展开已置顶区',
   workspaceOfSession: '工作区：{name}',
   pin: '置顶',
   pinToTop: '置顶',

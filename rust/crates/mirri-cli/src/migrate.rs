@@ -291,7 +291,11 @@ async fn migrate_root(
 /// session whose row already exists is untouched (idempotent; the row's
 /// view is the truth). A home without any state.json-backed session seeds
 /// nothing and never creates the database file.
-async fn seed_metadata_rows(home: &Path, dry_run: bool, totals: &mut MigrationTotals) -> Result<()> {
+async fn seed_metadata_rows(
+    home: &Path,
+    dry_run: bool,
+    totals: &mut MigrationTotals,
+) -> Result<()> {
     let v3_root = home.join(V3_SESSIONS_SUBDIR);
     let db = home.join("session-index.db");
     // Dry-run purity + accounting: a dry run copies NOTHING, so the v3 root
@@ -429,7 +433,8 @@ fn seed_record(session_dir: &Path) -> mirri_core::session::metadata_port::Sessio
             .map(str::to_string)
     };
     let stamp_field = |keys: &[&str]| {
-        keys.iter().find_map(|key| value.get(*key).and_then(parse_timestamp))
+        keys.iter()
+            .find_map(|key| value.get(*key).and_then(parse_timestamp))
     };
     let now = Utc::now();
     SessionMetadataRecord {
@@ -978,9 +983,14 @@ mod tests {
         let registry_path = home.path().join(WORKSPACE_REGISTRY_FILENAME);
 
         // When the migration runs with dry_run
-        let totals = run_migrate_inner(&[(source, target.clone())], &registry_path, home.path(), true)
-            .await
-            .expect("dry-run migration should succeed");
+        let totals = run_migrate_inner(
+            &[(source, target.clone())],
+            &registry_path,
+            home.path(),
+            true,
+        )
+        .await
+        .expect("dry-run migration should succeed");
 
         // Then nothing was written: no v3 root, no registry file
         assert_eq!(totals.copied, 1);
@@ -1016,8 +1026,8 @@ mod tests {
         // Then the migrated session's metadata row exists and carries the
         // state document's facts
         let db = home.path().join("session-index.db");
-        let outcome = mirri_session_index::SessionIndex::open_with_check(&db)
-            .expect("open the seeded store");
+        let outcome =
+            mirri_session_index::SessionIndex::open_with_check(&db).expect("open the seeded store");
         let mirri_session_index::OpenOutcome::Ok(index) = outcome else {
             panic!("the seeded store must open Ok, got {outcome:?}");
         };
@@ -1105,8 +1115,7 @@ mod tests {
         let source = home.path().join(SESSIONS_SUBDIR);
         let target = home.path().join(V3_SESSIONS_SUBDIR);
         let older_dir = source.join("wd_old_000000000001").join("session_older");
-        std::fs::create_dir_all(older_dir.join("agents").join("main"))
-            .expect("create older dir");
+        std::fs::create_dir_all(older_dir.join("agents").join("main")).expect("create older dir");
         std::fs::write(
             older_dir.join("state.json"),
             r#"{"createdAt":1600000000000,"updatedAt":1600000000000,"title":"older","workDir":"/w/old"}"#,
@@ -1119,8 +1128,7 @@ mod tests {
         )
         .expect("write older log");
         let newer_dir = source.join("wd_old_000000000001").join("session_newer");
-        std::fs::create_dir_all(newer_dir.join("agents").join("main"))
-            .expect("create newer dir");
+        std::fs::create_dir_all(newer_dir.join("agents").join("main")).expect("create newer dir");
         std::fs::write(
             newer_dir.join("state.json"),
             r#"{"createdAt":1700000000000,"updatedAt":1700000000000,"title":"newer","workDir":"/w/new"}"#,
@@ -1157,7 +1165,8 @@ mod tests {
         assert!(
             newer.created_at > older.created_at,
             "the rows carry distinct real birthdays ({} vs {}), preserving the listing order",
-            newer.created_at, older.created_at
+            newer.created_at,
+            older.created_at
         );
     }
 
@@ -1253,10 +1262,9 @@ mod tests {
     fn open_seed_port(
         home: &Path,
     ) -> std::sync::Arc<dyn mirri_core::session::metadata_port::MetadataStorePort> {
-        let outcome = mirri_session_index::SessionIndex::open_with_check(
-            &home.join("session-index.db"),
-        )
-        .expect("open the seeded store");
+        let outcome =
+            mirri_session_index::SessionIndex::open_with_check(&home.join("session-index.db"))
+                .expect("open the seeded store");
         let mirri_session_index::OpenOutcome::Ok(index) = outcome else {
             panic!("the seeded store must open Ok, got {outcome:?}");
         };

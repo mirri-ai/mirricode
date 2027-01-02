@@ -179,9 +179,11 @@ describe('buildEditDiffLines', () => {
     ]);
   });
 
-  it('falls back to output for replace_all edits', () => {
+  it('should emit a replace-all marker row when replace_all is true', () => {
     const arg = JSON.stringify({ path: 'a.ts', old_string: 'a', new_string: 'b', replace_all: true });
-    expect(buildEditDiffLines({ name: 'Edit', arg })).toBeNull();
+    expect(buildEditDiffLines({ name: 'Edit', arg })).toEqual([
+      { type: 'hunk', text: '__REPLACE_ALL__' },
+    ]);
   });
 
   it('falls back to output for every Write (new file or overwrite)', () => {
@@ -280,7 +282,7 @@ describe('toolMeta', () => {
   it('summarizes tool arguments for card headers', () => {
     expect(
       toolSummary('Read', JSON.stringify({ path: 'src/a.ts', offset: 10, limit: 5 })),
-    ).toBe('src/a.ts:10-15');
+    ).toBe('src/a.ts:10-14');
     expect(toolSummary('Read', '{}')).toBe('');
     expect(toolSummary('Bash', JSON.stringify({ command: 'pnpm test' }))).toBe('pnpm test');
     expect(

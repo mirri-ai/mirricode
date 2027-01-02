@@ -20,12 +20,9 @@ pub fn content_revision_hex(content: &[u8]) -> String {
 /// while the whole-buffer helpers produce `sha256(content)`, so a revision
 /// copied from `read_meta` would never match Edit's CAS check.
 pub fn finalize_sha256_hex(hasher: Sha256) -> String {
-    hasher
-        .finalize()
-        .iter()
-        .fold(String::new(), |mut acc, b| {
-            use std::fmt::Write;
-            let _ = write!(acc, "{b:02x}");
-            acc
-        })
+    hasher.finalize().iter().fold(String::new(), |mut acc, b| {
+        use std::fmt::Write;
+        let _ = write!(acc, "{b:02x}");
+        acc
+    })
 }

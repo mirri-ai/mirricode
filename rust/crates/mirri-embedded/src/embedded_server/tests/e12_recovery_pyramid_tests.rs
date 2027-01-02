@@ -48,7 +48,12 @@ fn corrupt(db_path: &Path) {
 async fn should_restore_from_backup_when_primary_corrupt() {
     let home = tempfile::tempdir().unwrap();
     let sessions_root = home.path().join("v3_sessions");
-    seed_session(&sessions_root, "wd_a", "session_backup", "hello from the backup tier");
+    seed_session(
+        &sessions_root,
+        "wd_a",
+        "session_backup",
+        "hello from the backup tier",
+    );
     let db_path = home.path().join("session-index.db");
 
     // A healthy library carrying the row, then the backup of it.
@@ -112,7 +117,11 @@ async fn should_rebuild_from_wire_logs_when_backup_also_corrupt() {
     // corrupting any other name would leave the actual backup intact and
     // the "backup also corrupt" premise would not hold.)
     corrupt(&db_path);
-    std::fs::write(home.path().join("session-index.db.bak"), b"also not a database").unwrap();
+    std::fs::write(
+        home.path().join("session-index.db.bak"),
+        b"also not a database",
+    )
+    .unwrap();
 
     let recovered = recover_library(home.path(), &sessions_root).await.unwrap();
 
@@ -123,7 +132,10 @@ async fn should_rebuild_from_wire_logs_when_backup_also_corrupt() {
         Some("first user message that should become the title")
     );
     assert_eq!(row.workspace_id, "wd_b");
-    assert!(!row.archived, "an uncompressed session reads as un-archived");
+    assert!(
+        !row.archived,
+        "an uncompressed session reads as un-archived"
+    );
 
     // And the stamp is written — the rebuilt library is a first-class
     // citizen (a later boot's migration sees FreshOk).

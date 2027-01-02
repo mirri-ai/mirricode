@@ -641,6 +641,11 @@ git commit -m "chore: changeset and roadmap entry for skill source badge"
 - [ ] `cargo test --manifest-path rust/Cargo.toml -p mirri-embedded skill_list` plus the new plugin test (or the crate suite if fast enough; full workspace suite runs at Phase 4/5)
 - [ ] Manual smoke (optional, if a dev server is available): `pnpm dev:v2`, type `/` and `$`, verify badges and filtering by `project` / plugin id.
 
+## 执行状态
+
+- **状态：** ✅ 已落地（主线代码树；对应 US3.8 / SDR-009 / ADR-012）。
+- **证据：** `dispatch_list_skills` 投影 `plugin` 字段；`apps/mirri-web` `skillSourceBadgeText` / `SlashMenu.vue` 徽章；`filterCommands` 匹配 source 与 plugin id；vitest + embedded `skill_list` 测试。
+
 ## Self-Review Record
 
 - **Spec coverage:** US3.8 badge items → Tasks 2-3; per-source visual variants (ADR-012 decision 3, `SOURCE_BADGE_VARIANT` semantics) → Task 3 Step 5; filter items → Task 2; wire `plugin` field → Task 1; degradation (no plugin id → 额外) → Task 3 Step 1 tests; commands without badge → Tasks 2-3 tests; unknown source verbatim → Task 3 Step 1 test (`future-scope` case). i18n zero-new-keys → Task 3 constraint (pure function returns the key; the component passes `t`).

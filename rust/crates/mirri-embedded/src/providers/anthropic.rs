@@ -2107,8 +2107,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn should_keep_a_closed_blocks_credential_on_its_own_block_when_the_stream_is_cancelled_inside_the_next_block(
-    ) {
+    async fn should_keep_a_closed_blocks_credential_on_its_own_block_when_the_stream_is_cancelled_inside_the_next_block()
+     {
         // Given a mock Anthropic endpoint whose thinking block A closes with
         // its signature, then block B delivers one delta and the stream stops
         // before B's `content_block_stop` — the stream is cancelled at that
@@ -2180,8 +2180,7 @@ mod tests {
 
         // And consuming the stream pairs the signature with block A only —
         // block B keeps its delivered text and stays credential-less
-        let collected =
-            collect_stream_events(Box::pin(futures::stream::iter(events)), None).await;
+        let collected = collect_stream_events(Box::pin(futures::stream::iter(events)), None).await;
         assert_eq!(
             collected.think_blocks,
             vec![

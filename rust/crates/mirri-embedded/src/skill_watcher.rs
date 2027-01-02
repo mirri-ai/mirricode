@@ -45,9 +45,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 use mirri_core::ServerConfig;
 
-use crate::skill_reload::{
-    SkillReloadContext, SkillReloadOrchestrator, SkillReloadTrigger,
-};
+use crate::skill_reload::{SkillReloadContext, SkillReloadOrchestrator, SkillReloadTrigger};
 use crate::workspace_registry::WorkspaceRuntime;
 
 /// How long the event stream must stay quiet before the pending reload
@@ -132,10 +130,7 @@ fn compute_watch_set(runtime: &WorkspaceRuntime, inputs: &SkillWatcherInputs) ->
         // Read through the live handle: the watch set must track config
         // writes, not the mount-time snapshot (the fresh-inputs half of
         // ADR-010 decision 4's dynamic listen-set refresh).
-        let config = inputs
-            .config
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
+        let config = inputs.config.read().unwrap_or_else(|e| e.into_inner());
         for entry in config.extra_skill_dirs.iter().flatten() {
             set.insert(crate::bootstrap::resolve_extra_skill_dir_pub(
                 entry,
@@ -209,9 +204,7 @@ const SKILL_MANIFEST_FILENAME: &str = "SKILL.md";
 fn is_mutating_kind(kind: &notify::EventKind) -> bool {
     matches!(
         kind,
-        notify::EventKind::Create(_)
-            | notify::EventKind::Modify(_)
-            | notify::EventKind::Remove(_)
+        notify::EventKind::Create(_) | notify::EventKind::Modify(_) | notify::EventKind::Remove(_)
     )
 }
 
@@ -250,9 +243,10 @@ fn is_catalog_relevant(event: &notify::Event) -> bool {
             | notify::EventKind::Remove(notify::event::RemoveKind::Folder)
     );
     is_directory_change
-        || event.paths.iter().any(|path| {
-            path.file_name().and_then(|n| n.to_str()) == Some(SKILL_MANIFEST_FILENAME)
-        })
+        || event
+            .paths
+            .iter()
+            .any(|path| path.file_name().and_then(|n| n.to_str()) == Some(SKILL_MANIFEST_FILENAME))
 }
 
 /// Re-mount the listen set onto the watcher: unwatch everything not in
@@ -355,28 +349,27 @@ pub async fn spawn_skill_watcher(
     // is invisible (FSEvents streams from registration) with no later
     // signal to recover it. The host's mount pays this once per workspace.
     let mount_runtime = Arc::clone(runtime);
-    let (watch_set, currently_watched, inputs) =
-        match tokio::task::spawn_blocking(move || {
-            let watch_set = compute_watch_set(&mount_runtime, &inputs);
-            let mut currently_watched: Vec<PathBuf> = Vec::new();
-            remount(&mut watcher, &watch_set, &mut currently_watched);
-            (watch_set, currently_watched, watcher, inputs, mount_runtime)
-        })
-        .await
-        {
-            Ok((watch_set, currently_watched, returned_watcher, returned_inputs, _r)) => {
-                watcher = returned_watcher;
-                (watch_set, currently_watched, returned_inputs)
-            }
-            Err(panic) => {
-                // The closure panicked — its moved state is gone; the
-                // honest exit is a failed mount (decision 8's degraded
-                // surface: every other feature, manual reload included,
-                // is unaffected).
-                tracing::warn!(?panic, "skill watcher mount task panicked");
-                return None;
-            }
-        };
+    let (watch_set, currently_watched, inputs) = match tokio::task::spawn_blocking(move || {
+        let watch_set = compute_watch_set(&mount_runtime, &inputs);
+        let mut currently_watched: Vec<PathBuf> = Vec::new();
+        remount(&mut watcher, &watch_set, &mut currently_watched);
+        (watch_set, currently_watched, watcher, inputs, mount_runtime)
+    })
+    .await
+    {
+        Ok((watch_set, currently_watched, returned_watcher, returned_inputs, _r)) => {
+            watcher = returned_watcher;
+            (watch_set, currently_watched, returned_inputs)
+        }
+        Err(panic) => {
+            // The closure panicked — its moved state is gone; the
+            // honest exit is a failed mount (decision 8's degraded
+            // surface: every other feature, manual reload included,
+            // is unaffected).
+            tracing::warn!(?panic, "skill watcher mount task panicked");
+            return None;
+        }
+    };
     if currently_watched.is_empty() {
         tracing::warn!(
             workspace = %runtime.workspace_id,
@@ -601,7 +594,10 @@ mod tests {
             "a manifest write must still arm the debounce"
         );
         assert!(
-            !is_catalog_relevant(&event(EventKind::Create(CreateKind::File), at("scratch.txt"))),
+            !is_catalog_relevant(&event(
+                EventKind::Create(CreateKind::File),
+                at("scratch.txt")
+            )),
             "an unrelated file must not pay a rescan"
         );
         assert!(
@@ -612,7 +608,10 @@ mod tests {
             "a non-directory modify must not pay a rescan"
         );
         assert!(
-            !is_catalog_relevant(&event(EventKind::Access(notify::event::AccessKind::Read), at("alpha"))),
+            !is_catalog_relevant(&event(
+                EventKind::Access(notify::event::AccessKind::Read),
+                at("alpha")
+            )),
             "an access event is not a catalog change"
         );
     }
@@ -714,9 +713,7 @@ mod tests {
         });
         let registry = crate::workspace_registry::WorkspaceRegistry::new(
             Arc::new(NoopResolver),
-            Arc::new(move |reg| {
-                crate::bootstrap::build_workspace_runtime(reg, &shared)
-            }),
+            Arc::new(move |reg| crate::bootstrap::build_workspace_runtime(reg, &shared)),
         );
         registry
             .register_and_build(crate::workspace_registry::WorkspaceRegistration {
@@ -733,9 +730,7 @@ mod tests {
     /// no plugins, no explicit skill dirs.
     fn inputs(home: &tempfile::TempDir) -> SkillWatcherInputs {
         SkillWatcherInputs {
-            config: std::sync::Arc::new(std::sync::RwLock::new(
-                ServerConfig::default(),
-            )),
+            config: std::sync::Arc::new(std::sync::RwLock::new(ServerConfig::default())),
             home_dir: Some(home.path().to_path_buf()),
             plugin_manager: None,
             skill_dirs: Vec::new(),
@@ -779,7 +774,8 @@ mod tests {
         let orchestrator = Arc::new(SkillReloadOrchestrator::new());
         let mut events = orchestrator.subscribe();
         let _watcher = spawn_skill_watcher(&runtime, &orchestrator, inputs(&home))
-            .await.expect("watcher spawn");
+            .await
+            .expect("watcher spawn");
         // The mount runs on the spawned task — await its completion so
         // the fixture write below is genuinely event-driven (not racing
         // the watch registration).
@@ -802,7 +798,10 @@ mod tests {
             .await
             .expect("event within timeout")
             .expect("channel open");
-        assert_eq!(event["workspace_id"], serde_json::json!(runtime.workspace_id));
+        assert_eq!(
+            event["workspace_id"],
+            serde_json::json!(runtime.workspace_id)
+        );
         assert_eq!(event["added"], serde_json::json!(["beta"]));
         assert_eq!(event["trigger"], serde_json::json!("file"));
     }
@@ -836,15 +835,14 @@ mod tests {
         let extra_root = tempfile::tempdir().expect("extra skill dir");
         write_skill(extra_root.path(), "extra-one", "from the extra dir");
         {
-            let mut config = inputs
-                .config
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
-            config.extra_skill_dirs = Some(vec![extra_root
-                .path()
-                .to_str()
-                .expect("utf-8 tmpdir path")
-                .to_string()]);
+            let mut config = inputs.config.write().unwrap_or_else(|e| e.into_inner());
+            config.extra_skill_dirs = Some(vec![
+                extra_root
+                    .path()
+                    .to_str()
+                    .expect("utf-8 tmpdir path")
+                    .to_string(),
+            ]);
         }
 
         // And any subsequent trigger under the already-watched root (the
@@ -905,7 +903,8 @@ mod tests {
         let orchestrator = Arc::new(SkillReloadOrchestrator::new());
         let mut events = orchestrator.subscribe();
         let _watcher = spawn_skill_watcher(&runtime, &orchestrator, inputs(&home))
-            .await.expect("watcher spawn");
+            .await
+            .expect("watcher spawn");
 
         // When an unrelated file churns at the workspace root (not under
         // any watched skill root; the `.tmp` naming also matches the
@@ -919,12 +918,9 @@ mod tests {
         // Then no event is broadcast within the debounce-plus-margin
         // window (the catalog could not have changed)
         assert!(
-            tokio::time::timeout(
-                QUIET_PERIOD + Duration::from_secs(3),
-                events.recv()
-            )
-            .await
-            .is_err(),
+            tokio::time::timeout(QUIET_PERIOD + Duration::from_secs(3), events.recv())
+                .await
+                .is_err(),
             "an unrelated file write must not trigger a skill reload"
         );
         assert!(
@@ -974,7 +970,8 @@ mod tests {
 
         let orchestrator = Arc::new(SkillReloadOrchestrator::new());
         let _watcher = spawn_skill_watcher(&runtime, &orchestrator, inputs(&home))
-            .await.expect("watcher spawn");
+            .await
+            .expect("watcher spawn");
 
         // When the missing root is created and a skill lands in it (the
         // create fires under the watched parent; the post-reload remount
@@ -1072,7 +1069,8 @@ mod tests {
 
         let orchestrator = Arc::new(SkillReloadOrchestrator::new());
         let watcher = spawn_skill_watcher(&runtime, &orchestrator, inputs(&home))
-            .await.expect("watcher spawn");
+            .await
+            .expect("watcher spawn");
 
         // Sanity: the watcher is alive (a write reloads while held).
         write_skill(&skills_root, "beta", "second");
@@ -1159,7 +1157,11 @@ mod tests {
             mounts.push(mount_started.elapsed());
             drop(watcher);
         }
-        let fastest = mounts.iter().min().copied().expect("two mounts were measured");
+        let fastest = mounts
+            .iter()
+            .min()
+            .copied()
+            .expect("two mounts were measured");
 
         // The notify-6 regression is a BUSY-WAIT: every `watch()` spins for
         // 8-11 s burning CPU. A starved runner instead makes the mount slow
@@ -1198,6 +1200,4 @@ mod tests {
             "the watcher mount took {fastest:?} (samples: {mounts:?}, calibration {calibration:?}) — the FSEvents backend is busy-waiting again (the notify 6 regression)"
         );
     }
-
 }
-

@@ -81,7 +81,8 @@ pub async fn serve(
     // for its loopback guard.
     axum::serve(
         http_listener,
-        http::router(state.clone(), web_dir).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        http::router(state.clone(), web_dir)
+            .into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
     .with_graceful_shutdown(async move {
         let mut shutdown_rx = shutdown_rx;

@@ -375,22 +375,18 @@ mod tests {
         // Moonshot quota-exhaustion structured type
         let server = MockServer::start().await;
         Mock::given(method("POST"))
-            .respond_with(
-                ResponseTemplate::new(429).set_body_json(serde_json::json!({
-                    "error": {
-                        "type": "exceeded_current_quota_error",
-                        "message": "You exceeded your current token quota"
-                    }
-                })),
-            )
+            .respond_with(ResponseTemplate::new(429).set_body_json(serde_json::json!({
+                "error": {
+                    "type": "exceeded_current_quota_error",
+                    "message": "You exceeded your current token quota"
+                }
+            })))
             .mount(&server)
             .await;
 
         // When a chat is sent through the legacy provider
-        let provider = OpenAILegacyProvider::new(
-            "test-key".to_string(),
-            format!("{}/v1", server.uri()),
-        );
+        let provider =
+            OpenAILegacyProvider::new("test-key".to_string(), format!("{}/v1", server.uri()));
         let result = provider
             .chat(serde_json::json!({
                 "model": "kimi-test",

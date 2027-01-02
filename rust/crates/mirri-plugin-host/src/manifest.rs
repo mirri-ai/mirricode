@@ -40,18 +40,16 @@ pub const SYSTEM_PROMPT_MAX_BYTES: usize = 32 * 1024;
 /// Plugin name rule — the TS `PLUGIN_NAME_REGEX` (B3).
 const PLUGIN_NAME_RE_STR: &str = r"^[a-z0-9][a-z0-9_-]{0,63}$";
 
-static PLUGIN_NAME_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(PLUGIN_NAME_RE_STR).expect("hardcoded name regex is valid")
-});
+static PLUGIN_NAME_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(PLUGIN_NAME_RE_STR).expect("hardcoded name regex is valid"));
 
 /// Command-name rule for inline command specs: the historical (pre-B3)
 /// `[a-zA-Z0-9_-]+` rule, kept for the Rust-only inline `CommandSpec`
 /// extension (D-B9).
 const COMMAND_NAME_RE_STR: &str = r"^[a-zA-Z0-9_-]+$";
 
-static COMMAND_NAME_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(COMMAND_NAME_RE_STR).expect("hardcoded command regex is valid")
-});
+static COMMAND_NAME_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(COMMAND_NAME_RE_STR).expect("hardcoded command regex is valid"));
 
 /// Runtime fields the host recognises but does not support — the TS
 /// `UNSUPPORTED_RUNTIME_FIELDS` (B2). Their presence is reported as an
@@ -302,9 +300,7 @@ pub fn parse_mcp_server(value: &JsonValue) -> Result<McpServerConfig, String> {
             } else if obj.get("url").is_some_and(JsonValue::is_string) {
                 "http"
             } else {
-                return Err(
-                    "expected a \"command\" (stdio) or \"url\" (http) field".to_string(),
-                );
+                return Err("expected a \"command\" (stdio) or \"url\" (http) field".to_string());
             }
         }
     };
@@ -392,9 +388,7 @@ fn parse_mcp_remote(
 /// The TS `McpServerCommonFields` validation: `enabled` boolean, the two
 /// bounded integer timeouts (`McpTimeoutMsSchema`), the tool-filter string
 /// arrays, and `auth: 'oauth'` (B7).
-fn parse_common_fields(
-    obj: &JsonMap<String, JsonValue>,
-) -> Result<McpServerCommonFields, String> {
+fn parse_common_fields(obj: &JsonMap<String, JsonValue>) -> Result<McpServerCommonFields, String> {
     let enabled = optional_boolean(obj, "enabled")?;
     let startup_timeout_ms = optional_bounded_uint(obj, "startupTimeoutMs")?;
     let tool_timeout_ms = optional_bounded_uint(obj, "toolTimeoutMs")?;
@@ -1034,13 +1028,15 @@ fn read_system_prompt(
 
     if let Some(path_value) = map.get("systemPromptPath") {
         if !path_value.is_string() {
-            diagnostics
-                .push(PluginDiagnostic::warn("\"systemPromptPath\" must be a string"));
+            diagnostics.push(PluginDiagnostic::warn(
+                "\"systemPromptPath\" must be a string",
+            ));
         } else {
             let trimmed = path_value.as_str().expect("checked above").trim();
             if trimmed.is_empty() {
-                diagnostics
-                    .push(PluginDiagnostic::warn("\"systemPromptPath\" must not be blank"));
+                diagnostics.push(PluginDiagnostic::warn(
+                    "\"systemPromptPath\" must not be blank",
+                ));
             } else if let Some(resolved) =
                 resolve_plugin_path_field(plugin_root, "systemPromptPath", trimmed, diagnostics)
             {
@@ -1217,7 +1213,9 @@ fn is_within(child: &Path, parent: &Path) -> bool {
         return true;
     }
     match child.strip_prefix(parent) {
-        Ok(rel) => rel.components().next() != Some(Component::ParentDir) && !rel.as_os_str().is_empty(),
+        Ok(rel) => {
+            rel.components().next() != Some(Component::ParentDir) && !rel.as_os_str().is_empty()
+        }
         Err(_) => false,
     }
 }
@@ -1762,9 +1760,12 @@ mod tests {
 
     #[test]
     fn should_reject_mcp_server_when_timeout_is_zero_or_non_integer() {
-        for timeout in [serde_json::json!(0), serde_json::json!(1.5), serde_json::json!(-1)] {
-            let value =
-                serde_json::json!({ "command": "node", "startupTimeoutMs": timeout });
+        for timeout in [
+            serde_json::json!(0),
+            serde_json::json!(1.5),
+            serde_json::json!(-1),
+        ] {
+            let value = serde_json::json!({ "command": "node", "startupTimeoutMs": timeout });
             assert!(
                 parse_mcp_server(&value).is_err(),
                 "timeout {timeout} should be rejected"

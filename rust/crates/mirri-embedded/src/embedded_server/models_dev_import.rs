@@ -179,7 +179,10 @@ fn v2_provider_tool_search(raw: &Value, catalog_wire: Option<&str>) -> bool {
 }
 
 fn v2_thinking_options(raw: &Value) -> ThinkingOptions {
-    let Some(reasoning) = raw.pointer("/capabilities/reasoning").and_then(Value::as_object) else {
+    let Some(reasoning) = raw
+        .pointer("/capabilities/reasoning")
+        .and_then(Value::as_object)
+    else {
         return ThinkingOptions {
             efforts: None,
             has_toggle: false,
@@ -648,9 +651,12 @@ mod tests {
             Some("anthropic"),
         )
         .expect("v2 anthropic row is usable");
-        assert!(record.capabilities.iter().any(|c| {
-            c == mirri_core::model_catalog::PROVIDER_TOOL_SEARCH_CAPABILITY
-        }));
+        assert!(
+            record
+                .capabilities
+                .iter()
+                .any(|c| { c == mirri_core::model_catalog::PROVIDER_TOOL_SEARCH_CAPABILITY })
+        );
     }
 
     #[test]
@@ -670,18 +676,22 @@ mod tests {
             Some("openai"),
         )
         .expect("v2 openai chat row is usable");
-        assert!(!record.capabilities.iter().any(|c| {
-            c == mirri_core::model_catalog::PROVIDER_TOOL_SEARCH_CAPABILITY
-        }));
+        assert!(
+            !record
+                .capabilities
+                .iter()
+                .any(|c| { c == mirri_core::model_catalog::PROVIDER_TOOL_SEARCH_CAPABILITY })
+        );
     }
 
     #[test]
     fn should_still_parse_v1_rows_when_api_map_is_absent() {
-        assert!(models_dev_alias_record_with_wire(
-            &json!({ "id": "legacy", "limit": { "context": 8000 }, "tool_call": true }),
-            Some("anthropic"),
-        )
-        .is_some());
+        assert!(
+            models_dev_alias_record_with_wire(
+                &json!({ "id": "legacy", "limit": { "context": 8000 }, "tool_call": true }),
+                Some("anthropic"),
+            )
+            .is_some()
+        );
     }
-
 }

@@ -1118,7 +1118,9 @@ fn should_use_facade_guidance_tail_when_unified_facade_is_enabled() {
         true,
         true,
     );
-    let text = injector.inject(&ContextMemory::new()).expect("announcement");
+    let text = injector
+        .inject(&ContextMemory::new())
+        .expect("announcement");
     assert!(text.contains(MCP_UNIFIED_FACADE_GUIDANCE));
     assert!(!text.contains("Use the select_tools tool"));
 }

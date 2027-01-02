@@ -46,28 +46,28 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use mirri_core::{
+    AgentId, CancelToken, InteractionKernel, PromptOrigin, SessionEvent, SteerBuffer,
     event_projection::turn_stop_reason_wire,
     task_notification::{
-        delivered_keys, due_notifications, fire_notification_hook, parked_keys,
-        sweep_mark_delivered, NotificationDue,
+        NotificationDue, delivered_keys, due_notifications, fire_notification_hook, parked_keys,
+        sweep_mark_delivered,
     },
-    AgentId, CancelToken, InteractionKernel, PromptOrigin, SessionEvent, SteerBuffer,
 };
 use mirri_proto::WireOp;
 use serde_json::json;
 
 use super::additional_dirs::session_grant_sink;
 use super::goal_driver::{
-    maybe_launch_goal_chain, settle_goal_after_turn, turn_outcome, TurnOutcome,
+    TurnOutcome, maybe_launch_goal_chain, settle_goal_after_turn, turn_outcome,
 };
-use super::message_handlers::{run_engine_turn, EngineTurnError};
+use super::message_handlers::{EngineTurnError, run_engine_turn};
 use super::session_index::note_turn_settled;
 use super::session_routing::{resolve_artifacts_via, resolve_session_via};
 use super::{
-    coerce_aborted_if_cancelled, EmbeddedServer, InFlightTurn, InFlightTurnsMap, WaitTurnGuard,
+    EmbeddedServer, InFlightTurn, InFlightTurnsMap, WaitTurnGuard, coerce_aborted_if_cancelled,
 };
-use crate::workspace_registry::WorkspaceRegistry;
 use crate::LlmFactory;
+use crate::workspace_registry::WorkspaceRegistry;
 use mirri_session_index::SessionIndex;
 
 /// The embedded server's per-agent turn-flow map (the same shape
@@ -202,26 +202,26 @@ impl EmbeddedServer {
                 // sweep (a timeout-terminated task notifies in the same
                 // pass — its `timed_out` wording rides the XML).
                 deliver_due_notifications(DeliverDueNotificationsInputs {
-        index: settle_index.clone(),
-        registry: &registry,
-        turn_flows: &turn_flows,
-        activity_trackers: &activity_trackers,
-        steer_buffers: &steer_buffers,
-        compaction_handles: &compaction_handles,
-        usage_model_key_handles: &usage_model_key_handles,
-        llm_factory: &llm_factory,
-        server_config: &server_config,
-        flag_registry: &flag_registry,
-        turn_stall_timeout,
-        turn_backstop_timeout,
-        in_flight_turns: &in_flight_turns,
-        goal_chain_states: &goal_chain_states,
-        goal_chain_resources: &goal_chain_resources,
-        provider_auth_failures: &provider_auth_failures,
-        tool_result_home: tool_result_home.clone(),
-        session: &session,
-        session_id: &sid,
-    })
+                    index: settle_index.clone(),
+                    registry: &registry,
+                    turn_flows: &turn_flows,
+                    activity_trackers: &activity_trackers,
+                    steer_buffers: &steer_buffers,
+                    compaction_handles: &compaction_handles,
+                    usage_model_key_handles: &usage_model_key_handles,
+                    llm_factory: &llm_factory,
+                    server_config: &server_config,
+                    flag_registry: &flag_registry,
+                    turn_stall_timeout,
+                    turn_backstop_timeout,
+                    in_flight_turns: &in_flight_turns,
+                    goal_chain_states: &goal_chain_states,
+                    goal_chain_resources: &goal_chain_resources,
+                    provider_auth_failures: &provider_auth_failures,
+                    tool_result_home: tool_result_home.clone(),
+                    session: &session,
+                    session_id: &sid,
+                })
                 .await;
                 // The silence-warning scan (B-ADR-16 ① / BH8) rides the same
                 // tick, after the terminal notifications — an INDEPENDENT
@@ -287,7 +287,27 @@ pub(super) struct DeliverDueNotificationsInputs<'a> {
 /// delivered turns. Serialized inside the driver loop (no new tasks are
 /// spawned — the delivery is naturally mutex-exclusive with the sweep).
 pub(super) async fn deliver_due_notifications(inputs: DeliverDueNotificationsInputs<'_>) {
-    let DeliverDueNotificationsInputs { index, registry, turn_flows, activity_trackers, steer_buffers, compaction_handles, usage_model_key_handles, llm_factory, server_config, flag_registry, turn_stall_timeout, turn_backstop_timeout, in_flight_turns, goal_chain_states, goal_chain_resources, provider_auth_failures, tool_result_home, session, session_id } = inputs;
+    let DeliverDueNotificationsInputs {
+        index,
+        registry,
+        turn_flows,
+        activity_trackers,
+        steer_buffers,
+        compaction_handles,
+        usage_model_key_handles,
+        llm_factory,
+        server_config,
+        flag_registry,
+        turn_stall_timeout,
+        turn_backstop_timeout,
+        in_flight_turns,
+        goal_chain_states,
+        goal_chain_resources,
+        provider_auth_failures,
+        tool_result_home,
+        session,
+        session_id,
+    } = inputs;
     // SDR (goal-stop-freeze): a user-paused goal freezes the
     // notification loop — due (and stranded) notifications stay pending
     // until the goal resumes. Pausing must stop the machine, not just
@@ -1048,11 +1068,19 @@ pub(super) async fn run_injection_turn(
         flag_registry: Arc::clone(flag_registry),
         agent_tools,
         memory,
-        llm_resolver: std::sync::Arc::new(mirri_core::FixedLlmResolver::with_alias(llm, model_alias)),
+        llm_resolver: std::sync::Arc::new(mirri_core::FixedLlmResolver::with_alias(
+            llm,
+            model_alias,
+        )),
         prompt: vec![mirri_core::ContentPart::Text { text: prompt }],
         origin,
         with_skills: None,
-        live_callback: Some(super::event_relay::live_chunk_callback( event_bus, addressee_id, session_id, Some(turn_id.clone()), )),
+        live_callback: Some(super::event_relay::live_chunk_callback(
+            event_bus,
+            addressee_id,
+            session_id,
+            Some(turn_id.clone()),
+        )),
         wire_turn_id: turn_id.clone(),
         wire_recorder: Some(Arc::clone(&recorder)),
         permission_manager,
@@ -1064,7 +1092,10 @@ pub(super) async fn run_injection_turn(
         stall_timeout: turn_stall_timeout,
         backstop_timeout: turn_backstop_timeout,
         turn_abort_guard: None,
-        session_halted: Some(Arc::new({ let session = Arc::clone(session); move || session.is_halted() })),
+        session_halted: Some(Arc::new({
+            let session = Arc::clone(session);
+            move || session.is_halted()
+        })),
         stall_log_ids: (session_id.to_string(), addressee_id.to_string()),
         workspace_paths: session.workspace_paths(),
         command_fence_config: session.config().command_fence_config.clone(),
@@ -1219,9 +1250,7 @@ pub(super) async fn deliver_due_silence_warnings(
     // manager's `Some(ZERO)` off sentinel disables the scan (never the
     // 300s fallback — the off-check precedes it), `None` (unconfigured)
     // resolves to the 300s default, `Some(d)` passes through.
-    let Some(threshold) =
-        resolve_silence_threshold(session.tasks().silence_warn_secs())
-    else {
+    let Some(threshold) = resolve_silence_threshold(session.tasks().silence_warn_secs()) else {
         return;
     };
     // The outer session-halt gate (turn-cancellation-and-halt §5): a halted
@@ -1679,10 +1708,7 @@ mod silence_threshold_tests {
 
         // Given an unconfigured manager (`None`)
         // Then the scanner's own 300s default applies
-        assert_eq!(
-            resolve_silence_threshold(None),
-            DEFAULT_SILENCE_WARN_SECS
-        );
+        assert_eq!(resolve_silence_threshold(None), DEFAULT_SILENCE_WARN_SECS);
 
         // Given a configured threshold
         // Then it passes through unchanged

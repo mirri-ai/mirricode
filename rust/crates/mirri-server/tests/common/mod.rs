@@ -13,9 +13,9 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use mirri_core::{
-    AppScope, AppScopeConfig, LlmFactory, ServerConfig, SessionArtifacts, SessionId, SessionManager,
-    SessionMetadata, SessionScope, SessionScopeConfig, WorkspaceId, WorkspaceScopeConfig,
-    WorkspaceTrustLevel,
+    AppScope, AppScopeConfig, LlmFactory, ServerConfig, SessionArtifacts, SessionId,
+    SessionManager, SessionMetadata, SessionScope, SessionScopeConfig, WorkspaceId,
+    WorkspaceScopeConfig, WorkspaceTrustLevel,
 };
 use mirri_embedded::EmbeddedServer;
 use mirri_server::ServerState;
@@ -83,7 +83,11 @@ impl TestServer {
     /// factory here; tests that verify the no-provider error path use
     /// [`start`](Self::start).
     pub async fn start_with_llm_factory(llm_factory: Option<Arc<dyn LlmFactory>>) -> Self {
-        Self::start_with_parts(StartParts { llm_factory, ..Default::default() }).await
+        Self::start_with_parts(StartParts {
+            llm_factory,
+            ..Default::default()
+        })
+        .await
     }
 
     /// Boot a server against a temp-dir persistence root, with an LLM
@@ -128,13 +132,21 @@ impl TestServer {
     /// Boot an open-mode server that also serves line-delimited JSON-RPC 2.0
     /// over a Unix domain socket, for the IPC transport tests.
     pub async fn start_with_ipc() -> Self {
-        Self::start_with_parts(StartParts { with_ipc: true, ..Default::default() }).await
+        Self::start_with_parts(StartParts {
+            with_ipc: true,
+            ..Default::default()
+        })
+        .await
     }
 
     /// Boot an open-mode server whose files store (and engine files root)
     /// live in a temp dir, for the files REST tests.
     pub async fn start_with_files_dir() -> Self {
-        Self::start_with_parts(StartParts { with_files_dir: true, ..Default::default() }).await
+        Self::start_with_parts(StartParts {
+            with_files_dir: true,
+            ..Default::default()
+        })
+        .await
     }
 
     /// Boot an open-mode server whose engine roots its Mirri home in the
@@ -229,14 +241,12 @@ impl TestServer {
             test_engine_config(),
             None,
         ));
-        let state = ServerState::with_engine(
-            Arc::clone(&engine),
-            manager,
-            "0.1.0-test".to_string(),
-            None,
-        )
-        .with_session_routing(routing);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let state =
+            ServerState::with_engine(Arc::clone(&engine), manager, "0.1.0-test".to_string(), None)
+                .with_session_routing(routing);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
         let addr = listener.local_addr().expect("local addr");
         let server_state = state.clone();
         tokio::spawn(async move {
@@ -476,13 +486,7 @@ impl ForeignWorkspaceRouting {
             .await
             .expect("create session on foreign manager");
         let session_id = session.id().to_string();
-        (
-            Arc::new(Self {
-                manager,
-                _tmp: tmp,
-            }),
-            session_id,
-        )
+        (Arc::new(Self { manager, _tmp: tmp }), session_id)
     }
 }
 

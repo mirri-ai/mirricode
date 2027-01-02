@@ -169,9 +169,7 @@ impl PatchValue {
         match column {
             "title" => PatchValue::Set(String::new()),
             "tags" => PatchValue::Set("[]".to_string()),
-            "archived" | "compressed" | "pinned" | "halted" => {
-                PatchValue::Set("0".to_string())
-            }
+            "archived" | "compressed" | "pinned" | "halted" => PatchValue::Set("0".to_string()),
             // Every other column (cwd, last_prompt, last_used_at, archived_at,
             // compressed_at, pre_compressed_size, pinned_at, pin_color) is
             // nullable and defaults to NULL; `updated_at`'s now-fallback is
@@ -419,9 +417,7 @@ impl MetadataStorePort for SessionIndexPort {
     }
 
     async fn get(&self, session_id: &SessionId) -> Option<SessionMetadataRecord> {
-        self.0
-            .get_session(session_id.as_str())
-            .map(record_from_row)
+        self.0.get_session(session_id.as_str()).map(record_from_row)
     }
 
     async fn apply(

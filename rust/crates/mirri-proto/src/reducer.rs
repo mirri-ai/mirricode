@@ -235,15 +235,15 @@ pub fn apply_with_limits(
             {
                 // Branch 1 — rust-native record (ADR-005): unchanged.
                 reconstruct_compacted_conversation(ReconstructCompactedInputs {
-        conv: &mut state.conversation,
-        retained_tail_count: tail_count as usize,
-        kept_head_user_message_count: head_count as usize,
-        elision_message: elision_message.as_ref(),
-        summary_text,
-        replay_limits,
-        first_replaced_entry_seq: *first_replaced_entry_seq,
-        last_replaced_entry_seq: *last_replaced_entry_seq,
-    });
+                    conv: &mut state.conversation,
+                    retained_tail_count: tail_count as usize,
+                    kept_head_user_message_count: head_count as usize,
+                    elision_message: elision_message.as_ref(),
+                    summary_text,
+                    replay_limits,
+                    first_replaced_entry_seq: *first_replaced_entry_seq,
+                    last_replaced_entry_seq: *last_replaced_entry_seq,
+                });
             } else if retained_tail_count.is_some() {
                 // A rust record missing its head count never occurs live;
                 // the pre-Task-7 fallback holds for the torn shape.
@@ -636,10 +636,7 @@ pub fn apply_with_limits(
             if let Some(alias) = model_alias {
                 state.model = Some(alias.clone());
             }
-            if let Some(effort) = thinking_effort
-                .as_ref()
-                .and_then(|value| value.as_str())
-            {
+            if let Some(effort) = thinking_effort.as_ref().and_then(|value| value.as_str()) {
                 state.thinking_effort = Some(effort.to_string());
             }
             events.push(DomainEvent::ConfigUpdated {
@@ -883,8 +880,7 @@ pub fn apply_with_limits(
         // (idempotent under replay; an out-of-order duplicate never lowers
         // the count).
         WireOp::CronLineageCreated { count } => {
-            state.cron_lineage_one_shot_created =
-                state.cron_lineage_one_shot_created.max(*count);
+            state.cron_lineage_one_shot_created = state.cron_lineage_one_shot_created.max(*count);
         }
 
         // C.4 (stage-1 batch-2): a held fire upserts by task id — the
@@ -913,9 +909,9 @@ pub fn apply_with_limits(
         // C.4: the held fire left the table — injected (write-before-inject
         // settled) or purged (task deleted).
         WireOp::CronHeldClear { id } => {
-            state.cron_held.retain(|held| {
-                held.get("task_id").and_then(|v| v.as_str()) != Some(id.as_str())
-            });
+            state
+                .cron_held
+                .retain(|held| held.get("task_id").and_then(|v| v.as_str()) != Some(id.as_str()));
         }
 
         WireOp::CronCursor {
@@ -1139,7 +1135,9 @@ fn merge_held_records(
             serde_json::Value::from(add_counts(existing) + add_counts(incoming)),
         );
         if let Some(scheduled_at) = scheduled_at
-            && incoming.get("scheduled_at").is_none_or(serde_json::Value::is_null)
+            && incoming
+                .get("scheduled_at")
+                .is_none_or(serde_json::Value::is_null)
         {
             object.insert("scheduled_at".to_string(), scheduled_at);
         }
@@ -1446,7 +1444,16 @@ struct ReconstructCompactedInputs<'a> {
 /// fidelity would need per-undo records (each carrying its own consumed
 /// numbers) — the escape hatch ADR-007's record shape deliberately defers.
 fn reconstruct_compacted_conversation(inputs: ReconstructCompactedInputs<'_>) {
-    let ReconstructCompactedInputs { conv, retained_tail_count, kept_head_user_message_count, elision_message, summary_text, replay_limits, first_replaced_entry_seq, last_replaced_entry_seq } = inputs;
+    let ReconstructCompactedInputs {
+        conv,
+        retained_tail_count,
+        kept_head_user_message_count,
+        elision_message,
+        summary_text,
+        replay_limits,
+        first_replaced_entry_seq,
+        last_replaced_entry_seq,
+    } = inputs;
     let legacy_clear = |conv: &mut ConversationState| {
         conv.messages.clear();
         conv.loop_events.clear();
@@ -2407,7 +2414,8 @@ mod tests {
     // ------------------------------------------------------------------
 
     #[test]
-    fn should_stamp_fire_count_when_a_cron_cursor_op_carries_one() {        // Given a state with one cron task
+    fn should_stamp_fire_count_when_a_cron_cursor_op_carries_one() {
+        // Given a state with one cron task
         let mut state = AgentState::new();
         state = reduce(
             &state,
@@ -2442,21 +2450,9 @@ mod tests {
         let mut state = AgentState::new();
 
         // When lineage ops arrive — including an out-of-order duplicate
-        state = reduce(
-            &state,
-            &WireOp::CronLineageCreated { count: 2 },
-        )
-        .0;
-        state = reduce(
-            &state,
-            &WireOp::CronLineageCreated { count: 5 },
-        )
-        .0;
-        state = reduce(
-            &state,
-            &WireOp::CronLineageCreated { count: 3 },
-        )
-        .0;
+        state = reduce(&state, &WireOp::CronLineageCreated { count: 2 }).0;
+        state = reduce(&state, &WireOp::CronLineageCreated { count: 5 }).0;
+        state = reduce(&state, &WireOp::CronLineageCreated { count: 3 }).0;
 
         // Then the fold keeps the max (absolute, idempotent under replay)
         assert_eq!(state.cron_lineage_one_shot_created, 5);
@@ -3000,9 +2996,10 @@ mod tests {
         // Then the rebuilt head essence holds q1 AND the user_steer row
         // (its origin survives verbatim), followed by the summary and tail.
         let conv = &state.conversation;
-        let steer_kept = conv.messages.iter().any(|m| {
-            m["origin"]["kind"] == "user_steer" && m["content"][0]["text"] == "steer me"
-        });
+        let steer_kept = conv
+            .messages
+            .iter()
+            .any(|m| m["origin"]["kind"] == "user_steer" && m["content"][0]["text"] == "steer me");
         assert!(
             steer_kept,
             "the user_steer row must count as real user input for head essence: {:?}",

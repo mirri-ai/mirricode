@@ -189,11 +189,17 @@
 
 ---
 
+## 执行状态
+
+- **状态：** ✅ 引擎 + TUI 面已落地（主线代码树；对应 G9 / SDR-008 / ADR-010）；web/desktop 消费见 [06-skill-hot-reload-ui-loop.md](06-skill-hot-reload-ui-loop.md)。
+- **证据：** `SkillCatalog` replace/diff；`skill.reload` RPC；`skill.catalogChanged` 广播；watcher + `mount_skill_watchers`（ADR-014）；embedded `tests.rs` 热更新套件；TUI `/skills reload`。
+- **说明：** 本计划撰写时 web/ACP 投影记为后续批次；已由 plan 06 闭环（ROADMAP G11）。
+
 ## Notes
 
 - **与 plan 03（默认根去重）的顺序**：两者都改 `workspace_scope.rs` 的默认根发现区（plan 03 = ADR-011 路径归一去重，本计划 Task 2 = 提取根集合函数）。若 plan 03 已合并，Task 2 的根收集须在去重语义之上提取；若未合并，先落本计划，plan 03 rebase 时适配。实现时先 `git log --oneline -- rust/crates/mirri-core/src/scope/workspace_scope.rs` 确认现状。
 
-- **web/desktop 消费端**（设置区块按钮 + 事件提示）不在本计划，后续批次落地（ADR-010 影响范围已注明「消费端批次」）；事件 wire 透出（Task 6 的通知通道）与 TUI 消费（Task 7）已纳入，web 端后续直接订阅同一通道。
-- **开放项（web/ACP 投影，rust/AGENTS.md 契约 3）**：`skill.catalogChanged` 是新客户端可见事件，本期只落了 node-sdk rust 翻译层 + TUI 消费；**web 投影器与 ACP 翻译层未同步**——ACP 端会静默丢弃该通知、web 端订阅不到（本期两端的消费功能本身就不在范围，属「功能未落地」而非「静默失效」，但事件翻译层的补齐要随 web/desktop 消费批次一并做，不能只做按钮不做投影）。
+- **web/desktop 消费端：** 已由 plan 06 落地（`skillHotReload` 默认开、web 订阅 `skill.catalogChanged`、SkillsPanel 重扫、ACP 投影）——见 ROADMAP G11。
+- **历史注记（2026-10 撰写期）：** 本节曾记 web/ACP 未投影；2026-11 后已闭合，保留本条仅作批次边界说明。
 - `mirri-cli` 的 `watcher.rs` 不做重构下沉（保持 CLI 侧不动），embedded 侧新写精简版——共享逻辑的收敛留待后续裁决。
 - TS 侧 `skill.list` 等读面无需改动（catalog 原子替换后读面天然见新）。

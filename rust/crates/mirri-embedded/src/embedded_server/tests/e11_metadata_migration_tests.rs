@@ -365,7 +365,12 @@ async fn should_consume_tombstoned_workspace_rows_when_migrating() {
 #[tokio::test]
 async fn should_not_stamp_the_format_when_the_death_list_consumption_fails() {
     let home = tempfile::tempdir().expect("home tempdir");
-    make_legacy_session(home.path(), "wd_live_00000000000004", "session-keep", "Kept");
+    make_legacy_session(
+        home.path(),
+        "wd_live_00000000000004",
+        "session-keep",
+        "Kept",
+    );
     write_workspaces_json(
         home.path(),
         &[("wd_live_00000000000004", "/w/live")],
@@ -380,7 +385,9 @@ async fn should_not_stamp_the_format_when_the_death_list_consumption_fails() {
     // write fails with "no such table".
     let registry = registry_for_home(home.path());
     {
-        let _index = registry.shared_session_index().expect("the shared index opens");
+        let _index = registry
+            .shared_session_index()
+            .expect("the shared index opens");
         let conn = rusqlite::Connection::open(home.path().join("session-index.db"))
             .expect("the setup connection opens");
         let now = chrono::Utc::now();
@@ -432,7 +439,12 @@ async fn should_not_stamp_the_format_when_the_death_list_consumption_fails() {
 #[tokio::test]
 async fn should_pass_the_floor_check_when_the_migration_just_stamped() {
     let home = tempfile::tempdir().expect("home tempdir");
-    make_legacy_session(home.path(), "wd_floor_0000000000006", "session-f", "Floor Session");
+    make_legacy_session(
+        home.path(),
+        "wd_floor_0000000000006",
+        "session-f",
+        "Floor Session",
+    );
     write_workspaces_json(home.path(), &[("wd_floor_0000000000006", "/w/floor")], &[]);
 
     // When the migration runs to completion over the production-wired
@@ -449,12 +461,9 @@ async fn should_pass_the_floor_check_when_the_migration_just_stamped() {
     // Then the just-stamped library passes the very same build's startup
     // floor check (a drift between the stamp constant and the floor
     // constant would make this a SchemaFloor — the self-brick)
-    match mirri_session_index::SessionIndex::open_with_check(
-        &home.path().join("session-index.db"),
-    ) {
+    match mirri_session_index::SessionIndex::open_with_check(&home.path().join("session-index.db"))
+    {
         Ok(mirri_session_index::OpenOutcome::Ok(_)) => {}
-        other => panic!(
-            "the migration's own stamp must pass the floor check, got {other:?}"
-        ),
+        other => panic!("the migration's own stamp must pass the floor check, got {other:?}"),
     }
 }

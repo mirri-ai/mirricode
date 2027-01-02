@@ -76,9 +76,8 @@ pub(crate) struct WorkspaceRunSpawner {
     /// as the raw sender (the scheduler task holds no `&EmbeddedServer`), so
     /// the announcement rides the same pre-framed channel every subscriber
     /// reads.
-    pub(crate) server_events: tokio::sync::broadcast::Sender<
-        mirri_transport::frame::JsonRpcNotification,
-    >,
+    pub(crate) server_events:
+        tokio::sync::broadcast::Sender<mirri_transport::frame::JsonRpcNotification>,
     /// The wire-view inputs the listing row is built from (the ONE row
     /// constructor `session.list` shares) — the spawned task holds no
     /// `&EmbeddedServer`, so the source travels as a cloned bundle.
@@ -793,31 +792,31 @@ impl WorkspaceRunSpawner {
         // one this fire created, and passing the Arc keeps that identity
         // explicit.
         let status = inject_cron_prompt_into_session(InjectCronPromptIntoSessionInputs {
-        registry: &self.registry,
-        session: Arc::clone(&session),
-        turn_flows: &self.turn_flows,
-        activity_trackers: &self.activity_trackers,
-        steer_buffers: &self.steer_buffers,
-        compaction_handles: &self.compaction_handles,
-        usage_model_key_handles: &self.usage_model_key_handles,
-        llm_factory: &self.llm_factory,
-        in_flight_turns: &self.in_flight_turns,
-        index: self.settle_index.clone(),
-        flag_registry: &self.flag_registry,
-        goal_chain_states: &self.goal_chain_states,
-        goal_chain_resources: &self.goal_chain_resources,
-        provider_auth_failures: &self.provider_auth_failures,
-        session_id: &session_id,
-        target_agent_id: super::DEFAULT_MAIN_AGENT_ID,
-        flow_config,
-        fire,
-        reject_asks,
-        workspace_run: true,
-        turn_stall_timeout: self.turn_stall_timeout,
-        turn_backstop_timeout: self.turn_backstop_timeout,
-        tool_result_home: self.tool_result_home.clone(),
-        run_approval_wait_hook: Some(run_hook),
-    })
+            registry: &self.registry,
+            session: Arc::clone(&session),
+            turn_flows: &self.turn_flows,
+            activity_trackers: &self.activity_trackers,
+            steer_buffers: &self.steer_buffers,
+            compaction_handles: &self.compaction_handles,
+            usage_model_key_handles: &self.usage_model_key_handles,
+            llm_factory: &self.llm_factory,
+            in_flight_turns: &self.in_flight_turns,
+            index: self.settle_index.clone(),
+            flag_registry: &self.flag_registry,
+            goal_chain_states: &self.goal_chain_states,
+            goal_chain_resources: &self.goal_chain_resources,
+            provider_auth_failures: &self.provider_auth_failures,
+            session_id: &session_id,
+            target_agent_id: super::DEFAULT_MAIN_AGENT_ID,
+            flow_config,
+            fire,
+            reject_asks,
+            workspace_run: true,
+            turn_stall_timeout: self.turn_stall_timeout,
+            turn_backstop_timeout: self.turn_backstop_timeout,
+            tool_result_home: self.tool_result_home.clone(),
+            run_approval_wait_hook: Some(run_hook),
+        })
         .await;
         // V15 (stage-2 D.2): drain the run turn's asked-ops ledger — the
         // execution flow records every non-approved permission outcome

@@ -18,7 +18,7 @@
 
 - 参数 schema 一律渲染为 JSON Schema draft-7（input 视图）：所有对象节点强制 `additionalProperties: false`（未声明字段拒绝）；带默认值的字段保持**可选**。
 - 参数名遵循领域直觉命名规约（architecture §1.1）；数值形态宽容见 requirements US2.10。
-- **别名列**：带「alias（Rust 静默别名）」列的参数表 = 该参数有已裁决的引擎内部静默别名（ADR-1 封闭清单）；无该列的表即无别名。别名永不进入 schema/描述，与权威名并传即拒，命中可观测（ADR-1 六条护栏）。（Read/Edit 的 canonical 形状 `reads[]` / `changes[]` 与旧名 `path`/`files`/`old_string` 等的关系是**管线规范化升格**（各节「wire 遗留升格」），不是 ADR-1 静默别名机制。）
+- **别名列**：带「alias（Rust 静默别名）」列的参数表 = 该参数有已裁决的引擎内部静默别名（ADR-1 封闭清单）；无该列的表即无别名。别名永不进入 schema/描述，与权威名并传即拒，命中可观测（ADR-1 六条护栏）。（Read 的 canonical 顶栏 `path`/`offset`/`limit` 与遗留 `reads[]`、`from_line`/`max_lines`、`line_offset`/`n_lines` 等的关系是**管线规范化升格**（§1.1「wire 遗留升格」），不是 ADR-1 静默别名机制。`StrReplace` 的注册名为四参形；工具调用与配置中的 `Edit` 为遗留别名，见 [tools/edit-cas-design.md](tools/edit-cas-design.md) SDR-002。）
 
 ### 0.3 执行元数据（每个工具都携带）
 
@@ -45,9 +45,9 @@
 
 | # | 工具 | 一句话 | 关键上限 |
 |---|---|---|---|
-| 1 | `Read` | 批量读文本文件（行号视图 + read_meta 尾块） | 32 文件 / 每文件 1,000 行 / 100 KB / 行 2,000 字符 |
+| 1 | `Read` | 读单文件文本（行号视图 + read_meta 尾块） | 每调用 1 文件 / 1,000 行 / 100 KB / 行 2,000 字符 |
 | 2 | `Write` | 整体创建/追加/覆写文件 | 无内容上限（大内容分块追加） |
-| 3 | `Edit` | 多 hunk 精确替换（revision CAS + edit_meta 尾块） | 100 hunk；old 须唯一或 all |
+| 3 | `StrReplace` | 单次精确子串替换（`Edit` 为别名） | old 须唯一或 `replace_all` |
 | 4 | `Glob` | 按文件名模式找文件 | 100 个文件 / 20s 超时 |
 | 5 | `Grep` | 按正则搜内容 | 默认 250 行 / 20s 超时 |
 | 6 | `Bash` | 执行命令 | 前台 60s/300s；后台 600s/24h |
@@ -76,68 +76,60 @@
 ### 1.1 Read
 
 - **注册**：名称 `Read`；目录描述与面向模型描述为同一段文本（rust 单一 description，见下）；domain `os/backends`；capabilities `['code.read']`；readonly（只读姿态——观察类访问，无 ReadOnly 姿态须拦的副作用）；无 when。
-- **执行元数据**：展示 `file_io/read`（display 路径：单文件即该文件，多文件为首文件加 `(+{N-1} more)`）；审批刻面 `Read` + 路径主体；资源访问 每个 read 条目一条读单文件 access（批内多文件 = 多条）。
+- **执行元数据**：展示 `file_io/read`（display 路径为本次 `path`）；审批刻面 `Read` + 路径主体；资源访问 单条读文件 access。
 
 **面向模型的描述（原文）**：
 
 ```
-Read UTF-8 text files with 1-based line numbers. (1) Always use 'reads' — one or more paths (a single file is reads.length === 1). (2) After each call, parse the <<<read_meta>>> JSON footer for 'revision' and continuation fields. (3) Do not use shell cat/head/tail for known paths. Each read entry: 'path', optional 'from_line' (1-based, default 1, never 0), optional 'max_lines' (default 1000). Copy 'revision' into Edit.revision. Continuation: 'next_from_line' and 'pending_from_index'.
+Read plain UTF-8 text files with 1-based line numbers. Required: `path` (absolute path preferred; relative paths resolve against the workspace). Optional: `offset` (1-based from start; negative from end, -1 = last line), `limit` (max lines, default 1000). Examples: whole file `{ "path": "/abs/README.md" }`; lines 100-149 `{ "path": "/abs/large.log", "offset": 100, "limit": 50 }`; last 20 lines `{ "path": "/abs/file.txt", "offset": -20, "limit": 20 }`. Parse `<<<read_meta>>>` for `revision` and `next_from_line` when paging or calling Write.
 ```
 
 **行为契约（描述之外的实现事实）**：
 
-- Relative paths resolve against the working directory; a path outside the working directory must be absolute.
-- Canonical call shape is `reads[]` (1–32 entries); a single file is a one-element array. A whole-file read returns up to 1000 lines or 100 KB (102,400 bytes), whichever comes first; lines longer than 2000 chars are truncated mid-line.
-- Each entry pages with `from_line` (1-based start line; negative reads from the end of the file, e.g. -100 reads the last 100 lines; `0` is invalid) and `max_lines` (per-entry cap, clamped by the 1000-line call cap).
-- Whole-file reads of files larger than 100 KB are refused unless the entry narrows the request with `from_line` / `max_lines` — an explicit range pages through files of any size.
-- Sensitive files (`.env` files, credential stores, SSH private keys, and similar secrets) are refused to protect secrets; do not attempt to read them. Templates and public keys are exempt: `.env.example` / `.env.sample` / `.env.template` and public SSH keys such as `id_rsa.pub` read normally.
-- Only UTF-8 text files can be read. Non-UTF-8 encodings, binary files, and files containing NUL bytes are refused (binary detection covers the whole file, not just the delivered window); use `ReadMediaFile` for images or video, and Bash or an MCP tool for other binary formats.
-- Output format: `<line-number>\t<content>` per line; each file's content is preceded by a `--- {path} ---` section header.
-- No line-ending normalization: CR bytes are part of the delivered content (a CRLF file's lines show a trailing `\r` in the numbered view). `Edit` accepts LF-shaped `old`/`new` on CRLF files and restores CRLF on write (see §1.3).
-- After a successful `Edit`/`Write`, do not re-read solely to prove the write landed. When the task depends on an exact file, API, or output shape, inspect the final external contract before finishing.
+- 每次调用只读**一个**文件；多读多文件须并行多次 `Read` 调用。
+- `path` 推荐**绝对路径**；相对路径按工作区解析为沙箱内路径。沙箱外路径须用户授权。
+- 未显式给 `offset`/`limit` 的整文件读：最多 1000 行，且文件不超过 100 KB（102,400 字节），以先到者为准；单行最长 2000 字符（超出截断并标记）。
+- 分页：`offset` 为 1 起始行号；**负数**从文件末尾倒数定位起始行（`-1` 为最后一行）。`limit` 为最多返回行数（默认 1000，受单次上限钳制）。`offset` 为 `0` 无效。
+- 显式 `offset`/`limit` 可翻过大文件的 100 KB 整文件闸（流式按行窗口读取）。
+- 敏感文件（`.env`、凭据库、SSH 私钥等）拒绝；`.env.example` / `id_rsa.pub` 等模板与公钥可读。
+- 仅 UTF-8 文本；NUL/非 UTF-8 拒绝；图片/视频按扩展名改走 `ReadMediaFile`。
+- 输出：可选 `--- {path} ---` 段头 + 逐行 `<lineNo>\t<content>`；CR 不规范化（见 §1.3 与 StrReplace 的配合）。
+- 写成功后勿为「证明已写入」而重读；须验证外部契约时直接查契约。
 
 **参数契约**：
 
 | name | 类型 | 必填 | 默认 | 描述原文 |
 |---|---|---|---|---|
-| `reads` | array（1–32 项） | ✅ | — | `One or more file reads. A single file is a one-element array.` |
-| `reads[].path` | string | ✅ | — | `File path inside the workspace sandbox (working directory or authorized additional directory); paths outside require user authorization.` |
-| `reads[].from_line` | integer（≥1，或负数尾部窗口） | 可选 | 1 | `1-based first line; default 1. Negative reads from EOF. Never 0.` |
-| `reads[].max_lines` | integer（≥1） | 可选 | 1000 | `Max lines to return; default 1000 (per-call cap).` |
+| `path` | string | ✅ | — | `Absolute path of the file to read (workspace sandbox or user-authorized outside path).` |
+| `offset` | integer | 可选 | 1 | `1-based line to start from (default 1). Negative counts from the end (-1 is the last line).` |
+| `limit` | integer（≥1） | 可选 | 1000 | `Maximum lines to return (default 1000 per-call cap).` |
 
-（每项 `additionalProperties: false`；wire 遗留形状的升格规则见本节尾「wire 遗留升格」。）
+（`additionalProperties: false`；wire 遗留升格见本节尾。）
 
 **输出契约**：
 
-- 成功输出 = 逐文件 `--- {path} ---` 段头 + 逐行 `<lineNo>\t<content>`（行号 1 起；批次内多文件以空行分隔，按 `reads[]` 顺序交付）；超长行截断为前 2000 字符 + `... (truncated)`。
-- **`<<<read_meta>>>` 机读尾块**：每次成功结果正文后固定追加；块内为**紧凑 JSON**（非 pretty-print），形如 `<<<read_meta>>>\n{"items":[…],"batch_complete":…,"pending_from_index":…}\n<<<end>>>\n`。`items[]` 每项含 `path`、`revision`（内容 sha256 十六进制）、`from_line` / `to_line` / `total_lines`、`complete`（该文件请求范围是否完整交付）、`next_from_line`（未完且正向读时的续读起点；`null` 表示无）。批次级 `batch_complete`（整批是否全部交付）与 `pending_from_index`（首个未交付条目的下标；`null` 表示无）。
-- **预算与截断**：整批可见输出（正文 + read_meta 尾块）共享 50,000 字节预算；正文按文件顺序填充，预算为每轮预留 meta 尾块的字节数（批次先读 meta 后缩 body）。工具自身的输出构建在预算内完成；若经通用截断器（超出预算的旁路路径）截断，尾块被剥离子以完整保留、仅裁 body。
-- **续读规则**（`batch_complete: false` 时）：`items` 中已有该 path 且 `complete: false` → 下轮对该条目使用 `from_line = next_from_line`；`pending_from_index` 指向的下标在 `items` 中无对应条目（字节预算在该文件开始前用尽）→ 下轮 `reads` 从该下标切片，各条目保留原 `from_line` / `max_lines`。
-- **note 侧信道**（仅模型可见，不进 UI），`<system>` 包裹，语句空格连接：请求被完整交付时只回报区间 `Read lines ${start}-${end} of ${total}.`（不含「截断/请继续」措辞）；被单次上限截短或输出预算（字节）停止交付时为 `Read truncated: showing lines ${start}-${end} of ${total}; re-read with 'from_line': 1 in reads[] to page through the file`；尾部读被预算裁头时同样如实陈述交付的后缀区间并指引从头翻页——工具不构造自动向前串联的翻页链（ADR-9）；单行超长追加 `some lines exceed 2000 characters and were truncated`（分号连接）。批次未完时追加批次续读提示（人话复述，机读尾块为唯一权威）：`Batch incomplete from index ${n}: use pending_from_index in <<<read_meta>>>; if items[] already has that path with complete=false, set from_line to next_from_line, else slice reads[] from this index with original from_line/max_lines`。
-- 尾部模式（负偏移）：读最后 `|from_line|` 行构成尾部窗口，再收缩——`max_lines` 保留窗口内**靠前**的 max_lines 行（例：`from_line:-100, max_lines:50` 返回倒数第 100~51 行），输出预算从尾部向前保留能装下的行，窗口恒锚定文件末行。
+- 成功输出 = `--- {path} ---` + 行号正文；超长行 `... (truncated)`。
+- **`<<<read_meta>>>` 机读尾块**（入参与尾块字段分离）：紧凑 JSON，含 `items[]`（`path`、`revision`、`from_line`/`to_line`/`total_lines`、`complete`、`next_from_line`）及 `batch_complete` / `pending_from_index`（单文件调用时通常为单元素 `items` 与 `batch_complete: true`；字段名保留以兼容续读与 UI）。
+- **预算**：正文 + meta 共享 50,000 字节；meta 优先完整保留。
+- **续读**：真截断（行帽/字节预算/超长行）时，note 指引 `re-read with 'offset': 1` 翻页（ADR-9，不自动串联下一窗）；`complete: false` 时可自愿 `offset = next_from_line`（meta 为权威）。
+- **note 侧信道**：完整交付 → `Read lines ${start}-${end} of ${total}.`；截断 → `Read truncated: showing …; re-read with 'offset': 1 to page through the file`；未完成单次读 → `Read incomplete: use <<<read_meta>>>; …`（见实现）。
 
 **错误面**：
 
 | 条件 | 文案 |
 |---|---|
-| 缺 `reads` / 误用顶栏 `path`/`files` | `Read requires 'reads': [{ "path": "...", "from_line": 1, "max_lines": 200 }]; top-level 'path' or 'files' are invalid here (legacy shapes are normalized before schema validation)` |
-| 空数组 / 超上限 | `Read 'reads' must contain at least one entry` / `Read allows at most 32 entries` |
-| `from_line` 为 0 | `Read 'from_line' is 1-based; 0 is invalid` |
-| 条目缺 `path` | `Each read entry requires a string 'path'` |
+| 缺 `path` | `Read requires 'path' (absolute file path); optional 'offset' and 'limit' for partial reads` |
+| 遗留多文件 `reads[]`（>1 项，未经升格的单调用） | `Read accepts one file per call: use {"path": "...", optional "offset", "limit"}; multi-file 'reads' batches are no longer supported` |
+| `offset` 为 0 | `Read 'offset' is 1-based; 0 is invalid` |
 | 路径守卫拒绝 | 守卫文案（§0.5） |
-| 文件不存在 | `Read failed to stat '${path}': ${error}` |
-| 目录 | `Read failed: '${path}' is a directory` |
-| 图片/视频文件 | `Read refused '${path}': this is an image/video file. Use the ReadMediaFile tool to view it.` |
-| 二进制/NUL/非 UTF-8 | `Read refused '${path}': file contains NUL bytes (binary content)` / `Read refused '${path}': content is not valid UTF-8 (binary content)` |
-| 整文件读超 100 KB | `Read refused '${path}': file is ${bytes} bytes, which exceeds the whole-file read limit of ${MAX_FILE_BYTES} bytes (100 KB). Re-read with 'from_line' or 'max_lines' to page through the file.` |
+| 目录/不存在/媒体/二进制 | 同前表（路径代入 `${path}`） |
+| 整文件读超 100 KB | `… Re-read with 'offset' or 'limit' to page through the file.` |
 
-（批内单文件错误不整体失败：错误以该文件的段头 + 错误消息 inline 呈现在正文里，其余文件照常交付。）
+**非功能**：每调用 1 文件 × 最多 1,000 行 / 单行 2,000 字符 / 整文件 100 KB（无显式范围时）；可见输出（含 meta）≤ 50,000 字节。
 
-**非功能**：上限 批 32 文件 × 每文件 1,000 行 / 单行 2,000 字符 / 整文件 100 KB（102,400 字节，按渲染后行含行号与 tab 计）；整批可见输出（含 meta）≤ 50,000 字节；媒体判定按扩展名（不嗅探头）；无超时。
+**界面呈现**：chip = 非空行数；折叠态 chip，展开原输出；web 参数摘要优先 `path`:`offset`-`limit` 区间（遗留 `reads[]` transcript 仍解析）。
 
-**界面呈现**：chip = 非空行数（`42 lines` / `1 line`）；渲染器折叠态仅 chip，展开显原输出（暗色）；错误走通用截断渲染（error 色，前 3 行）。
-
-**wire 遗留升格**（详见 [tools/file-batch-read-design.md](tools/file-batch-read-design.md) SDR-001）：模型可见 schema 仅声明 `reads[]`；遗留顶栏 `path` / `files` / `line_offset` / `n_lines` / `offset` 仅在标准工具调用管线中 schema 校验前的参数规范化阶段接受并升格为 `reads[]`（`files` 原样转 `reads`；顶栏 `path` 携带 `line_offset`/`n_lines` 折叠为单元素数组）。已规范化形状优先，直连执行/未经规范化的回放注入必须使用 canonical `reads[]`，否则拒绝。
+**wire 遗留升格**（详见 [tools/file-batch-read-design.md](tools/file-batch-read-design.md) SDR-002）：模型可见 schema 仅 `path`/`offset`/`limit`。标准管线在校验前将遗留 `reads[]`（**仅首项**）、`files[]`（首项 path）、顶栏 `from_line`/`max_lines`、`line_offset`/`n_lines` 升格为 `path`/`offset`/`limit`。多元素 `reads[]` 不升格。回放/策略层仍可读遗留 `reads[]` 形状提取路径。
 
 ### 1.2 Write
 
@@ -192,69 +184,57 @@ Write text content to a file, creating parent directories as needed. By default 
 
 **wire 遗留升格**（详见 [tools/write-cas-design.md](tools/write-cas-design.md) SDR-001）：模型可见 schema 仅声明 `path` + `content` + 可选 `mode` / `revision`；遗留 `expected_revision` 仅在标准工具调用管线的参数规范化阶段接受并升格为 `revision`（与 canonical `revision` 同现时 canonical 胜出）。已规范化形状优先，未经规范化的直连/回放注入必须使用 canonical 形状，否则拒绝。
 
-### 1.3 Edit
+### 1.3 StrReplace
 
-- **注册**：名称 `Edit`；目录描述与面向模型描述为同一段文本（rust 单一 description，见下）；domain `edit`；无 when、无 capabilities。
-- **执行元数据**：展示 `file_io/edit`（diff 视图，携带 before/after = 首个 hunk 的 old/new）；审批刻面 `Edit` + 路径主体；资源访问 读写单文件。
+- **注册**：名称 `StrReplace`；工具调用名与 agent 配置中的 `Edit` 解析为同一 builtin（遗留别名）；目录描述与面向模型描述为同一段文本（rust 单一 description，见下）；domain `edit`；无 when、无 capabilities。
+- **执行元数据**：展示 `file_io/edit`（diff 视图，携带 before/after = `old_string` / `new_string`）；审批刻面 `StrReplace` + 路径主体；资源访问 读写单文件。
 
 **面向模型的描述（原文）**：
 
 ```
-Apply exact substring replacements to one file. (1) Always Read first; pass 'revision' from <<<read_meta>>> for that path. (2) Put all hunks in 'changes' in one call; do not chain Edits without re-Read. (3) On revision_mismatch, re-Read and retry. 'changes[]' uses 'old'/'new' and optional 'all' for replace-all. 'revision': "any" skips CAS (unsafe). 'dry_run': true previews without writing.
+Perform exact string replacements in a UTF-8 text file. Refuses binary content (NUL bytes), same as Read. `old_string` must be unique in the file unless `replace_all` is true, otherwise the edit fails — include more surrounding context to make it unique. Preserve exact indentation (spaces or tabs) as it appears in the file. `new_string` must differ from `old_string`.
 ```
 
 **行为契约（描述之外的实现事实）**：
 
-- Canonical call shape is `path` + `changes[]` (1–100 hunks, applied in order, atomically: any failing hunk fails the whole call and nothing is written).
-- Read the target file before every Edit. DO NOT call Edit from memory, stale context, or a guessed `old`.
-- Take `old` and `new` from the Read output view; drop the line-number prefix and tab; match only file content.
-- `old` must be unique in the file unless the hunk sets `all: true`. If `old` is ambiguous, add surrounding context.
-- Optimistic locking (CAS): pass the `revision` copied from that path's `<<<read_meta>>>` item; on mismatch the edit is refused before any hunk applies. `revision: "any"` skips the check (unsafe).
-- `dry_run: true` validates (CAS, match, uniqueness) and reports the would-be counts without writing; the file is untouched.
-- Hunks with identical `old` / `new` are skipped (not counted in `hunks_applied`); if every hunk is identical the call is a no-op success.
-- Line endings: a file containing `\r\n` is matched and written in the CRLF space — LF-shaped `old` / `new` match the file (CRLF-shaped ones too), and the result is written back with the file's CRLF endings preserved. Files without `\r\n` are matched and written byte-exact (lone `\r` bytes are literal content).
-- Same-file writes are serialized process-wide by a file mutation guard, and the pre-write verification refuses the edit when an external writer changed the file between the edit's read and its write.
+- Canonical call shape is `path` + `old_string` + `new_string` + optional `replace_all`（默认 `false`）；每次调用至多一次字面替换（要改多处须多次调用或 `replace_all`）。
+- Read the target file before StrReplace when content is not already in context. DO NOT guess `old_string`.
+- `old_string` must match file content exactly (including line endings, modulo CRLF normalization documented below).
+- `old_string` empty or equal to `new_string` is refused before I/O.
+- Line endings: a file containing `\r\n` is matched and written in the CRLF space — LF-shaped strings match the file (CRLF-shaped ones too), and the result is written back with the file's CRLF endings preserved.
+- Same-file writes are serialized process-wide by a file mutation guard, and the pre-write verification refuses the edit when an external writer changed the file between the read and the write.
+- Text/binary: refuses NUL bytes in the file after read (aligned with Read); non–UTF-8 files fail at read with an actionable message. See [tools/edit-cas-design.md](tools/edit-cas-design.md) SDR-003.
 
 **参数契约**：
 
 | name | 类型 | 必填 | 默认 | 描述原文 |
 |---|---|---|---|---|
-| `path` | string | ✅ | — | `Path of the file to edit. Paths must be inside the workspace sandbox (the working directory or an authorized additional directory); paths outside it require user authorization.` |
-| `revision` | string | 可选 | — | `sha256 hex from <<<read_meta>>> items[].revision. Use "any" to skip CAS (unsafe).` |
-| `changes` | array（1–100 项） | ✅ | — | `Atomic hunks applied in order.` |
-| `changes[].old` | string | ✅ | — | — |
-| `changes[].new` | string | ✅ | — | — |
-| `changes[].all` | boolean | 可选 | `false` | `When true, replace every occurrence of 'old'. Default false.` |
-| `dry_run` | boolean | 可选 | `false` | `When true, validate and preview without writing. Defaults to false.` |
+| `path` | string | ✅ | — | `Path of the file to edit. Paths must be inside the workspace sandbox…` |
+| `old_string` | string | ✅ | — | `The exact text to replace.` |
+| `new_string` | string | ✅ | — | `The replacement text (must differ from old_string).` |
+| `replace_all` | boolean | 可选 | `false` | `Replace all occurrences of old_string (default false).` |
 
-（每项 `additionalProperties: false`；wire 遗留形状的升格规则见本节尾「wire 遗留升格」。）
+（`additionalProperties: false`。不再接受 `changes[]` / `revision` / `dry_run`；旧形状由 schema 校验拒绝。）
 
 **输出契约**：
-- 成功（写盘）：`Edited '{path}': replaced {total} occurrence(s) in {hunks} hunk(s)` + `<<<edit_meta>>>` 尾块。
-- dry_run：`Edit dry run for '{path}': would replace {total} occurrence(s) across {hunks_applied} change(s); revision is {revision}` + `<<<edit_meta>>>` 尾块。
-- 全部 hunk old==new：`Edit skipped: all hunks are identical; no change was made to '{path}'`（不读盘、无 meta 尾块）。
-- **`<<<edit_meta>>>` 机读尾块**：`<<<edit_meta>>>\n{"path":…,"revision":…,"hunks_applied":…}\n<<<end>>>\n`（紧凑 JSON）；`revision` 写盘成功后为新内容的 sha256、dry run 为当前值；`hunks_applied` 仅统计实际执行了替换的 hunk 数（跳过 old==new）。尾块计入 50,000 字节预算（body 可缩、meta 尾块完整保留）。
+- 成功（写盘）：`Edited '{path}': replaced {n} occurrence(s)` + `<<<edit_meta>>>` 尾块（`hunks_applied`: 1）。
+- **`<<<edit_meta>>>` 机读尾块**：`<<<edit_meta>>>\n{"path":…,"revision":…,"hunks_applied":1}\n<<<end>>>\n`（紧凑 JSON）；`revision` 为写盘后新内容的 sha256。
 
-**错误面**：
+**错误面**（摘要）：
 
-| 条件 | 文案 |
+| 条件 | 文案前缀 / 要点 |
 |---|---|
-| 缺 `path` | `Edit requires a string 'path' argument` |
-| 缺 `changes` / 误用顶栏 `old_string`/`edits` | `Edit requires 'changes': [{ "old": "...", "new": "..." }]; top-level old_string/new_string or 'edits' are invalid here (legacy shapes are normalized before schema validation)` |
-| 空数组 / 超上限 | `Edit 'changes' must contain at least one hunk` / `Edit allows at most 100 hunks in 'changes'` |
-| revision 不匹配 | `revision_mismatch: Edit failed for '{path}' (revision {expected}, current {current}). Re-Read and copy revision from <<<read_meta>>>.` |
-| hunk 的 old 未找到 | `Edit failed: hunk {n} 'old_string' was not found in '{path}'` |
-| 不唯一且未设 all | `Edit failed: hunk {n} 'old' occurs {count} times in '{path}'; pass "all": true on that change to replace every occurrence` |
-| 条目缺 old/new | `Each change requires 'old' (or legacy 'old_string')` / `Each change requires 'new' (or legacy 'new_string')` |
-| 读取/写入失败 | `Edit failed to read '{path}': {error}` / `Edit failed to write '{path}': {error}` |
-| 写前校验失败（外部写者） | `Edit failed for '{path}': {message}`（file_mutation_guard 文案） |
-| 路径守卫拒绝 | 守卫文案（§0.5） |
+| 缺参 / old==new / old 为空 | `StrReplace failed…` / `must differ` / `must not be empty` |
+| old 未找到 | `'old_string' was not found` |
+| 不唯一且未 replace_all | `'old_string' occurs {n} times`；提示 `replace_all` 或加上下文 |
+| 读取/写入/守卫/路径 | `StrReplace failed for '{path}': …` |
+| NUL / 非 UTF-8 | `StrReplace refused '{path}': … NUL bytes …` 或读失败 `not valid UTF-8 text` |
 
-**非功能**：单调用 ≤100 hunk；行尾语义（文件含 `\r\n` → LF 空间匹配 + CRLF 回写；否则字节精确，孤立 `\r` 为字面内容）；同文件并发由进程级 mutation guard 串行 + 写前内容校验。
+**非功能**：行尾 CRLF 语义同上；同文件并发由 mutation guard 串行 + 写前校验。
 
-**界面呈现**：chip 基于**参数** diff——`+${added} -${removed}`（如 `+3 -1`；0/0 时无 chip）。
+**界面呈现**：chip 基于参数 diff（`old_string`/`new_string`；`replace_all` 用 marker 行 + 行数合计）；历史 transcript 中的 `changes[]` / `dry_run` 仍可按回放形态展示。
 
-**wire 遗留升格**（详见 [tools/edit-cas-design.md](tools/edit-cas-design.md) SDR-001）：模型可见 schema 仅声明 `path` + `changes[]` + 可选 `revision` / `dry_run`；遗留顶栏 `old_string` / `new_string` / `replace_all`、`edits[]`（项内 `old_string`/`new_string`/`replace_all` 或 `old`/`new`/`all`）、`expected_revision` 仅在标准工具调用管线的参数规范化阶段接受并映射为 `changes[]` / `revision`（半参 `old_string` 不升格，交 schema 校验拒绝）。已规范化形状优先，未经规范化的直连/回放注入必须使用 canonical 形状，否则拒绝。
+**遗留别名**（详见 [tools/edit-cas-design.md](tools/edit-cas-design.md) SDR-002）：配置与调用中的 `Edit` 名称等价于 `StrReplace`；权限规则 `Edit` / `Edit*` / `!Edit` 对 `StrReplace` 同样生效。不接受旧 `changes[]` wire。
 
 ### 1.4 Glob
 
@@ -413,7 +393,7 @@ Execute a `${SHELL_NAME}` command. Use this for shell semantics — pipes, env, 
 
 Translate these shell idioms to the dedicated tool instead — plain shell file access is not the supported path:
 - `cat` / `head` / `tail` on a known file -> `Read`
-- `sed -n 'A,Bp'` to view lines A..B of a known file -> `Read` with 'reads': [{ 'path': <file>, 'from_line': A, 'max_lines': B-A+1 }]
+- `sed -n 'A,Bp'` to view lines A..B of a known file -> `Read` with `path`, `offset`: A, `limit`: B-A+1
 - `grep` / `rg` to search file contents -> `Grep` (add context lines with -A/-B/-C there instead of piping)
 - `find` / recursive `ls` to locate files by name pattern -> `Glob`
 - `sed -i` / `awk -i inplace` to change a file -> `Edit`
@@ -843,7 +823,7 @@ Overusing this tool interrupts the user's flow. Only use it when the user's inpu
 **面向模型的描述（原文）**：
 
 ```
-Invoke a registered skill from the current skill listing. BLOCKING REQUIREMENT: when a skill from the listing matches the user's request, you MUST call this tool (not free-form text). Do not re-invoke a skill to repeat work already done: if a `<kimi-skill-loaded>` block for it with the same `args` is already present in the conversation, follow those instructions directly instead of calling the tool again. Do call the tool again when you need the skill with different arguments — the loaded block was expanded with the earlier `args` and will not reflect new inputs.
+Invoke a registered skill from the current skill listing. BLOCKING REQUIREMENT: when a skill from the listing matches the user's request, you MUST call this tool (not free-form text). Do not re-invoke a skill to repeat work already done: if a `<mirri-skill-loaded>` block for it with the same `args` is already present in the conversation, follow those instructions directly instead of calling the tool again. Do call the tool again when you need the skill with different arguments — the loaded block was expanded with the earlier `args` and will not reflect new inputs.
 ```
 
 **参数契约**：
@@ -963,7 +943,7 @@ Invoke one tool from a dynamic namespace. Always call GetDynamicTools for the na
 | Schema 校验失败 | `CallDynamicTool: invalid arguments for …` |
 | 直调本工具名（未走 prepare） | `CallDynamicTool resolves through the engine prepare path (expand to the target MCP tool before authorization).` |
 
-**同域关联拦截**（façade 开启时替代 US6.3 `select_tools` 指引）：裸 MCP 本地名或 qualified `mcp__` 直调 → 引导 `GetDynamicTools` + `CallDynamicTool`（namespace + toolName），见 architecture ADR-10-R5。
+**同域关联拦截**（façade 开启时，SDR-015 / SDR-016）：**展开优先、拒绝兜底** —— 裸 MCP 本地名（单命名空间命中）或 qualified `mcp__` 直调，在 preflight 被**改写为 `CallDynamicTool` 调用形态**后走同一校验/授权/执行链（目标工具 schema 校验、内层授权面均不变；歧义同名与策略 Absent 不展开，维持引导文案拒绝）。见 architecture ADR-10-R5。
 
 **界面呈现**：Web 专用卡片（`namespace › toolName` 摘要 + 展开输出）；见 US6.7 第 5 条。
 
@@ -1607,7 +1587,7 @@ Guidelines:
 8. **Read 的 chip 基于结果**（输出行数）；**Write/Edit 的 chip 基于参数**（content 行数 / 参数 diff）——呈现层契约需注意数据来源差异。
 9. **Glob 相对化基 = 搜索根，Grep 相对化基 = 工作目录**——两工具显示路径的基准不同。
 10. **Read 的字节上限按渲染后文本计**（含行号、tab、截断记号 `...`）。
-11. **契约原文中的上游字样**：CronCreate 描述含 "kimi CLI session"、Skill 描述含 `<kimi-skill-loaded>`、Skill 错误面含 "in v1"——均为照录的现行文案；Rust 复刻时建议中性化为品牌/版本无关措辞（属刻意改进须披露）。
+11. **契约原文中的上游字样**：CronCreate 描述含 "kimi CLI session"、Skill 描述含 `<mirri-skill-loaded>`、Skill 错误面含 "in v1"——均为照录的现行文案；Rust 复刻时建议中性化为品牌/版本无关措辞（属刻意改进须披露）。
 
 ## 6. 待复核
 
@@ -1638,10 +1618,31 @@ Guidelines:
 
 - **背景与动机**：旧 §1.1/§1.3 契约（单文件 `line_offset`/`n_lines`、单 hunk `old_string`/`new_string`）与 rust 内核实形脱节：引擎已按 [tools/file-batch-read-design.md](tools/file-batch-read-design.md) / [tools/edit-cas-design.md](tools/edit-cas-design.md) 落地批量读、多 hunk、并发编辑冲突检测与机读尾块（现状证据见 [tools/file-operations-context.md](tools/file-operations-context.md)，快照 2026-12-16）。抽象问题：同一轮要读多个文件 / 改多处时，旧契约迫使模型串行发起多次调用且无法廉价检测并发编辑冲突。
 - **决策**：§1.1 / §1.3 / §0.2 / §0.6 按最终态重写——
-  - Read：canonical 参数为 `reads[]`（1–32 项，每项 `path` + 可选 `from_line` / `max_lines`）；输出带 `<<<read_meta>>>` 紧凑 JSON 尾块（items[].revision / next_from_line / batch_complete / pending_from_index）；整批（正文 + 尾块）共享 50,000 字节预算；续读两分支（items 内 next_from_line 续该文件 / pending_from_index 切片续批）。
+  - Read：canonical 曾为 `reads[]` — **已由 SDR-015 改为**顶栏 `path`/`offset`/`limit`（单文件/调用）；输出 `<<<read_meta>>>` 尾块与 50,000 字节预算不变。
   - Edit：canonical 参数为 `path` + `changes[]`（1–100 hunk，`old`/`new`/可选 `all`）+ 可选 `revision`（与 read_meta 同键的并发编辑冲突检测；`"any"` 跳过）/ `dry_run`；成功与 dry-run 均附 `<<<edit_meta>>>` 尾块（revision / hunks_applied）；多 hunk 原子应用。
   - 两者的 wire 遗留形状（顶栏 `path`/`files`、`old_string`/`edits`/`expected_revision` 等）仅在标准管线的参数规范化阶段升格为 canonical（各 SDR-001），schema 只声明 canonical。
 - **被否决的备选**：① 文档保持旧单文件契约、把批量/CAS 视为实现增强——描述与 schema 均已改，文档失真是缺口本身；② schema 并列暴露新旧两套顶栏——违反单一权威形状，模型将学会依赖两个名字；③ 把 read_meta/edit_meta 改为 note 侧信道字段——note 是人话提示信道，机读续读字段需字节稳定且截断保全，尾块是独立契约面。
-- **影响范围**：§0.2（别名列注记区分两种机制）、§0.6（索引表 Read/Edit 行）、§1.1（整体换新 + wire 遗留升格小节）、§1.3（整体换新 + wire 遗留升格小节）；§1.2 Write 不在本批（无 revision，ROADMAP F-7 开放）。
+- **影响范围**：§0.2（别名列注记区分两种机制）、§0.6（索引表 Read/Edit 行）、§1.1（整体换新 + wire 遗留升格小节）、§1.3（整体换新 + wire 遗留升格小节）；§1.2 Write 不在本批（无 revision，ROADMAP F-7 开放）。**§1.3 中 Edit `changes[]` 部分已由 SDR-014 取代。**
+
+
+### SDR-014（2026-12-29）：StrReplace 注册名与四参形接口（取代 §1.3 的 changes[] / CAS）
+
+- **背景与动机**：模型更熟悉 Cursor/Claude 类 `StrReplace` 四参；多 hunk + revision CAS 抬高 Bash/sed 绕行概率。
+- **决策**：§1.3 按 `StrReplace` + `path`/`old_string`/`new_string`/`replace_all` 重写；`Edit` 仅作调用与配置别名；不再接受 `changes[]`/`revision`/`dry_run`；权限规则 `Edit` 与 `StrReplace` 等价匹配。设计记录 [tools/edit-cas-design.md](tools/edit-cas-design.md) SDR-002。
+- **影响范围**：§0.2、§0.6 第 3 行、§1.1 Read 描述（revision 抄送目标改为 Write）、§1.3 全文。
+
+### SDR-015（2026-12-30）：Read 入参简化为单文件 `path`/`offset`/`limit`（取代 SDR-001/SDR-012 中的 `reads[]` 模型可见形状）
+
+- **背景与动机**：批量 `reads[]` + `from_line`/`max_lines` 抬高认知成本；主流 agent 工具面为顶栏 `path` + 分页参数；Mirri 已支持并行多次 `Read` 覆盖多文件场景。
+- **决策**：§1.1 模型可见 canonical 改为绝对 `path`、可选 `offset`/`limit`（与 Cursor Read 同构）；每调用单文件；遗留形状仅在管线升格为顶栏三参（多元素 `reads[]` 拒绝）。`<<<read_meta>>>` 输出字段名不变（`from_line`/`next_from_line` 等指**交付窗口**，非入参）。系统提示、TaskOutput 引导、Bash/PowerShell 替换行与 web `toolMeta` 摘要同步。
+- **被否决**：schema 并列 `reads[]` 与 `path`——继续双形状教学。
+- **影响范围**：§1.1 全文、§0.2 注记、[tools/file-batch-read-design.md](tools/file-batch-read-design.md) SDR-002；SDR-001 关于模型可见 `reads[]` 的裁决由 SDR-002 **取代**；SDR-012 中 Read 子弹列表以本节为准。Read 专有别名：权威名为 `offset`/`limit`（取代 [tool-calling-architecture.md](tool-calling-architecture.md) 中仅针对旧 TS Read 的 `line_offset` 叙事）。
+
+### SDR-013（2026-12-28）：批量读停批条件收紧——未到文件末尾不再触发批次分页
+
+- **背景与动机**：同一轮调研常需「多个文件各取一段」（如检索命中多处后各读附近片段）。旧停批条件把「条目未读到文件末尾」当作中断批次交付的信号：任一条目停在 EOF 之前（即使其请求范围已完整交付），整批立即停止，后续条目被迫多轮往返。抽象问题：批次分页的保护目标是「单轮可见输出装不下」，而「文件还有未读内容」只是模型可自行决定是否跟随的提示信息，两者被混为一谈。
+- **决策**：停批条件从「条目被截断 或 未读到文件末尾」收紧为「仅条目被真截断」（字节预算停止交付、行数上限截短、超长行截断）。请求范围完整交付但未到文件末尾的条目：不再阻塞后续条目，批次继续交付；其 `complete: false` 与 `next_from_line` 保留为被动提示（模型可自愿跟随，不构成批次未完）。批次级 `batch_complete` / `pending_from_index` 与续读两分支的协议形状不变——`batch_complete: false` 仅在真截断（或预算在该文件开始前耗尽）时出现。
+- **被否决的备选**：① 维持旧条件——命中批读主路径（多文件各取一段几乎必触发），一轮 N 条目退化为 N 轮，与批量读降低交互轮次的目的相悖；② 把 `items[].complete` 改为「请求范围是否交付」语义——模型将无法从尾块区分「窗口即所求」与「文件还有后续」，且属更大范围的契约变更，超出本次修正目标。
+- **影响范围**：§1.1 输出契约「机读尾块」（`complete` / `batch_complete` 语义澄清）与「续读规则」（分页触发条件改为真截断/预算耗尽；`batch_complete: true` 时的自愿续读）；批次交付行为（同批多条目无截断时一轮全部交付）。实现与测试随批落地。
 
 

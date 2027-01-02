@@ -77,6 +77,7 @@ fn make(
             plugin: None,
             disable_model_invocation: disable_model_invocation || meta.disable_model_invocation,
             is_sub_skill: is_sub_skill || meta.is_sub_skill,
+            argument_names: meta.argument_names,
         },
         content,
     }

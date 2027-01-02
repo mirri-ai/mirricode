@@ -31,8 +31,8 @@ use crate::config::CommandFenceConfig;
 use crate::error::EngineResult;
 use crate::task::{TaskKind, TaskManager};
 use crate::tool::{
-    AccessKind, AccessOperation, ExecutionPlan, Tool, ToolAccess, ToolExecution,
-    ToolInputDisplay, ToolProgressHandle, ToolResult,
+    AccessKind, AccessOperation, ExecutionPlan, Tool, ToolAccess, ToolExecution, ToolInputDisplay,
+    ToolProgressHandle, ToolResult,
 };
 use crate::tools::fence_policy::CommandFenceInputs;
 use crate::tools::tool_execution_error;
@@ -202,11 +202,11 @@ impl Tool for PowerShellTool {
          Translate these shell idioms to the dedicated tool instead — plain \
          shell file access is not the supported path:\n\
          - `Get-Content` / `Get-Content -TotalCount` / `Select-Object -Skip` \
-         on a known file -> `Read` (with 'reads', 'from_line', and 'max_lines')\n\
+         on a known file -> `Read` (with `path`, optional `offset` and `limit`)\n\
          - `Select-String` to search file contents -> `Grep`\n\
          - `Get-ChildItem -Recurse` to locate files by name pattern -> `Glob`\n\
          - `Set-Content` / `Out-File` / `Add-Content` to create a file -> `Write`\n\
-         - `(Get-Content ...) -replace ... | Set-Content` to change a file -> `Edit`\n\
+         - `(Get-Content ...) -replace ... | Set-Content` to change a file -> `StrReplace`\n\
          \n\
          The dedicated tools resolve paths through the workspace access policy, \
          cap their output, and render in the per-tool approval UI — that is why \
@@ -297,18 +297,18 @@ impl Tool for PowerShellTool {
             plan,
             execute: Box::new(move |ctx| {
                 let run = run_foreground(RunForegroundInputs {
-        process,
-        command,
-        cwd,
-        timeout_secs: Some(timeout_secs),
-        cancel: ctx.cancel,
-        progress: ctx.progress,
-        tasks,
-        session_id,
-        agent_id,
-        tool_call_id: ctx.tool_call_id,
-        fence,
-    });
+                    process,
+                    command,
+                    cwd,
+                    timeout_secs: Some(timeout_secs),
+                    cancel: ctx.cancel,
+                    progress: ctx.progress,
+                    tasks,
+                    session_id,
+                    agent_id,
+                    tool_call_id: ctx.tool_call_id,
+                    fence,
+                });
                 // P-006 M1: a FENCED run that failed closes with the same
                 // conditional remedy line the Bash faces use (the fence
                 // denial is indistinguishable from an ordinary failure).
@@ -364,7 +364,19 @@ struct RunForegroundInputs {
 // the Windows spawn-and-run phase; the non-Windows fallback ignores them.
 #[cfg_attr(not(windows), allow(unused_variables))]
 async fn run_foreground(inputs: RunForegroundInputs) -> ToolResult {
-    let RunForegroundInputs { process, command, cwd, timeout_secs, cancel, progress, tasks, session_id, agent_id, tool_call_id, fence } = inputs;
+    let RunForegroundInputs {
+        process,
+        command,
+        cwd,
+        timeout_secs,
+        cancel,
+        progress,
+        tasks,
+        session_id,
+        agent_id,
+        tool_call_id,
+        fence,
+    } = inputs;
     let description: String = {
         let preview: String = command.chars().take(60).collect();
         if command.chars().count() > 60 {
@@ -391,16 +403,16 @@ async fn run_foreground(inputs: RunForegroundInputs) -> ToolResult {
     #[cfg(windows)]
     {
         return run_windows_shell(RunWindowsShellInputs {
-        process,
-        task_id,
-        command,
-        cwd,
-        timeout_secs,
-        cancel,
-        progress,
-        tasks: &tasks,
-        fence,
-    })
+            process,
+            task_id,
+            command,
+            cwd,
+            timeout_secs,
+            cancel,
+            progress,
+            tasks: &tasks,
+            fence,
+        })
         .await;
     }
 
@@ -436,7 +448,17 @@ struct RunWindowsShellInputs<'a> {
 /// resolution failure converts into the caller's execution-error spelling.
 #[cfg(windows)]
 async fn run_windows_shell(inputs: RunWindowsShellInputs<'_>) -> ToolResult {
-    let RunWindowsShellInputs { process, task_id, command, cwd, timeout_secs, cancel, progress, tasks, fence } = inputs;
+    let RunWindowsShellInputs {
+        process,
+        task_id,
+        command,
+        cwd,
+        timeout_secs,
+        cancel,
+        progress,
+        tasks,
+        fence,
+    } = inputs;
     // Resolution failures surface at execution time (ADR-WO3-5): the tool
     // stays registered; the model sees the actionable error and can switch
     // to the Bash tool.
@@ -465,25 +487,26 @@ async fn run_windows_shell(inputs: RunWindowsShellInputs<'_>) -> ToolResult {
         fence,
     };
 
-    let (exit_code, stdout, stderr, end_state) = match bash::run_external_command(RunExternalCommandInputs {
-        process: process.as_ref(),
-        program: &shell,
-        argv: &argv,
-        opts: &opts,
-        timeout: timeout_secs.map(Duration::from_secs),
-        cancel: Some(&cancel),
-        progress: Some(&progress),
-        fingerprint_sink: None,
-        output_sink: None,
-    })
-    .await
-    {
-        Ok(outcome) => outcome,
-        Err(error) => {
-            tasks.fail(&task_id, format!("PowerShell failed to execute: {error}"));
-            return ToolResult::error(format!("PowerShell failed to execute: {error}"));
-        }
-    };
+    let (exit_code, stdout, stderr, end_state) =
+        match bash::run_external_command(RunExternalCommandInputs {
+            process: process.as_ref(),
+            program: &shell,
+            argv: &argv,
+            opts: &opts,
+            timeout: timeout_secs.map(Duration::from_secs),
+            cancel: Some(&cancel),
+            progress: Some(&progress),
+            fingerprint_sink: None,
+            output_sink: None,
+        })
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                tasks.fail(&task_id, format!("PowerShell failed to execute: {error}"));
+                return ToolResult::error(format!("PowerShell failed to execute: {error}"));
+            }
+        };
 
     if end_state == bash::ExternalEndState::TimedOut {
         // The Bash foreground semantics convert a timed-out run to a
@@ -492,10 +515,7 @@ async fn run_windows_shell(inputs: RunWindowsShellInputs<'_>) -> ToolResult {
         // the row settles Failed with the timeout reason. PS background
         // support is ROADMAP work.
         let timeout_secs = timeout_secs.unwrap_or(0);
-        tasks.fail(
-            &task_id,
-            format!("command timed out after {timeout_secs}s"),
-        );
+        tasks.fail(&task_id, format!("command timed out after {timeout_secs}s"));
         return ToolResult::error(format!("command timed out after {timeout_secs}s"));
     }
     if stderr == "command cancelled" {
@@ -548,10 +568,13 @@ mod tests {
         assert_eq!(env.get("NO_COLOR").map(String::as_str), Some("1"));
         assert_eq!(env.get("TERM").map(String::as_str), Some("dumb"));
         assert!(env.contains_key("GIT_TERMINAL_PROMPT"));
-        assert!(env.keys().all(|k| matches!(k.as_str(), "NO_COLOR" | "TERM" | "GIT_TERMINAL_PROMPT" | "SHELL")));
+        assert!(env.keys().all(|k| matches!(
+            k.as_str(),
+            "NO_COLOR" | "TERM" | "GIT_TERMINAL_PROMPT" | "SHELL"
+        )));
     }
 
-    use super::{build_ps_command_payload, PowerShellTool};
+    use super::{PowerShellTool, build_ps_command_payload};
     use crate::task::TaskManager;
     use crate::tool::Tool;
     use std::sync::Arc;
@@ -576,7 +599,7 @@ mod tests {
             "-> `Grep`",
             "-> `Glob`",
             "-> `Write`",
-            "-> `Edit`",
+            "-> `StrReplace`",
         ] {
             assert!(
                 description.contains(needle),
@@ -584,14 +607,10 @@ mod tests {
             );
         }
         assert!(
-            description.contains("'reads'")
-                && description.contains("'from_line'")
-                && description.contains("'max_lines'"),
-            "the Read replacement must teach canonical reads/from_line/max_lines: {description}"
-        );
-        assert!(
-            !description.contains("'line_offset'") && !description.contains("'n_lines'"),
-            "must not teach deprecated Read parameter names: {description}"
+            description.contains("`path`")
+                && description.contains("`offset`")
+                && description.contains("`limit`"),
+            "the Read replacement must teach path/offset/limit: {description}"
         );
     }
 
@@ -775,10 +794,7 @@ mod tests {
             .await;
 
             // Then
-            assert!(
-                !result.is_error,
-                "auto mode must stay unfenced: {result:?}"
-            );
+            assert!(!result.is_error, "auto mode must stay unfenced: {result:?}");
             assert!(target.exists(), "the outside write must land in auto mode");
             let _ = std::fs::remove_file(&target);
         }

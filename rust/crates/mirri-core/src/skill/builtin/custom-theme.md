@@ -103,7 +103,7 @@ Only set tokens from this set — unknown keys are silently ignored at load. If 
 
 4. **Create a candidate file; never edit the live theme in place.**
    - Use Bash to create a candidate. If the target theme already exists, copy it verbatim: `cp <name>.json <name>.json.new` (inside `<MIRRICODE_HOME>/themes/`). If it doesn't exist, use **Write** to create a minimal skeleton named `<name>.json.new`.
-   - Use **Edit** on the candidate to change only the intended keys. Keep every existing entry, comment, and formatting intact.
+   - Use **StrReplace** on the candidate to change only the intended keys. Keep every existing entry, comment, and formatting intact.
 
 5. **Validate the candidate before overwriting.**
    - Read the candidate with **Read** to visually confirm it is well-formed JSON and that every `colors` value is a full 6-digit hex `#RRGGBB` (not 3-digit, not a named color).

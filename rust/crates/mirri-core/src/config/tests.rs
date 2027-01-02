@@ -1630,7 +1630,10 @@ streaming = true
     // Then the sections serialize with camelCase keys, and the retired
     // thinking section is NOT projected (it survives only as raw passthrough
     // through `to_config_sections_wire`)
-    assert!(wire.get("thinking").is_none(), "retired section must not be projected");
+    assert!(
+        wire.get("thinking").is_none(),
+        "retired section must not be projected"
+    );
     let rule = &wire["permission"]["rules"][0];
     assert_eq!(rule["decision"], "allow");
     assert_eq!(rule["scope"], "user");
@@ -3651,12 +3654,7 @@ fn should_cover_typed_sections_when_inspecting_known_section_keys() {
     // Given the per-section known-key table
     // When looking up each typed section
     // Then the section is present with a non-empty key list
-    for section in [
-        "loop_control",
-        "task",
-        "subagent",
-        "model_catalog",
-    ] {
+    for section in ["loop_control", "task", "subagent", "model_catalog"] {
         let entry = KNOWN_SECTION_KEYS
             .iter()
             .find(|(name, _)| *name == section)
@@ -3676,7 +3674,9 @@ fn should_omit_the_retired_thinking_section_from_the_known_section_keys() {
     // typed section, and the doctor must not treat its keys as recognized
     // struct fields.
     assert!(
-        !KNOWN_SECTION_KEYS.iter().any(|(name, _)| *name == "thinking"),
+        !KNOWN_SECTION_KEYS
+            .iter()
+            .any(|(name, _)| *name == "thinking"),
         "the retired section must not be registered as a typed section"
     );
 }
@@ -3749,8 +3749,14 @@ fn should_list_task_fields_and_aliases_when_inspecting_known_section_keys() {
     }
     // The kill-switch key stays removed (ADR-4-R2: timeout auto-background
     // is always-on; a dead config key is a lying config surface).
-    for key in ["bash_auto_background_on_timeout", "bashAutoBackgroundOnTimeout"] {
-        assert!(!keys.contains(&key), "removed task key {key} must stay gone");
+    for key in [
+        "bash_auto_background_on_timeout",
+        "bashAutoBackgroundOnTimeout",
+    ] {
+        assert!(
+            !keys.contains(&key),
+            "removed task key {key} must stay gone"
+        );
     }
 }
 
@@ -4362,12 +4368,12 @@ apiKey = "sk-camel"
     )
     .expect("TOML should parse");
 
-    config.strip_provider_api_keys().expect("strip should succeed");
+    config
+        .strip_provider_api_keys()
+        .expect("strip should succeed");
 
     // Both spellings are gone from the typed view...
-    assert_eq!(
-        config.providers.as_ref().unwrap()["openai"].api_key, None
-    );
+    assert_eq!(config.providers.as_ref().unwrap()["openai"].api_key, None);
     assert_eq!(config.providers.as_ref().unwrap()["camel"].api_key, None);
     // ...and from the raw document...
     let raw = config.raw_document().unwrap();
@@ -4378,10 +4384,7 @@ apiKey = "sk-camel"
     assert!(!camel.contains_key("apiKey"));
     // ...while the untouched keys survive the mutation.
     assert_eq!(openai.get("type").unwrap().as_str(), Some("openai"));
-    assert_eq!(
-        openai.get("base_url").unwrap().as_str(),
-        Some("https://x")
-    );
+    assert_eq!(openai.get("base_url").unwrap().as_str(), Some("https://x"));
 }
 #[test]
 fn should_round_trip_thinking_off_on_both_provider_and_model_when_configured() {
@@ -4418,7 +4421,9 @@ thinkingOff = "enable_thinking"
 "#;
     let config = ServerConfig::from_toml(camel).expect("camelCase config parses");
     assert_eq!(
-        config.providers.as_ref().unwrap()["p"].thinking_off.as_deref(),
+        config.providers.as_ref().unwrap()["p"]
+            .thinking_off
+            .as_deref(),
         Some("enable_thinking")
     );
 }
@@ -4455,11 +4460,15 @@ thinkingOff = "thinking_type"
     // And the canonical spelling carries the value on both levels
     let reloaded = ServerConfig::from_toml(&round_tripped).expect("round trip reloads");
     assert_eq!(
-        reloaded.models.as_ref().unwrap()["p/m"].thinking_off.as_deref(),
+        reloaded.models.as_ref().unwrap()["p/m"]
+            .thinking_off
+            .as_deref(),
         Some("reasoning_effort")
     );
     assert_eq!(
-        reloaded.providers.as_ref().unwrap()["p"].thinking_off.as_deref(),
+        reloaded.providers.as_ref().unwrap()["p"]
+            .thinking_off
+            .as_deref(),
         Some("thinking_type")
     );
     // And the same holds for the raw-path save (the record services'
@@ -4473,7 +4482,9 @@ thinkingOff = "thinking_type"
     // table headers, no duplicate fields)
     let reloaded = ServerConfig::from_toml(&round_tripped).expect("raw round trip reloads");
     assert_eq!(
-        reloaded.models.as_ref().unwrap()["p/m"].thinking_off.as_deref(),
+        reloaded.models.as_ref().unwrap()["p/m"]
+            .thinking_off
+            .as_deref(),
         Some("reasoning_effort")
     );
 }
@@ -4519,15 +4530,17 @@ max_context_size = 128000
 #[test]
 fn should_warn_that_the_thinking_section_is_retired_when_it_is_present() {
     // Given a config with the retired section
-    let config = ServerConfig::from_toml("[thinking]\nenabled = false\n").expect("TOML should parse");
+    let config =
+        ServerConfig::from_toml("[thinking]\nenabled = false\n").expect("TOML should parse");
 
     // When diagnostics are computed
     let warnings = config.diagnostics_warnings();
 
     // Then one names the retirement and the replacement
     assert!(
-        warnings.iter().any(|w| w.contains("[thinking]")
-            && w.contains("default_effort")),
+        warnings
+            .iter()
+            .any(|w| w.contains("[thinking]") && w.contains("default_effort")),
         "warnings: {warnings:?}"
     );
 }
@@ -4690,7 +4703,11 @@ fn should_round_trip_the_bash_env_allowlist_through_the_config_wire() {
     // Given a config file with a [bash] env_allowlist
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("config.toml");
-    std::fs::write(&path, "[bash]\nenv_allowlist = [\"MY_API_KEY\", \"X_TOKEN\"]\n").unwrap();
+    std::fs::write(
+        &path,
+        "[bash]\nenv_allowlist = [\"MY_API_KEY\", \"X_TOKEN\"]\n",
+    )
+    .unwrap();
     let config = ServerConfig::load_without_env(&path, &LocalSyncFs).expect("should load");
 
     // When saved, reloaded, and projected on the wire
@@ -4746,7 +4763,10 @@ fn should_round_trip_the_command_fence_section_through_the_config_wire() {
         "[command-fence]\nenabled = true\npreauthorized_dirs = [\"/opt/tool\"]\n",
         "[command-fence]\nenabled = true\npreauthorizedDirs = [\"/opt/tool\"]\n",
     ] {
-        assert!(!validate_config_str(text, "config.toml", &[]).has_errors(), "{text}");
+        assert!(
+            !validate_config_str(text, "config.toml", &[]).has_errors(),
+            "{text}"
+        );
     }
 }
 
@@ -4818,10 +4838,10 @@ fn should_report_a_misspelled_progressive_disclosure_key_when_doctor_runs() {
         report.issues
     );
     assert!(
-        report
-            .issues
+        report.issues.iter().any(|issue| issue
+            .path
             .iter()
-            .any(|issue| issue.path.iter().any(|segment| segment == "resident_server")),
+            .any(|segment| segment == "resident_server")),
         "the report names the misspelled key: {:?}",
         report.issues
     );
@@ -4837,7 +4857,10 @@ fn should_enable_the_progressive_disclosure_tier_when_the_section_is_absent() {
     let tier = absent.resolve_progressive_disclosure();
     assert!(tier.enabled, "disclosure defaults to on");
     assert!(tier.resident_servers.is_empty());
-    assert!(tier.mcp_unified_facade, "unified MCP façade defaults to on with disclosure");
+    assert!(
+        tier.mcp_unified_facade,
+        "unified MCP façade defaults to on with disclosure"
+    );
 
     let empty_table = ServerConfig::from_toml("[progressive-disclosure]\n").expect("loads");
     let tier = empty_table.resolve_progressive_disclosure();

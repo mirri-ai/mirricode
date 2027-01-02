@@ -22,6 +22,7 @@ export const STORAGE_KEYS = {
   colorScheme: 'mirri-web.color-scheme',
   hiddenWorkspaces: 'mirri-web.hidden-workspaces',
   collapsedWorkspaces: 'mirri-web.collapsed-workspaces',
+  pinnedSectionCollapsed: 'mirri-web.pinned-section-collapsed',
   showWorkspacePaths: 'mirri-web.show-workspace-paths',
   workspaceOrder: 'mirri-web.workspace-order',
   workspaceNameOverrides: 'mirri-web.workspace-name-overrides',
@@ -148,6 +149,15 @@ export function loadCollapsedWorkspaces(): string[] {
 
 export function saveCollapsedWorkspaces(ids: Iterable<string>): void {
   safeSetJson(STORAGE_KEYS.collapsedWorkspaces, Array.from(ids));
+}
+
+/** Whether the sidebar's global pinned section is collapsed. Defaults to expanded. */
+export function loadPinnedSectionCollapsed(): boolean {
+  return safeGetJson<boolean>(STORAGE_KEYS.pinnedSectionCollapsed) === true;
+}
+
+export function savePinnedSectionCollapsed(collapsed: boolean): void {
+  safeSetJson(STORAGE_KEYS.pinnedSectionCollapsed, collapsed);
 }
 
 /**

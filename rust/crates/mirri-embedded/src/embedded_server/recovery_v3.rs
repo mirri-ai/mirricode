@@ -54,9 +54,12 @@ pub(crate) async fn recover_library(
 
     // Tier 2: the half-rebuild (blocking body off the async worker).
     let sessions_root = sessions_root.to_path_buf();
-    let index = tokio::task::spawn_blocking(move || rebuild_from_wire_logs(&db_path, &sessions_root))
-        .await
-        .map_err(|join_error| anyhow::anyhow!("the half-rebuild task failed to join: {join_error}"))??;
+    let index =
+        tokio::task::spawn_blocking(move || rebuild_from_wire_logs(&db_path, &sessions_root))
+            .await
+            .map_err(|join_error| {
+                anyhow::anyhow!("the half-rebuild task failed to join: {join_error}")
+            })??;
     Ok(Arc::new(index))
 }
 
@@ -179,7 +182,9 @@ fn read_first_user_message(session_dir: &Path) -> Option<(String, chrono::DateTi
     let records = tokio::runtime::Builder::new_current_thread()
         .build()
         .ok()?
-        .block_on(mirri_persistence::migration::migrate_records_in_memory(&wire_log))
+        .block_on(mirri_persistence::migration::migrate_records_in_memory(
+            &wire_log,
+        ))
         .ok()?;
 
     let mut created_at = None;

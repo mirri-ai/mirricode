@@ -15,7 +15,7 @@ function footerLines(marker: string, payload: string): string[] {
   return [marker, payload, '<<<end>>>', ''];
 }
 
-const READ_ARGS = JSON.stringify({ reads: [{ path: 'src/a.ts' }] });
+const READ_ARGS = JSON.stringify({ path: 'src/a.ts' });
 
 const READ_META_JSON =
   '{"items":[{"path":"src/a.ts","revision":"ab12cd34ef56","from_line":1,"to_line":4,"total_lines":4,"complete":true,"next_from_line":null}],"batch_complete":true,"pending_from_index":null}';
@@ -72,12 +72,13 @@ describe('toolSummary (read batch)', () => {
     expect(readSummary({ reads: [null] })).toBe('{"reads":[null]}');
   });
 
-  it('should keep reading the legacy single-file keys when the argument has no reads array', () => {
-    expect(readSummary({ path: 'src/old.ts', offset: 10, limit: 20 })).toBe('src/old.ts:10-30');
+  it('should summarize canonical path offset and limit', () => {
+    expect(readSummary({ path: 'src/a.ts', offset: 1, limit: 40 })).toBe('src/a.ts:1-40');
+    expect(readSummary({ path: 'src/old.ts', offset: 10, limit: 20 })).toBe('src/old.ts:10-29');
   });
 
   it('should fall back to the legacy keys when the first batch entry has no usable path', () => {
-    expect(readSummary({ path: 'src/old.ts', offset: 10, limit: 20, reads: [{ from_line: 3 }] })).toBe('src/old.ts:10-30');
+    expect(readSummary({ path: 'src/old.ts', offset: 10, limit: 20, reads: [{ from_line: 3 }] })).toBe('src/old.ts:10-29');
   });
 
   it('should keep the file-count segment when the summary clips a long path', () => {

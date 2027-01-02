@@ -12,6 +12,7 @@ import IconButton from '../ui/IconButton.vue';
 import Icon from '../ui/Icon.vue';
 import { isCompositionKeyEvent } from '../../lib/keyboard';
 import { decideEnterAction, type QuestionEnterState } from './questionEnterAction';
+import { reconcileQuestionAnswers, seedRecommendedAnswers } from './questionAnswers';
 
 const props = defineProps<{
   question: UIQuestion;
@@ -72,24 +73,28 @@ function isCurrentAnswered(): boolean {
 
 const answers = ref<Record<string, QuestionAnswer>>({});
 
-function isRecommendedOption(option: { label: string; description?: string; recommended?: boolean }): boolean {
-  if (option.recommended === true) return true;
-  return /\b(?:recommended|recommend)\b|推荐/.test(`${option.label} ${option.description ?? ''}`.toLowerCase());
-}
+// "Other" text input (single) — declared next to the answer map it shadows so
+// both reset together when the card switches to a different request.
+const otherTexts = ref<Record<string, string>>({});
 
-function seedRecommendedAnswers(): void {
-  const next = { ...answers.value };
-  let changed = false;
-  for (const q of props.question.questions) {
-    if (next[q.id]) continue;
-    const recommended = q.options.filter(isRecommendedOption);
-    if (recommended.length === 0) continue;
-    next[q.id] = q.multiSelect
-      ? { kind: 'multi', optionIds: recommended.map((option) => option.id) }
-      : { kind: 'single', optionId: recommended[0]!.id };
-    changed = true;
-  }
-  if (changed) answers.value = next;
+// Item ids of the last reconciled request. Item ids encode nothing but
+// position, so the reconciler uses it to migrate in-progress answers when a
+// re-announcement re-mints them (`q0` live → `q_0` restored).
+let questionIds: string[] = [];
+
+/** Re-key the answer state onto the questions on screen, then preselect the
+ *  recommended option for the ones still unanswered. Without this, an answer
+ *  stored under an id that no longer exists (a preselected recommended option
+ *  from the previous shape of the same request) rides the submit into the
+ *  tool result as a choice the user never made. */
+function syncAnswersToQuestions(): void {
+  const reconciled = reconcileQuestionAnswers(props.question.questions, questionIds, {
+    answers: answers.value,
+    otherTexts: otherTexts.value,
+  });
+  answers.value = seedRecommendedAnswers(props.question.questions, reconciled.answers);
+  otherTexts.value = reconciled.otherTexts;
+  questionIds = props.question.questions.map((q) => q.id);
 }
 
 watch(
@@ -99,6 +104,7 @@ watch(
     minimized.value = false;
     answers.value = {};
     otherTexts.value = {};
+    questionIds = [];
   },
 );
 
@@ -106,7 +112,7 @@ watch(
   () => props.question,
   () => {
     if (step.value >= props.question.questions.length) step.value = 0;
-    seedRecommendedAnswers();
+    syncAnswersToQuestions();
   },
   { immediate: true, deep: true },
 );
@@ -141,9 +147,6 @@ function toggleMulti(qid: string, optionId: string): void {
     answers.value = { ...answers.value, [qid]: { kind: 'multi', optionIds: ids } };
   }
 }
-
-// "Other" text input (single)
-const otherTexts = ref<Record<string, string>>({});
 
 // Ref to the current question's "Other" input so clicking the option row can
 // focus it. Only the visible step's input is rendered at a time, so a single

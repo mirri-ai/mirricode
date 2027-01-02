@@ -441,8 +441,8 @@ mod tests {
             json!({ "kind": "file_reference" })
         );
         // And it parses back from the wire spelling
-        let parsed: PromptOrigin = serde_json::from_value(json!({ "kind": "file_reference" }))
-            .unwrap();
+        let parsed: PromptOrigin =
+            serde_json::from_value(json!({ "kind": "file_reference" })).unwrap();
         assert_eq!(parsed, origin);
         // And it is not real user input (engine-synthesized context)
         assert!(!origin.is_real_user_input());

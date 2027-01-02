@@ -386,10 +386,9 @@ impl RemoteAdapter {
                     // W5: the engine's list answers the page envelope
                     // (`{items, has_more}`) — unwrap the items (an older engine
                     // answering the bare array still works through the fallback).
-                    let sessions = response
-                        .result
-                        .as_ref()
-                        .and_then(|result| result["items"].as_array().or_else(|| result.as_array()));
+                    let sessions = response.result.as_ref().and_then(|result| {
+                        result["items"].as_array().or_else(|| result.as_array())
+                    });
                     for session in sessions.into_iter().flatten() {
                         if let Some(session_id) = session.get("id").and_then(Value::as_str)
                             && let Err(error) =
@@ -427,8 +426,13 @@ impl RemoteAdapter {
         // keys on). Old servers answer method-not-found; best-effort only
         // (the embedded mode needs none of this — its `subscribe_events`
         // already carries the direct-form notification).
-        if let Err(error) =
-            call_internal(&inner, "skill.subscribe", json!({}), Some(HANDSHAKE_TIMEOUT)).await
+        if let Err(error) = call_internal(
+            &inner,
+            "skill.subscribe",
+            json!({}),
+            Some(HANDSHAKE_TIMEOUT),
+        )
+        .await
         {
             tracing::debug!(%error, "skill.subscribe failed during connect");
         }
@@ -1058,9 +1062,10 @@ fn handle_notification(inner: &Arc<RemoteAdapterInner>, notification: JsonRpcNot
         "pong" => {
             // Liveness is tracked per inbound frame; nothing else to do.
         }
-        method if method == "event"
-            || method.starts_with("event.")
-            || method == "skill.catalogChanged" =>
+        method
+            if method == "event"
+                || method.starts_with("event.")
+                || method == "skill.catalogChanged" =>
         {
             if let Some(events) = inner
                 .events

@@ -12,16 +12,16 @@ File tools handle reading, writing, and searching the local filesystem — the f
 | --- | --- | --- |
 | `Read` | Auto-allow | Read a text file's contents |
 | `Write` | Requires approval | Create or overwrite a file |
-| `Edit` | Requires approval | Precise string replacement |
+| `StrReplace` | Requires approval | Precise string replacement |
 | `Grep` | Auto-allow | Full-text search powered by ripgrep |
 | `Glob` | Auto-allow | Find files by glob pattern |
 | `ReadMediaFile` | Auto-allow | Read an image or video file |
 
-**`Read`** accepts one or more file reads via `reads` (array of `{ "path", optional "from_line", optional "max_lines" }`; a single file is a one-element array). Line numbers are 1-based (`from_line` defaults to 1; never use 0). Each entry returns at most 1000 lines; whole-file reads without an explicit range are capped at 100 KB. The batch output (body plus `<<<read_meta>>>` footer) stays within a 50,000-byte budget; truncation notes and the meta footer describe how to continue (`next_from_line`, `pending_from_index`). Images and videos are refused—use `ReadMediaFile` instead.
+**`Read`** takes a `path` (absolute path preferred; relative paths resolve against the workspace) and optional `offset` / `limit` (1-based line numbers; negative `offset` counts from the end, e.g. `-1` is the last line). One call reads a single file; read several files in parallel with multiple `Read` calls. A call returns at most 1000 lines; whole-file reads without an explicit range are capped at 100 KB. Output (body plus `<<<read_meta>>>` footer) stays within a 50,000-byte budget. When output is truncated, re-read with `offset: 1` to page, or use `next_from_line` from `<<<read_meta>>>` for the next window. Images and videos are refused—use `ReadMediaFile` instead.
 
 **`Write`** accepts `path`, `content`, and an optional `mode` (`overwrite` or `append`; defaults to overwrite). Missing parent directories are created automatically; `append` mode appends content to the end of the file without automatically adding a newline. An optional `revision` (copied from a prior `<<<read_meta>>>`) guards overwrites of existing files; successful writes return a `<<<write_meta>>>` footer carrying the new revision.
 
-**`Edit`** accepts `path`, `old_string` (the exact text to replace), and `new_string` (the replacement text). By default it replaces only one unique match; if the same content appears multiple times in the file, the tool returns an error and suggests using `replace_all: true`. `old_string` and `new_string` must not be identical.
+**`StrReplace`** accepts `path`, `old_string` (the exact text to replace), and `new_string` (the replacement text). By default it replaces only one unique match; if the same content appears multiple times in the file, the tool returns an error and suggests using `replace_all: true`. `old_string` and `new_string` must not be identical. (`Edit` remains accepted as a legacy alias in tool calls and agent profiles.)
 
 **`Grep`** invokes ripgrep to search file contents, supporting regular expressions (`pattern`), a search path (`path`), file type filtering (`type`, e.g., `ts`, `py`), glob filtering (`glob`), and output mode (`output_mode`: `files` / `content` / `count`; defaults to `files`). `content` mode supports context lines (`-A`, `-B`, `-C`), case-insensitive matching (`-i`), line numbers (`-n`, default true), and multiline matching (`multiline`). All modes support `offset` + `head_limit` pagination; `head_limit` defaults to 250 and `0` means unlimited. Sensitive files such as `.env` files and private keys are automatically filtered out; set `include_ignored=true` to search files ignored by `.gitignore`, though sensitive files remain filtered.
 

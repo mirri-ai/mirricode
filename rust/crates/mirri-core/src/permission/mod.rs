@@ -1914,9 +1914,7 @@ mod never_auto_approve_matrix_tests {
         ) {
             PermissionPolicyResult::Deny { message, .. } => assert_eq!(
                 message.as_deref(),
-                Some(
-                    crate::tools::request_directory_grant::AUTO_MODE_CHANNEL_CLOSED_MESSAGE
-                ),
+                Some(crate::tools::request_directory_grant::AUTO_MODE_CHANNEL_CLOSED_MESSAGE),
                 "auto mode must answer the closed-channel text"
             ),
             other => panic!("auto mode must deny the channel, got {other:?}"),
@@ -1940,7 +1938,10 @@ mod never_auto_approve_matrix_tests {
             }),
         ) {
             PermissionPolicyResult::Ask { grant_dir, .. } => {
-                assert_eq!(grant_dir.as_deref(), Some(std::path::Path::new("/tmp/elsewhere")));
+                assert_eq!(
+                    grant_dir.as_deref(),
+                    Some(std::path::Path::new("/tmp/elsewhere"))
+                );
             }
             other => panic!("a remembered tool-name approval must not grant, got {other:?}"),
         }

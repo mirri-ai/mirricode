@@ -75,9 +75,7 @@ impl EmbeddedServer {
         let records: Vec<Value> = store
             .read_all()
             .into_iter()
-            .filter(|record| {
-                filter.as_deref().is_none_or(|id| record.provider_id == id)
-            })
+            .filter(|record| filter.as_deref().is_none_or(|id| record.provider_id == id))
             .map(|record| {
                 if !configured.contains(&record.provider_id) {
                     tracing::warn!(
@@ -136,9 +134,11 @@ impl EmbeddedServer {
                 "credential store unavailable (the Mirri home cannot be opened)".to_string(),
             )));
         };
-        store
-            .set(&provider_id, value)
-            .map_err(|e| engine_error(CoreEngineError::Internal(format!("credential store write failed: {e}"))))?;
+        store.set(&provider_id, value).map_err(|e| {
+            engine_error(CoreEngineError::Internal(format!(
+                "credential store write failed: {e}"
+            )))
+        })?;
         self.clear_provider_auth_failure(&provider_id);
         self.emit_credential_updated(&provider_id);
         Ok(Value::Null)
@@ -159,9 +159,11 @@ impl EmbeddedServer {
                 "credential store unavailable (the Mirri home cannot be opened)".to_string(),
             )));
         };
-        store
-            .remove(&provider_id)
-            .map_err(|e| engine_error(CoreEngineError::Internal(format!("credential store write failed: {e}"))))?;
+        store.remove(&provider_id).map_err(|e| {
+            engine_error(CoreEngineError::Internal(format!(
+                "credential store write failed: {e}"
+            )))
+        })?;
         self.clear_provider_auth_failure(&provider_id);
         self.emit_credential_updated(&provider_id);
         Ok(Value::Null)
@@ -243,8 +245,7 @@ fn credential_set_args(params: &Value) -> Result<(String, CredentialValue), Engi
     let (provider_id, value): (Value, Value) = match &normalized {
         Value::Array(items) if items.len() == 2 => (items[0].clone(), items[1].clone()),
         Value::Object(map) => {
-            let Some(provider_id) = map.get("providerId").or_else(|| map.get("provider_id"))
-            else {
+            let Some(provider_id) = map.get("providerId").or_else(|| map.get("provider_id")) else {
                 return Err(invalid_params("credential.set requires a providerId"));
             };
             let Some(value) = map.get("value") else {
@@ -255,7 +256,7 @@ fn credential_set_args(params: &Value) -> Result<(String, CredentialValue), Engi
         _ => {
             return Err(invalid_params(
                 "credential.set takes (providerId, value) — object or two-item tuple",
-            ))
+            ));
         }
     };
     let provider_id = value_as_string(&provider_id, "providerId")?;
@@ -268,9 +269,10 @@ fn credential_set_args(params: &Value) -> Result<(String, CredentialValue), Engi
 }
 
 fn value_as_string(value: &Value, name: &str) -> Result<String, EngineError> {
-    value.as_str().map(str::to_string).ok_or_else(|| {
-        invalid_params(format!("credential argument {name} must be a string"))
-    })
+    value
+        .as_str()
+        .map(str::to_string)
+        .ok_or_else(|| invalid_params(format!("credential argument {name} must be a string")))
 }
 
 /// The wire `type` tag of a stored credential — the closed union's
@@ -291,13 +293,20 @@ fn credential_type_tag(value: &CredentialValue) -> &'static str {
 /// log line.
 pub(crate) fn redact_secrets(message: &str) -> String {
     let mut redacted = redact_pattern(message, |line| {
-        line.find("sk-").map(|start| (start, redact_len(&line[start..])))
+        line.find("sk-")
+            .map(|start| (start, redact_len(&line[start..])))
     });
     redacted = redact_pattern(&redacted, |line| {
-        line.find("Bearer ").map(|start| (start + "Bearer ".len(), redact_len(&line[start + "Bearer ".len()..])))
+        line.find("Bearer ").map(|start| {
+            (
+                start + "Bearer ".len(),
+                redact_len(&line[start + "Bearer ".len()..]),
+            )
+        })
     });
     redact_pattern(&redacted, |line| {
-        line.find("-----BEGIN").map(|start| (start, line.len() - start))
+        line.find("-----BEGIN")
+            .map(|start| (start, line.len() - start))
     })
 }
 
@@ -341,10 +350,7 @@ pub(crate) fn report_auth_failure_if_attributed(
 /// Where a redaction applies: scan line by line (keys and PEM blocks
 /// never span lines in practice), replacing `[start, start+len)` with
 /// the marker.
-fn redact_pattern(
-    message: &str,
-    locate: impl Fn(&str) -> Option<(usize, usize)>,
-) -> String {
+fn redact_pattern(message: &str, locate: impl Fn(&str) -> Option<(usize, usize)>) -> String {
     message
         .lines()
         .map(|line| match locate(line) {

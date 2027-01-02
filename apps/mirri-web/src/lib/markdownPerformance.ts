@@ -46,3 +46,13 @@ export function markdownRenderPlanFor(streaming: boolean, text: string): Markdow
   if (streaming) return { codeRenderer: 'pre', codeFenceCount: 0, codeChars: 0 };
   return markdownRenderPlan(text);
 }
+
+/** Gutter line numbers only pair with the Shiki renderer. markstream's plain
+ *  `pre` fallback (`code-pre-fallback`) does not pad the code column for a
+ *  gutter — numbers overlap the text (see session-b128e82b repro). */
+export function markdownCodeBlockShowLineNumbers(
+  streaming: boolean,
+  codeRenderer: MarkdownCodeRenderer,
+): boolean {
+  return !streaming && codeRenderer === 'shiki';
+}

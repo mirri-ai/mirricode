@@ -287,9 +287,10 @@ async fn write_file(
                         bytes.extend_from_slice(content.as_bytes());
                         Some(crate::tools::file_revision::content_revision_hex(&bytes))
                     } else {
-                        fs.read_bytes(file_path).await.ok().map(|bytes| {
-                            crate::tools::file_revision::content_revision_hex(&bytes)
-                        })
+                        fs.read_bytes(file_path)
+                            .await
+                            .ok()
+                            .map(|bytes| crate::tools::file_revision::content_revision_hex(&bytes))
                     };
                     let mut text = format!("Appended {} bytes to {}", content.len(), path);
                     crate::tools::file_io_meta::append_write_meta_capped(

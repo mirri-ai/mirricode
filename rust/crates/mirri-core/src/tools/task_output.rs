@@ -355,17 +355,17 @@ impl Tool for TaskOutputTool {
                     {
                         if truncated && paged_read {
                             lines.push(format!(
-                                    "Only the requested window (see the window: line) is shown above. Use the Read tool with this output_path to page through the full log (parameters: path, line_offset, n_lines; read about 300 lines per page): {}",
+                                    "Only the requested window (see the window: line) is shown above. Use the Read tool with this output_path to page through the full log (parameters: path, offset, limit; read about 300 lines per page): {}",
                                     path.display()
                                 ));
                         } else if truncated {
                             lines.push(format!(
-                                    "Only the tail is shown above. Use the Read tool with this output_path to page through the full log (parameters: path, line_offset, n_lines; read about 300 lines per page): {}",
+                                    "Only the tail is shown above. Use the Read tool with this output_path to page through the full log (parameters: path, offset, limit; read about 300 lines per page): {}",
                                     path.display()
                                 ));
                         } else {
                             lines.push(format!(
-                                    "The preview above is the complete output. Use the Read tool with this output_path to re-read the full log later (parameters: path, line_offset, n_lines): {}",
+                                    "The preview above is the complete output. Use the Read tool with this output_path to re-read the full log later (parameters: path, offset, limit): {}",
                                     path.display()
                                 ));
                         }
@@ -1137,7 +1137,8 @@ mod tests {
     /// "only the tail" — and must not print the head-drop truncation
     /// banner that belongs to the default tail snapshot.
     #[tokio::test]
-    async fn should_describe_the_paged_window_instead_of_claiming_a_tail_when_paging_a_middle_window() {
+    async fn should_describe_the_paged_window_instead_of_claiming_a_tail_when_paging_a_middle_window()
+     {
         let (_tmp, tasks) = persisted_manager();
         let id = register_process(&tasks);
         tasks.append_output(&id, &"0123456789".repeat(100));

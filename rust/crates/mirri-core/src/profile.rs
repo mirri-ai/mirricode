@@ -3079,7 +3079,7 @@ const TASK_AGENT_ROLE_PREFIX: &str = "You are now running as a subagent. All the
 const AGENT_PROFILE_TOOLS: &[&str] = &[
     "Read",
     "Write",
-    "Edit",
+    "StrReplace",
     "Grep",
     "Glob",
     "Bash",
@@ -3116,7 +3116,7 @@ const CODER_PROFILE_TOOLS: &[&str] = &[
     "Agent",
     "AgentSwarm",
     "Bash",
-    "Edit",
+    "StrReplace",
     "EnterPlanMode",
     "ExitPlanMode",
     "Glob",
@@ -3297,7 +3297,7 @@ mod tests {
         for expected in [
             "Read",
             "Write",
-            "Edit",
+            "StrReplace",
             "Bash",
             "Grep",
             "Glob",
@@ -3325,7 +3325,7 @@ mod tests {
 
         let coder = manager.get("coder").expect("builtin coder profile");
         let coder_tools = coder.tools.as_ref().expect("coder whitelist");
-        for expected in ["Edit", "Write", "Bash", "Agent", "AgentSwarm"] {
+        for expected in ["StrReplace", "Write", "Bash", "Agent", "AgentSwarm"] {
             assert!(
                 coder_tools.contains(&expected.to_string()),
                 "coder keeps {expected}"
@@ -3347,7 +3347,7 @@ mod tests {
             explore_tools.contains(&"Bash".to_string()),
             "explore keeps Bash (read-only is prompt-enforced)"
         );
-        for forbidden in ["Agent", "AgentSwarm", "Edit", "Write"] {
+        for forbidden in ["Agent", "AgentSwarm", "StrReplace", "Edit", "Write"] {
             assert!(
                 !explore_tools.contains(&forbidden.to_string()),
                 "explore must not carry the dispatch/edit tool {forbidden}"
@@ -3356,7 +3356,7 @@ mod tests {
 
         let plan = manager.get("plan").expect("builtin plan profile");
         let plan_tools = plan.tools.as_ref().expect("plan whitelist");
-        for forbidden in ["Agent", "AgentSwarm", "Edit", "Write", "Bash"] {
+        for forbidden in ["Agent", "AgentSwarm", "StrReplace", "Edit", "Write", "Bash"] {
             assert!(
                 !plan_tools.contains(&forbidden.to_string()),
                 "plan must not carry {forbidden}"

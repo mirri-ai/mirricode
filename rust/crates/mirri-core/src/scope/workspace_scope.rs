@@ -117,7 +117,6 @@ impl WorkspaceScope {
         }
     }
 
-
     /// The scratch-build skill-root candidates with the home injected (the
     /// `resolve_*_from` convention of `mirri-os/src/home.rs`): tests pass the
     /// fake home directly instead of pinning `$HOME`.
@@ -1068,14 +1067,8 @@ mod tests {
         assert_eq!(
             candidates,
             vec![
-                (
-                    tmp.path().join(".agents/skills"),
-                    SkillSource::Project,
-                ),
-                (
-                    tmp.path().join(".mirri-code/skills"),
-                    SkillSource::Project,
-                ),
+                (tmp.path().join(".agents/skills"), SkillSource::Project,),
+                (tmp.path().join(".mirri-code/skills"), SkillSource::Project,),
                 (fake_home.path().join(".agents/skills"), SkillSource::User),
             ]
         );

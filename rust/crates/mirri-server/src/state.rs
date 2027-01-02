@@ -227,15 +227,15 @@ impl ServerState {
                 Some(restore_hook),
             ));
         let rpc_registry = Arc::new(build_transport_registry(BuildTransportRegistryInputs {
-        engine: Arc::clone(&engine),
-        session_manager: Arc::clone(&session_manager),
-        server_id: server_id.clone(),
-        session_event_channels: Arc::clone(&session_event_channels),
-        in_flight_turns: Arc::clone(&in_flight_turns),
-        routing: Arc::clone(&session_routing),
-        config: Arc::clone(&config),
-        file_index: file_index.clone(),
-    }));
+            engine: Arc::clone(&engine),
+            session_manager: Arc::clone(&session_manager),
+            server_id: server_id.clone(),
+            session_event_channels: Arc::clone(&session_event_channels),
+            in_flight_turns: Arc::clone(&in_flight_turns),
+            routing: Arc::clone(&session_routing),
+            config: Arc::clone(&config),
+            file_index: file_index.clone(),
+        }));
         Self {
             session_manager,
             session_routing,
@@ -278,15 +278,15 @@ impl ServerState {
     /// new routing.
     pub fn with_session_routing(mut self, routing: Arc<dyn crate::rpc::SessionRouting>) -> Self {
         self.rpc_registry = Arc::new(build_transport_registry(BuildTransportRegistryInputs {
-        engine: Arc::clone(&self.engine),
-        session_manager: Arc::clone(&self.session_manager),
-        server_id: self.server_id.clone(),
-        session_event_channels: Arc::clone(&self.session_event_channels),
-        in_flight_turns: Arc::clone(&self.in_flight_turns),
-        routing: Arc::clone(&routing),
-        config: Arc::clone(&self.config),
-        file_index: self.file_index.clone(),
-    }));
+            engine: Arc::clone(&self.engine),
+            session_manager: Arc::clone(&self.session_manager),
+            server_id: self.server_id.clone(),
+            session_event_channels: Arc::clone(&self.session_event_channels),
+            in_flight_turns: Arc::clone(&self.in_flight_turns),
+            routing: Arc::clone(&routing),
+            config: Arc::clone(&self.config),
+            file_index: self.file_index.clone(),
+        }));
         self.session_routing = routing;
         self
     }
@@ -389,11 +389,10 @@ impl ServerState {
                 loop {
                     match rx.recv().await {
                         Ok(payload) => {
-                            let notification =
-                                mirri_transport::frame::JsonRpcNotification::new(
-                                    "skill.catalogChanged",
-                                    payload,
-                                );
+                            let notification = mirri_transport::frame::JsonRpcNotification::new(
+                                "skill.catalogChanged",
+                                payload,
+                            );
                             // A send failure means "no subscribers" — the
                             // forwarder keeps draining either way.
                             let _ = tx.send(notification);
@@ -500,15 +499,15 @@ impl ServerState {
         self.config = config;
         self.config_path = config_path;
         self.rpc_registry = Arc::new(build_transport_registry(BuildTransportRegistryInputs {
-        engine: Arc::clone(&self.engine),
-        session_manager: Arc::clone(&self.session_manager),
-        server_id: self.server_id.clone(),
-        session_event_channels: Arc::clone(&self.session_event_channels),
-        in_flight_turns: Arc::clone(&self.in_flight_turns),
-        routing: Arc::clone(&self.session_routing),
-        config: Arc::clone(&self.config),
-        file_index: self.file_index.clone(),
-    }));
+            engine: Arc::clone(&self.engine),
+            session_manager: Arc::clone(&self.session_manager),
+            server_id: self.server_id.clone(),
+            session_event_channels: Arc::clone(&self.session_event_channels),
+            in_flight_turns: Arc::clone(&self.in_flight_turns),
+            routing: Arc::clone(&self.session_routing),
+            config: Arc::clone(&self.config),
+            file_index: self.file_index.clone(),
+        }));
         self
     }
 
@@ -747,12 +746,10 @@ impl ServerState {
         // Track the engine call so the graceful-shutdown drain can wait for
         // it (a TaskTracker-spawned task keeps running after the tracker is
         // closed — only `wait` blocks until every tracked task finishes).
-        let handle = self
-            .engine_call_tracker
-            .spawn(async move {
-                let outcome = engine.call_method(&method, call_params).await;
-                let _ = tx.send(outcome);
-            });
+        let handle = self.engine_call_tracker.spawn(async move {
+            let outcome = engine.call_method(&method, call_params).await;
+            let _ = tx.send(outcome);
+        });
 
         let outcome = rx.await.map_err(|_| {
             // The oneshot sender is dropped without sending exactly when the
@@ -1438,9 +1435,7 @@ mod tests {
             ) -> Result<serde_json::Value, EngineError> {
                 Ok(serde_json::json!({}))
             }
-            async fn snapshot_running_sessions(
-                &self,
-            ) -> Vec<RunningSessionSnapshot> {
+            async fn snapshot_running_sessions(&self) -> Vec<RunningSessionSnapshot> {
                 Vec::new()
             }
             async fn cancel_running_turns(&self, _session_ids: &[String]) {}

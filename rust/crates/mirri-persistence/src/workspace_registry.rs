@@ -174,10 +174,7 @@ fn write_registry_document(
         "workspaces": Value::Object(workspaces),
         "deleted_workspace_ids": deleted_ids,
     });
-    crate::write_file_atomically(
-        path,
-        serde_json::to_string_pretty(&document)?.as_bytes(),
-    )?;
+    crate::write_file_atomically(path, serde_json::to_string_pretty(&document)?.as_bytes())?;
     Ok(())
 }
 
@@ -383,10 +380,8 @@ impl RegistryLock {
                     std::thread::sleep(LOCK_RETRY_INTERVAL);
                 }
                 Err(error) => {
-                    return Err(anyhow::Error::new(error).context(format!(
-                        "creating the lock file {}",
-                        self.path.display()
-                    )));
+                    return Err(anyhow::Error::new(error)
+                        .context(format!("creating the lock file {}", self.path.display())));
                 }
             }
         }

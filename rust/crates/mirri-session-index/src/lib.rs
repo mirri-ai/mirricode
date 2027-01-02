@@ -535,10 +535,7 @@ impl SessionIndex {
             // persistent carrier of the session-halt flag. Expand-only:
             // existing rows read back un-halted (`DEFAULT 0`), never
             // rewritten.
-            Self::add_sessions_columns(
-                conn,
-                &[("halted", "INTEGER NOT NULL DEFAULT 0")],
-            )?;
+            Self::add_sessions_columns(conn, &[("halted", "INTEGER NOT NULL DEFAULT 0")])?;
             conn.pragma_update(None, "user_version", 5)?;
         }
         Ok(())
@@ -1319,8 +1316,13 @@ mod tests {
                 },
             )
             .unwrap();
-        let row = index.get_session("sess-halt").expect("the row was inserted");
-        assert!(row.halted, "the halt flag survives the row write/read cycle");
+        let row = index
+            .get_session("sess-halt")
+            .expect("the row was inserted");
+        assert!(
+            row.halted,
+            "the halt flag survives the row write/read cycle"
+        );
 
         // A patch that does not name `halted` leaves it alone (the disjoint-
         // writer invariant), and the explicit clear writes `false`.

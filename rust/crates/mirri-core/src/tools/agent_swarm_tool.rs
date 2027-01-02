@@ -764,7 +764,7 @@ mod tests {
         let host = Arc::new(MockHost {
             results: vec!["result-a".to_string(), "result-b".to_string()],
             call_count: std::sync::Mutex::new(0),
-                spawn_origins: std::sync::Mutex::new(Vec::new()),
+            spawn_origins: std::sync::Mutex::new(Vec::new()),
         });
         let tool = AgentSwarmTool::new(Arc::clone(&host) as Arc<dyn SubagentHost>, None, None);
 

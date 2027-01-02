@@ -463,9 +463,9 @@ fn consume_death_list(index: &SessionIndex, registry_path: &Path) -> anyhow::Res
     if dead.is_empty() {
         return Ok(());
     }
-    let rows = index
-        .list_all_rows()
-        .map_err(|error| anyhow::anyhow!("listing the rows for the death-list consumption: {error}"))?;
+    let rows = index.list_all_rows().map_err(|error| {
+        anyhow::anyhow!("listing the rows for the death-list consumption: {error}")
+    })?;
     let now = Utc::now();
     let mut tombstones: Vec<(String, chrono::DateTime<Utc>)> = Vec::new();
     for row in rows {
@@ -550,9 +550,9 @@ mod registry {
 /// next boot retries.
 fn register_live_workspaces(index: &SessionIndex, live: &[(String, PathBuf)]) {
     for (id, root) in live {
-        if let Err(error) = crate::embedded_server::EmbeddedServer::register_workspace_in_index(
-            index, root, id,
-        ) {
+        if let Err(error) =
+            crate::embedded_server::EmbeddedServer::register_workspace_in_index(index, root, id)
+        {
             tracing::warn!(
                 %error,
                 workspace = %id,

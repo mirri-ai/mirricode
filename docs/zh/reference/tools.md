@@ -12,16 +12,16 @@
 | --- | --- | --- |
 | `Read` | 自动放行 | 读取文本文件内容 |
 | `Write` | 需审批 | 创建或覆盖文件 |
-| `Edit` | 需审批 | 精确字符串替换 |
+| `StrReplace` | 需审批 | 精确字符串替换 |
 | `Grep` | 自动放行 | 基于 ripgrep 的全文搜索 |
 | `Glob` | 自动放行 | 按 glob 模式查找文件 |
 | `ReadMediaFile` | 自动放行 | 读取图片或视频文件 |
 
-**`Read`** 通过 `reads` 读取一个或多个文件（数组元素为 `{ "path"，可选 "from_line"，可选 "max_lines" }`；单文件即长度为 1 的数组）。行号为 1 起始（`from_line` 默认为 1；勿使用 0）。每个条目最多返回 1000 行；未显式限定范围时的整文件读上限为 100 KB。整批输出（正文 + `<<<read_meta>>>` 尾块）保持在 50,000 字节预算内；截断说明与 meta 尾块描述如何续读（`next_from_line`、`pending_from_index`）。图片与视频会被拒绝，请改用 `ReadMediaFile`。
+**`Read`** 使用 `path`（推荐绝对路径；相对路径相对于工作区解析），以及可选的 `offset` / `limit`（行号从 1 起；`offset` 为负数时从文件末尾倒数，例如 `-1` 为最后一行）。每次调用只读一个文件；多读请并行发起多次 `Read`。单次最多返回 1000 行；未显式限定范围时的整文件读上限为 100 KB。输出（正文 + `<<<read_meta>>>` 尾块）保持在 50,000 字节预算内；截断时可按说明用 `offset: 1` 翻页，或根据 `<<<read_meta>>>` 中的 `next_from_line` 续读。图片与视频会被拒绝，请改用 `ReadMediaFile`。
 
 **`Write`** 接受 `path`、`content` 和可选的 `mode`（`overwrite` 或 `append`，默认覆盖）。缺失的父目录会自动创建；`append` 模式将内容追加到文件末尾，不自动添加换行。可选的 `revision`（取自先前 `<<<read_meta>>>`）在覆盖既有文件前做并发校验；成功写入返回携带新 revision 的 `<<<write_meta>>>` 尾注。
 
-**`Edit`** 接受 `path`、`old_string`（要替换的精确文本）和 `new_string`（替换后的文本）。默认只替换唯一一处匹配，若文件中存在多处相同内容会报错并提示使用 `replace_all: true`。`old_string` 与 `new_string` 不能相同。
+**`StrReplace`** 接受 `path`、`old_string`（要替换的精确文本）和 `new_string`（替换后的文本）。默认只替换唯一一处匹配，若文件中存在多处相同内容会报错并提示使用 `replace_all: true`。`old_string` 与 `new_string` 不能相同。（工具调用与 agent 配置中的 `Edit` 仍作为遗留别名被接受。）
 
 **`Grep`** 调用 ripgrep 搜索文件内容，支持正则表达式（`pattern`）、搜索路径（`path`）、文件类型过滤（`type`，如 `ts`、`py`）、glob 过滤（`glob`）和输出模式（`output_mode`：`files` / `content` / `count`，默认 `files`）。`content` 模式支持上下文行（`-A`、`-B`、`-C`）、忽略大小写（`-i`）、行号（`-n`，默认 true）、跨行匹配（`multiline`）。所有模式支持 `offset` + `head_limit` 分页，`head_limit` 默认 250、传 0 表示不限。`.env`、私钥等敏感文件会被自动过滤；`include_ignored=true` 可搜索被 `.gitignore` 忽略的文件，但敏感文件仍保持过滤。
 

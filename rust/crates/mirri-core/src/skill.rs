@@ -42,6 +42,13 @@ use thiserror::Error;
 /// definitions with compile-time-embedded bodies (design 13 §3.1, ADR-B1).
 pub mod builtin;
 
+mod expand;
+pub mod markup;
+mod mount;
+
+pub use expand::{ExpandContext, expand_skill_body, tokenize_args};
+pub use mount::mount_skill_package_dir;
+
 /// The filename every skill directory must contain.
 pub const SKILL_MD_FILE: &str = "SKILL.md";
 
@@ -75,9 +82,12 @@ pub struct SkillDef {
     /// `SkillDefinition.plugin` (`skillCatalog/types.ts`:
     /// `{ id, instructions? }`). `None` for non-plugin skills. Consumed at
     /// skill prompt rendering (item J): instructions are prepended as a
-    /// `<kimi-plugin-instructions>` block.
+    /// `<mirri-plugin-instructions>` block.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugin: Option<SkillPluginContext>,
+    /// Frontmatter `arguments` names for `$name` placeholder expansion.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub argument_names: Vec<String>,
     /// Model-invocation gate (TS `disableModelInvocation`, design
     /// `13-builtin-skills.md` §3.2 / ADR-B2): when `true`, the skill may
     /// only be triggered by the user (slash activation), never by the model
@@ -335,6 +345,7 @@ impl SkillCatalog {
                     plugin: plugin.clone(),
                     disable_model_invocation: meta.disable_model_invocation,
                     is_sub_skill: meta.is_sub_skill,
+                    argument_names: meta.argument_names,
                 },
             );
         }
@@ -555,9 +566,24 @@ impl SkillCatalog {
     /// Returns `None` when the skill is unknown or its content cannot be
     /// read (the same failure surface as [`Self::read_content`]). The plugin
     /// id is XML-attribute escaped, matching the TS `escapeXmlAttr` usage.
-    pub fn render_skill_prompt(&self, name: &str) -> Option<String> {
-        let content = self.read_content(name)?;
+    /// Render expanded skill body + optional plugin instructions prefix.
+    pub fn render_skill_prompt(
+        &self,
+        name: &str,
+        args: &str,
+        session_id: Option<&str>,
+    ) -> Option<String> {
         let skill = self.get(name)?;
+        let raw = self.read_content(name)?;
+        let expanded = expand_skill_body(
+            &raw,
+            ExpandContext {
+                args,
+                skill_dir: &skill.path,
+                session_id,
+                argument_names: &skill.argument_names,
+            },
+        );
         let instructions = skill
             .plugin
             .as_ref()
@@ -568,13 +594,11 @@ impl SkillCatalog {
                 let plugin_id = skill
                     .plugin
                     .as_ref()
-                    .map(|plugin| escape_xml_attr(&plugin.id))
+                    .map(|plugin| plugin.id.as_str())
                     .unwrap_or_default();
-                Some(format!(
-                    "<kimi-plugin-instructions plugin=\"{plugin_id}\">\n{instructions}\n</kimi-plugin-instructions>\n\n{content}"
-                ))
+                Some(markup::format_plugin_instructions(plugin_id, instructions) + &expanded)
             }
-            None => Some(content),
+            None => Some(expanded),
         }
     }
 
@@ -587,20 +611,26 @@ impl SkillCatalog {
     /// [`Self::render_skill_prompt`]'s output (plugin instructions prepend
     /// included). Returns `None` when the skill is unknown or its content
     /// cannot be read (the same failure surface as [`Self::render_skill_prompt`]).
-    pub fn render_user_slash_skill_prompt(&self, name: &str, args: &str) -> Option<String> {
+    pub fn render_user_slash_skill_prompt(
+        &self,
+        name: &str,
+        args: &str,
+        session_id: Option<&str>,
+    ) -> Option<String> {
         let skill = self.get(name)?;
-        let content = self.render_skill_prompt(name)?;
+        let content = self.render_skill_prompt(name, args, session_id)?;
         let source = skill_source_wire(skill.source);
         Some(format!(
-            "{}<kimi-skill-loaded name=\"{}\" trigger=\"{}\" source=\"{}\" \
-             dir=\"{}\" args=\"{}\">\n{}\n</kimi-skill-loaded>",
+            "{}{}",
             user_activation_preamble(&skill.name),
-            escape_xml_attr(&skill.name),
-            escape_xml_attr("user-slash"),
-            escape_xml_attr(source),
-            escape_xml_attr(&skill.path.display().to_string()),
-            escape_xml_attr(args),
-            content,
+            markup::format_user_skill_loaded(
+                &skill.name,
+                "user-slash",
+                source,
+                &skill.path.display().to_string(),
+                Some(args),
+                &content,
+            )
         ))
     }
 
@@ -610,18 +640,25 @@ impl SkillCatalog {
     /// argument string). The reading line matches the TS user-slash family's
     /// declaration wording for inline activations (US3.6 "声明语与用户激活一致"),
     /// shared with [`Self::render_user_slash_skill_prompt`].
-    pub fn render_user_inline_skill_prompt(&self, name: &str) -> Option<String> {
+    pub fn render_user_inline_skill_prompt(
+        &self,
+        name: &str,
+        session_id: Option<&str>,
+    ) -> Option<String> {
         let skill = self.get(name)?;
-        let content = self.render_skill_prompt(name)?;
+        let content = self.render_skill_prompt(name, "", session_id)?;
         let source = skill_source_wire(skill.source);
         Some(format!(
-            "{}<kimi-skill-loaded name=\"{}\" trigger=\"{}\" source=\"{}\" dir=\"{}\">\n{}\n</kimi-skill-loaded>",
+            "{}{}",
             user_activation_preamble(&skill.name),
-            escape_xml_attr(&skill.name),
-            escape_xml_attr("user-inline"),
-            escape_xml_attr(source),
-            escape_xml_attr(&skill.path.display().to_string()),
-            content,
+            markup::format_user_skill_loaded(
+                &skill.name,
+                "user-inline",
+                source,
+                &skill.path.display().to_string(),
+                None,
+                &content,
+            )
         ))
     }
 
@@ -719,6 +756,7 @@ struct SkillFrontmatter {
     description: String,
     disable_model_invocation: bool,
     is_sub_skill: bool,
+    argument_names: Vec<String>,
 }
 
 /// Parse a `SKILL.md`'s frontmatter into the metadata the skill index
@@ -738,7 +776,26 @@ fn parse_skill_metadata(content: &str) -> SkillFrontmatter {
             "disable_model_invocation",
         ),
         is_sub_skill: frontmatter_flag(&fields, "is-sub-skill", "is_sub_skill"),
+        argument_names: parse_argument_names(&fields),
     }
+}
+
+/// Parse `arguments:` from frontmatter — `a b` or `[a, b]` shaped values.
+fn parse_argument_names(fields: &HashMap<String, String>) -> Vec<String> {
+    let Some(raw) = fields.get("arguments") else {
+        return Vec::new();
+    };
+    let trimmed = raw.trim();
+    let inner = trimmed
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    inner
+        .split([',', ' '])
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(ToString::to_string)
+        .collect()
 }
 
 /// Interpret a hyphen/underscore-aliased boolean frontmatter key: `true`
@@ -779,7 +836,7 @@ fn skill_source_wire(source: SkillSource) -> &'static str {
     }
 }
 
-/// The declaration line preceding a user-triggered `<kimi-skill-loaded>` wrap
+/// The declaration line preceding a user-triggered `<mirri-skill-loaded>` wrap
 /// (both slash and inline) — US5.1's "用户激活了…请遵循" wording, shared so
 /// the inline path carries the same declaration semantics as user-slash.
 fn user_activation_preamble(name: &str) -> String {
@@ -842,6 +899,7 @@ mod tests {
                 plugin: None,
                 disable_model_invocation: false,
                 is_sub_skill: false,
+                argument_names: Vec::new(),
             },
         )
     }
@@ -859,6 +917,7 @@ mod tests {
                 plugin: None,
                 disable_model_invocation: false,
                 is_sub_skill: false,
+                argument_names: Vec::new(),
             },
             content: "always do the thing",
         }
@@ -979,6 +1038,7 @@ mod tests {
             plugin: None,
             disable_model_invocation: true,
             is_sub_skill: true,
+            argument_names: Vec::new(),
         };
 
         let json = serde_json::to_string(&def).unwrap();
@@ -1233,6 +1293,7 @@ mod tests {
                     plugin: None,
                     disable_model_invocation: false,
                     is_sub_skill: false,
+                    argument_names: Vec::new(),
                 },
                 content,
             }
@@ -1384,6 +1445,7 @@ mod tests {
             plugin: None,
             disable_model_invocation: false,
             is_sub_skill: false,
+            argument_names: Vec::new(),
         };
 
         let json = serde_json::to_string(&def).unwrap();
@@ -1475,10 +1537,12 @@ mod tests {
             )
             .unwrap();
 
-        let prompt = catalog.render_skill_prompt("greeter").expect("rendered");
+        let prompt = catalog
+            .render_skill_prompt("greeter", "", None)
+            .expect("rendered");
         assert!(
             prompt.starts_with(
-                "<kimi-plugin-instructions plugin=\"demo\">\nAlways be helpful.\n</kimi-plugin-instructions>\n\n"
+                "<mirri-plugin-instructions plugin=\"demo\">\nAlways be helpful.\n</mirri-plugin-instructions>\n\n"
             ),
             "unexpected prompt: {prompt}"
         );
@@ -1504,8 +1568,10 @@ mod tests {
             )
             .unwrap();
 
-        let prompt = catalog.render_skill_prompt("greeter").expect("rendered");
-        assert!(!prompt.contains("kimi-plugin-instructions"));
+        let prompt = catalog
+            .render_skill_prompt("greeter", "", None)
+            .expect("rendered");
+        assert!(!prompt.contains("mirri-plugin-instructions"));
         assert_eq!(prompt, "# Greeter\nSay hi.");
     }
 
@@ -1522,7 +1588,9 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            catalog.render_skill_prompt("plain").as_deref(),
+            catalog
+                .render_skill_prompt("plain", "", None)
+                .as_deref(),
             Some("# Plain\nbody")
         );
     }
@@ -1532,7 +1600,7 @@ mod tests {
     #[test]
     fn should_return_none_when_rendering_unknown_skill() {
         let catalog = SkillCatalog::new();
-        assert!(catalog.render_skill_prompt("nope").is_none());
+        assert!(catalog.render_skill_prompt("nope", "", None).is_none());
     }
 
     /// Given a plugin id with XML-special characters, when the prompt is
@@ -1553,9 +1621,11 @@ mod tests {
             )
             .unwrap();
 
-        let prompt = catalog.render_skill_prompt("greeter").expect("rendered");
+        let prompt = catalog
+            .render_skill_prompt("greeter", "", None)
+            .expect("rendered");
         assert!(
-            prompt.starts_with("<kimi-plugin-instructions plugin=\"weird&quot;name\">"),
+            prompt.starts_with("<mirri-plugin-instructions plugin=\"weird&quot;name\">"),
             "unexpected prompt: {prompt}"
         );
     }
@@ -2065,11 +2135,14 @@ mod tests {
 
         let diff = diff_skill_catalogs(&before, &after);
 
-        assert_eq!(diff, SkillCatalogDiff {
-            added: vec!["fresh".into()],
-            removed: vec!["gone".into()],
-            updated: vec!["changed".into()],
-        });
+        assert_eq!(
+            diff,
+            SkillCatalogDiff {
+                added: vec!["fresh".into()],
+                removed: vec!["gone".into()],
+                updated: vec!["changed".into()],
+            }
+        );
     }
 
     /// Given two identical snapshots, when they are diffed, then the diff is
@@ -2197,7 +2270,7 @@ mod tests {
 
         // When the user-slash prompt is rendered with args
         let prompt = catalog
-            .render_user_slash_skill_prompt("commit", "fix the bug")
+            .render_user_slash_skill_prompt("commit", "fix the bug", None)
             .expect("rendered prompt");
 
         // Then the shape is the v2 renderUserSlashSkillPrompt form
@@ -2209,12 +2282,12 @@ mod tests {
         );
         assert!(
             prompt.contains(
-                "<kimi-skill-loaded name=\"commit\" trigger=\"user-slash\" source=\"project\""
+                "<mirri-skill-loaded name=\"commit\" trigger=\"user-slash\" source=\"project\""
             ),
             "missing identity attributes: {prompt}"
         );
         assert!(prompt.contains("# Commit\nRun the commit flow."));
-        assert!(prompt.ends_with("</kimi-skill-loaded>"));
+        assert!(prompt.ends_with("</mirri-skill-loaded>"));
     }
 
     #[test]
@@ -2230,7 +2303,7 @@ mod tests {
 
         // When rendered with empty args, the args attribute is the empty string
         let prompt = catalog
-            .render_user_slash_skill_prompt("commit", "")
+            .render_user_slash_skill_prompt("commit", "", None)
             .expect("rendered prompt");
         assert!(
             prompt.contains("args=\"\""),
@@ -2252,7 +2325,7 @@ mod tests {
 
         // When rendered with hostile args
         let prompt = catalog
-            .render_user_slash_skill_prompt("greet", "a\"b & <c>")
+            .render_user_slash_skill_prompt("greet", "a\"b & <c>", None)
             .expect("rendered prompt");
 
         // Then the attribute value is XML-escaped

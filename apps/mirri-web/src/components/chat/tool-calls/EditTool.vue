@@ -67,13 +67,12 @@ const chip = computed(() => {
   const diff = editDiff.value;
   if (!diff || props.tool.status === 'error') return '';
   let { added, removed } = diffStats(diff);
-  // An `all: true` hunk renders as a marker row only, so diffStats never sees
-  // its lines — count the arg-side old/new line totals instead (spec 决策摘要
-  // 3: `all` hunk 按 old/new 文本行数各计一次). Counted straight from the
-  // parsed `changes[]`: the diff being non-null means the batch is well-formed,
-  // and a diff built from the legacy keys implies no `changes` to sum here.
+  // A replace-all edit renders as a marker row only, so diffStats never sees
+  // its lines — count the arg-side old/new line totals instead. Supports both
+  // the canonical `old_string`/`new_string` + `replace_all: true` shape and
+  // historical `changes[]` batches with `all: true`.
   const d = parseArg(props.tool.arg);
-  if (d && Array.isArray(d.changes)) {
+  if (d && Array.isArray(d.changes) && d.changes.length > 0) {
     for (const change of d.changes) {
       if (!change || typeof change !== 'object' || Array.isArray(change)) continue;
       const c = change as Record<string, unknown>;
@@ -81,6 +80,9 @@ const chip = computed(() => {
       if (typeof c.old === 'string') removed += argLineCount(c.old);
       if (typeof c.new === 'string') added += argLineCount(c.new);
     }
+  } else if (d && d.replace_all === true) {
+    if (typeof d.old_string === 'string') removed += argLineCount(d.old_string);
+    if (typeof d.new_string === 'string') added += argLineCount(d.new_string);
   }
   return added || removed ? `+${added} −${removed}` : '';
 });
@@ -89,14 +91,10 @@ const hasOutput = computed(() => !!props.tool.output && props.tool.output.length
 const open = ref(false);
 const canExpand = computed(() => hasOutput.value && !props.toolDiffPanel);
 
-// 版本冲突 (spec 决策摘要 5 / SDR-003). A failed edit/write whose result starts
-// with `revision_mismatch:` did not fail because of the hunks — the file moved
-// under the model. Rendering that as a raw English error line makes the user
-// decode a hex diff; this projects it into a reason sentence plus an
-// expected/current comparison. The parser returning null (drifted wording,
-// non-hex payload) keeps the plain error body: a half-parsed card would state a
-// comparison the engine never made. No retry control — retrying is the
-// model's move, so the card only states the fact (SDR-003).
+// 版本冲突 (历史 Write / 旧 Edit CAS). When the result starts with
+// `revision_mismatch:`, project it into a reason sentence plus expected/current
+// comparison. StrReplace no longer emits this prefix; the branch remains for
+// older transcripts and Write failures.
 //
 // The block itself is shared with ToolDiffPanel's error branch, which is where
 // the MAIN conversation reads a conflict (its cards open the panel instead of
@@ -106,14 +104,12 @@ const conflict = computed(() => {
   return parseRevisionMismatch((props.tool.output ?? []).join('\n'));
 });
 
-// 预演（未写盘）(spec 决策摘要 3): a dry-run edit validated the hunks without
-// writing — the badge says so up front. Read from the ARG (not the result) so
-// a running or failed call never wears it; the pre-write revision is
-// deliberately not shown anywhere on the card (it would read as the
-// post-write version).
+// 预演（未写盘）: legacy Edit args carried `dry_run: true`. StrReplace removed
+// dry-run; the badge only appears when replaying historical tool args.
 const dryRun = computed(
   () =>
-    normalizeToolName(props.tool.name) === 'edit' &&
+    (normalizeToolName(props.tool.name) === 'edit' ||
+      normalizeToolName(props.tool.name) === 'str_replace') &&
     props.tool.status === 'ok' &&
     parseArg(props.tool.arg)?.dry_run === true,
 );

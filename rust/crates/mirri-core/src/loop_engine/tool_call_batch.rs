@@ -7,7 +7,6 @@
 //! This module also provides [`derive_step_stop_reason`] which maps the
 //! normalized [`StopReason`] to the step-level [`StepStopReason`].
 
-use crate::tool_registry::execution::RunToolBatchInputs;
 use crate::cancel::CancelToken;
 use crate::context_memory::{ContextMemory, LoopEvent};
 use crate::hooks::LoopHooks;
@@ -15,6 +14,7 @@ use crate::llm::{LlmToolCall, StopReason};
 use crate::loop_engine::StepStopReason;
 use crate::loop_engine::events::LiveEventCallback;
 use crate::tool::{ToolOutput, ToolResult};
+use crate::tool_registry::execution::RunToolBatchInputs;
 use crate::tool_registry::{DispatchedToolCall, ToolManager, ValidatorCache, run_tool_batch};
 
 /// Derive the step-level stop reason from the normalized [`StopReason`].
@@ -125,7 +125,19 @@ pub struct ExecuteToolCallsInputs<'a> {
 /// [`run_tool_batch`] internally groups results by category (blocked,
 /// synthetic, ready) which may differ from the original provider order.
 pub async fn execute_tool_calls(inputs: ExecuteToolCallsInputs<'_>) -> Vec<(String, ToolResult)> {
-    let ExecuteToolCallsInputs { tool_calls, tools, validators, turn_id, step, cancel, live_callback, hooks, dispatch, wait_registry, turn_registry } = inputs;
+    let ExecuteToolCallsInputs {
+        tool_calls,
+        tools,
+        validators,
+        turn_id,
+        step,
+        cancel,
+        live_callback,
+        hooks,
+        dispatch,
+        wait_registry,
+        turn_registry,
+    } = inputs;
     let triples: Vec<(String, String, String)> = tool_calls
         .iter()
         .map(|tc| (tc.name.clone(), tc.args.to_string(), tc.id.clone()))
@@ -393,18 +405,18 @@ mod tests {
         ];
 
         let results = execute_tool_calls(ExecuteToolCallsInputs {
-        tool_calls: &tool_calls,
-        tools: &tools,
-        validators: &mut validators,
-        turn_id: "test-turn",
-        step: 1,
-        cancel: &cancel,
-        live_callback: None,
-        hooks: &hooks,
-        dispatch: &mut |_| {},
-        wait_registry: None,
-        turn_registry: None,
-    })
+            tool_calls: &tool_calls,
+            tools: &tools,
+            validators: &mut validators,
+            turn_id: "test-turn",
+            step: 1,
+            cancel: &cancel,
+            live_callback: None,
+            hooks: &hooks,
+            dispatch: &mut |_| {},
+            wait_registry: None,
+            turn_registry: None,
+        })
         .await;
 
         // Results should be in provider order: call-1 first, call-2 second.

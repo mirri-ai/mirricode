@@ -1360,10 +1360,7 @@ mod tests {
 
         // Given options that remove a variable and fence the writes
         let mut env = std::collections::HashMap::new();
-        env.insert(
-            "MIRRI_ENV_REMOVE_PROBE".to_string(),
-            "visible".to_string(),
-        );
+        env.insert("MIRRI_ENV_REMOVE_PROBE".to_string(), "visible".to_string());
         let opts = ExecOptions {
             env,
             env_remove: vec!["MIRRI_ENV_REMOVE_PROBE".to_string()],
@@ -1443,7 +1440,10 @@ mod tests {
             let mut child = process
                 .exec_with_env(
                     "sh",
-                    &["-c", "test -z \"${MIRRI_ENV_REMOVE_PROBE+x}\" && echo REMOVED"],
+                    &[
+                        "-c",
+                        "test -z \"${MIRRI_ENV_REMOVE_PROBE+x}\" && echo REMOVED",
+                    ],
                     std::collections::HashMap::new(),
                     &unfenced,
                 )

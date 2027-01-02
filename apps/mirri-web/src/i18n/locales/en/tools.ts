@@ -3,6 +3,8 @@ export default {
     read: 'Read',
     bash: 'Run',
     edit: 'Edit',
+    str_replace: 'StrReplace',
+    multi_edit: 'Multi-edit',
     write: 'Write',
     grep: 'Search',
     glob: 'Find',

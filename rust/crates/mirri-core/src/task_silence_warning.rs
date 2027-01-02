@@ -16,7 +16,7 @@
 
 use std::time::Duration;
 
-use crate::task::{tail_bytes, AgentTask, TaskKind, TaskManager};
+use crate::task::{AgentTask, TaskKind, TaskManager, tail_bytes};
 
 /// The tail clamp for the warning's output summary (1–2 KB family, the
 /// brief's per-task tail: small enough to not flood the turn, large

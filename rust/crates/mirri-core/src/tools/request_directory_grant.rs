@@ -113,7 +113,8 @@ pub fn parse_application(args: &serde_json::Value) -> Result<DirectoryGrantAppli
 /// the workspace classifies), the lexically-normalized absolute form when
 /// it does not (the denied write's directory may not exist yet).
 fn canonicalize_or_lexical(path: &Path) -> PathBuf {
-    if let Ok(canonical) = path.canonicalize() { // zero-io-allow: baseline Path IO, see F-T13-2
+    if let Ok(canonical) = path.canonicalize() {
+        // zero-io-allow: baseline Path IO, see F-T13-2
         return canonical;
     }
     lexical_absolute(path)

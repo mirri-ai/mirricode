@@ -21,27 +21,29 @@ pub mod bash;
 pub mod collaboration;
 pub mod create_goal;
 pub mod create_scheduled_task;
-pub mod set_timer;
 pub mod edit;
-pub mod file_io_meta;
-pub mod file_revision;
 pub mod enter_plan_mode;
 pub mod exit_plan_mode;
-pub mod fetch_url;
-pub mod file_mutation_guard;
 pub mod fence_policy;
+pub mod fetch_url;
+pub mod file_io_meta;
+pub mod file_mutation_guard;
+pub mod fs_read_error;
+pub mod text_file_guard;
+pub mod file_revision;
 pub mod get_goal;
 pub mod glob;
 pub mod grep;
+pub mod mcp_facade;
 pub mod net_class;
 pub mod path_security;
 pub mod powershell;
 pub mod read;
 pub mod read_media;
 pub mod request_directory_grant;
-pub mod mcp_facade;
 pub mod select_tools;
 pub mod set_goal_budget;
+pub mod set_timer;
 pub mod skill;
 pub mod task_list;
 pub mod task_output;
@@ -62,8 +64,9 @@ pub use collaboration::{
     CollaborationStartTool, CollaborationTerminateTool,
 };
 pub use create_goal::CreateGoalTool;
-pub use create_scheduled_task::{CreateScheduledTaskTool, ScheduledTaskCreator, ScheduledTaskDraft};
-pub use set_timer::SetTimerTool;
+pub use create_scheduled_task::{
+    CreateScheduledTaskTool, ScheduledTaskCreator, ScheduledTaskDraft,
+};
 pub use edit::EditTool;
 pub use enter_plan_mode::EnterPlanModeTool;
 pub use exit_plan_mode::ExitPlanModeTool;
@@ -71,6 +74,7 @@ pub use fetch_url::FetchUrlTool;
 pub use get_goal::GetGoalTool;
 pub use glob::GlobTool;
 pub use grep::GrepTool;
+pub use mcp_facade::{CallDynamicToolTool, GetDynamicToolsTool};
 pub use path_security::{
     PathClassification, WorkspacePathError, WorkspacePaths, validate_workspace_path,
 };
@@ -80,9 +84,9 @@ pub use powershell::PowerShellTool;
 pub use read::ReadTool;
 pub use read_media::ReadMediaFileTool;
 pub use request_directory_grant::RequestDirectoryGrantTool;
-pub use mcp_facade::{CallDynamicToolTool, GetDynamicToolsTool};
 pub use select_tools::SelectToolsTool;
 pub use set_goal_budget::SetGoalBudgetTool;
+pub use set_timer::SetTimerTool;
 pub use skill::SkillTool;
 pub use task_list::TaskListTool;
 pub use task_output::TaskOutputTool;
@@ -333,7 +337,10 @@ impl std::fmt::Debug for BuiltinToolServices {
             .field("question_channel_wait", &self.question_channel_wait)
             .field("max_swarm_items", &self.max_swarm_items)
             .field("workspace_id", &self.workspace_id)
-            .field("scheduled_task_creator", &self.scheduled_task_creator.is_some())
+            .field(
+                "scheduled_task_creator",
+                &self.scheduled_task_creator.is_some(),
+            )
             .field("permission_manager", &self.permission_manager.is_some())
             .field(
                 "command_fence_config",
@@ -455,9 +462,10 @@ pub fn register_builtin_tools(tool_manager: &mut ToolManager, services: &Builtin
     // host bound a workspace id AND a creator (the embedded server's
     // registry-backed implementation); core-only agents keep the tool out
     // of their table.
-    if let (Some(workspace_id), Some(creator)) =
-        (services.workspace_id.clone(), services.scheduled_task_creator.clone())
-    {
+    if let (Some(workspace_id), Some(creator)) = (
+        services.workspace_id.clone(),
+        services.scheduled_task_creator.clone(),
+    ) {
         tool_manager.register_builtin(Arc::new(
             crate::tools::create_scheduled_task::CreateScheduledTaskTool::new(workspace_id)
                 .with_creator(creator)
@@ -536,7 +544,11 @@ pub fn register_builtin_tools(tool_manager: &mut ToolManager, services: &Builtin
     )));
     tool_manager.register_builtin(Arc::new(
         SkillTool::new(Arc::clone(&services.skill_catalog))
-            .with_event_bus(services.event_bus.clone()),
+            .with_event_bus(services.event_bus.clone())
+            .with_session_context(
+                services.workspace_paths.clone(),
+                Some(services.session_id.clone()),
+            ),
     ));
 
     // AskUserQuestion tool — only when a reverse-RPC slot is available.
@@ -606,7 +618,7 @@ pub const BUILTIN_TOOL_NAMES: &[&str] = &[
     "CreateGoal",
     "CreateScheduledTask",
     "SetTimer",
-    "Edit",
+    "StrReplace",
     "EnterPlanMode",
     "ExitPlanMode",
     "FetchURL",
@@ -692,7 +704,10 @@ pub const BUILTIN_TOOL_CATALOG: &[(&str, &str)] = &[
         "SetTimer",
         "Set a one-shot timer that injects a message into the current session after a delay.",
     ),
-    ("Edit", "Replace an exact substring in a file."),
+    (
+        "StrReplace",
+        "Replace an exact substring in a file (old_string must be unique unless replace_all).",
+    ),
     (
         "EnterPlanMode",
         "Enter plan mode before non-trivial implementation work.",
@@ -705,10 +720,7 @@ pub const BUILTIN_TOOL_CATALOG: &[(&str, &str)] = &[
     ("GetGoal", "Get the current session goal."),
     ("Glob", "Find files by glob pattern."),
     ("Grep", "Search file contents with a regex pattern."),
-    (
-        "PowerShell",
-        "Execute a PowerShell command (Windows only).",
-    ),
+    ("PowerShell", "Execute a PowerShell command (Windows only)."),
     ("Read", "Read a text file with line numbers."),
     (
         "ReadMediaFile",

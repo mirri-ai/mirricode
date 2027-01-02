@@ -559,10 +559,7 @@ impl SessionPersistence {
     /// Never overwrites: a target that already exists wins (it is the
     /// newer copy), and the legacy one is left in place for the user to
     /// inspect rather than being deleted behind their back.
-    pub async fn adopt_session_dir(
-        &self,
-        session_id: &SessionId,
-    ) -> std::io::Result<bool> {
+    pub async fn adopt_session_dir(&self, session_id: &SessionId) -> std::io::Result<bool> {
         let target = self.session_dir(session_id);
         if self.has_session_body(&target).await {
             return Ok(false);
@@ -2259,15 +2256,15 @@ mod tests {
         tempfile::TempDir,
     ) {
         let tmp = tempfile::tempdir().unwrap();
-        let store = std::sync::Arc::new(crate::session::metadata_port::InMemoryMetadataStore::new());
+        let store =
+            std::sync::Arc::new(crate::session::metadata_port::InMemoryMetadataStore::new());
         let persistence = SessionPersistence::new(
             tmp.path().to_path_buf(),
             std::sync::Arc::new(mirri_os::LocalFs::new()),
         )
         .with_metadata_store(
-            std::sync::Arc::clone(&store) as std::sync::Arc<
-                dyn crate::session::metadata_port::MetadataStorePort,
-            >,
+            std::sync::Arc::clone(&store)
+                as std::sync::Arc<dyn crate::session::metadata_port::MetadataStorePort>,
             "ws-test".to_string(),
         );
         let session_id = SessionId::new(name);
@@ -2291,13 +2288,9 @@ mod tests {
     /// ONLY the archive column group.
     #[tokio::test]
     async fn should_not_clobber_the_title_when_set_archived_writes_the_row() {
-        let (persistence, store, session_id, _tmp) =
-            retention_store_pair("archive-clobber").await;
+        let (persistence, store, session_id, _tmp) = retention_store_pair("archive-clobber").await;
 
-        persistence
-            .set_archived(&session_id, true)
-            .await
-            .unwrap();
+        persistence.set_archived(&session_id, true).await.unwrap();
 
         let record = store.get(&session_id).await.expect("the row exists");
         assert_eq!(record.title, "Foreign Title");
@@ -2330,17 +2323,10 @@ mod tests {
     /// touches ONLY the compression column group.
     #[tokio::test]
     async fn should_not_clobber_the_title_when_clear_compressed_writes_the_row() {
-        let (persistence, store, session_id, _tmp) =
-            retention_store_pair("clear-clobber").await;
-        persistence
-            .set_compressed(&session_id, 987)
-            .await
-            .unwrap();
+        let (persistence, store, session_id, _tmp) = retention_store_pair("clear-clobber").await;
+        persistence.set_compressed(&session_id, 987).await.unwrap();
 
-        persistence
-            .clear_compressed(&session_id)
-            .await
-            .unwrap();
+        persistence.clear_compressed(&session_id).await.unwrap();
 
         let record = store.get(&session_id).await.expect("the row exists");
         assert_eq!(record.title, "Foreign Title");
@@ -3504,165 +3490,178 @@ mod tests {
         );
     }
 
-// ---------------------------------------------------------------------------
-// Bucket adoption: the relocation remedy
-// ---------------------------------------------------------------------------
-//
-// The guard in `discard_row_without_body` stops the data loss; adoption is
-// what makes a relocated session usable again. The bucket key is derived
-// from the workspace path, so a moved/renamed workspace (or a fixed key
-// derivation) leaves every read path asking the new bucket while the body
-// sits in the old one. Adopting moves the directory into the current bucket
-// once, so resume/fork/compression/tasks all find it normally afterwards.
+    // ---------------------------------------------------------------------------
+    // Bucket adoption: the relocation remedy
+    // ---------------------------------------------------------------------------
+    //
+    // The guard in `discard_row_without_body` stops the data loss; adoption is
+    // what makes a relocated session usable again. The bucket key is derived
+    // from the workspace path, so a moved/renamed workspace (or a fixed key
+    // derivation) leaves every read path asking the new bucket while the body
+    // sits in the old one. Adopting moves the directory into the current bucket
+    // once, so resume/fork/compression/tasks all find it normally afterwards.
 
-/// Given a session body under a stale bucket, When its persistence adopts
-/// it, Then the directory moves into the current bucket and the ordinary
-/// `session_dir` answer finds it.
-#[tokio::test]
-async fn should_move_a_relocated_session_into_the_current_bucket_when_adopting() {
-    // Given a body under an old bucket and a persistence whose own key is
-    // derived from a different workspace path
-    let tmp = tempfile::tempdir().unwrap();
-    let sessions_dir = tmp.path().join("v3_sessions");
-    let old_bucket = sessions_dir.join("wd_old_000000000000");
-    let session_id = SessionId::new("session-relocated");
-    let old_dir = old_bucket.join(session_id.as_str());
-    tokio::fs::create_dir_all(&old_dir).await.unwrap();
-    tokio::fs::write(old_dir.join("wire.jsonl"), "{\"type\":\"metadata\"}\n")
-        .await
-        .unwrap();
+    /// Given a session body under a stale bucket, When its persistence adopts
+    /// it, Then the directory moves into the current bucket and the ordinary
+    /// `session_dir` answer finds it.
+    #[tokio::test]
+    async fn should_move_a_relocated_session_into_the_current_bucket_when_adopting() {
+        // Given a body under an old bucket and a persistence whose own key is
+        // derived from a different workspace path
+        let tmp = tempfile::tempdir().unwrap();
+        let sessions_dir = tmp.path().join("v3_sessions");
+        let old_bucket = sessions_dir.join("wd_old_000000000000");
+        let session_id = SessionId::new("session-relocated");
+        let old_dir = old_bucket.join(session_id.as_str());
+        tokio::fs::create_dir_all(&old_dir).await.unwrap();
+        tokio::fs::write(old_dir.join("wire.jsonl"), "{\"type\":\"metadata\"}\n")
+            .await
+            .unwrap();
 
-    let persistence = SessionPersistence::new(
-        sessions_dir.clone(),
-        std::sync::Arc::new(mirri_os::LocalFs::new()),
-    )
-    .with_workspace_key("wd_current_111111111111".to_string());
-    let target = persistence.session_dir(&session_id);
-    assert_ne!(target, old_dir, "precondition: the buckets differ");
+        let persistence = SessionPersistence::new(
+            sessions_dir.clone(),
+            std::sync::Arc::new(mirri_os::LocalFs::new()),
+        )
+        .with_workspace_key("wd_current_111111111111".to_string());
+        let target = persistence.session_dir(&session_id);
+        assert_ne!(target, old_dir, "precondition: the buckets differ");
 
-    // When the session is adopted
-    let moved = persistence.adopt_session_dir(&session_id).await.unwrap();
+        // When the session is adopted
+        let moved = persistence.adopt_session_dir(&session_id).await.unwrap();
 
-    // Then the directory lives at the current bucket's path
-    assert!(moved, "the adoption moved the directory");
-    assert!(
-        target.join("wire.jsonl").is_file(),
-        "the body is now where every read path looks for it"
-    );
-    assert!(!old_dir.exists(), "the old location no longer holds it");
-}
+        // Then the directory lives at the current bucket's path
+        assert!(moved, "the adoption moved the directory");
+        assert!(
+            target.join("wire.jsonl").is_file(),
+            "the body is now where every read path looks for it"
+        );
+        assert!(!old_dir.exists(), "the old location no longer holds it");
+    }
 
-/// Given a session already in its own bucket, When adoption runs, Then
-/// nothing moves — the common case is a no-op.
-#[tokio::test]
-async fn should_do_nothing_when_the_session_is_already_in_its_bucket() {
-    let tmp = tempfile::tempdir().unwrap();
-    let sessions_dir = tmp.path().join("v3_sessions");
-    let persistence = SessionPersistence::new(
-        sessions_dir.clone(),
-        std::sync::Arc::new(mirri_os::LocalFs::new()),
-    )
-    .with_workspace_key("wd_current_111111111111".to_string());
-    let session_id = SessionId::new("session-in-place");
-    let dir = persistence.session_dir(&session_id);
-    tokio::fs::create_dir_all(&dir).await.unwrap();
-    tokio::fs::write(dir.join("wire.jsonl"), "{}\n").await.unwrap();
+    /// Given a session already in its own bucket, When adoption runs, Then
+    /// nothing moves — the common case is a no-op.
+    #[tokio::test]
+    async fn should_do_nothing_when_the_session_is_already_in_its_bucket() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sessions_dir = tmp.path().join("v3_sessions");
+        let persistence = SessionPersistence::new(
+            sessions_dir.clone(),
+            std::sync::Arc::new(mirri_os::LocalFs::new()),
+        )
+        .with_workspace_key("wd_current_111111111111".to_string());
+        let session_id = SessionId::new("session-in-place");
+        let dir = persistence.session_dir(&session_id);
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        tokio::fs::write(dir.join("wire.jsonl"), "{}\n")
+            .await
+            .unwrap();
 
-    let moved = persistence.adopt_session_dir(&session_id).await.unwrap();
+        let moved = persistence.adopt_session_dir(&session_id).await.unwrap();
 
-    assert!(!moved);
-    assert!(dir.join("wire.jsonl").is_file());
-}
+        assert!(!moved);
+        assert!(dir.join("wire.jsonl").is_file());
+    }
 
-/// Given a session that exists in BOTH the stale and the current bucket,
-/// When adoption runs, Then neither copy is touched — the current one is
-/// what reads resolve to, and deleting the other is never this call's call.
-#[tokio::test]
-async fn should_keep_both_copies_when_the_session_exists_under_two_buckets() {
-    let tmp = tempfile::tempdir().unwrap();
-    let sessions_dir = tmp.path().join("v3_sessions");
-    let session_id = SessionId::new("session-duplicated");
+    /// Given a session that exists in BOTH the stale and the current bucket,
+    /// When adoption runs, Then neither copy is touched — the current one is
+    /// what reads resolve to, and deleting the other is never this call's call.
+    #[tokio::test]
+    async fn should_keep_both_copies_when_the_session_exists_under_two_buckets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sessions_dir = tmp.path().join("v3_sessions");
+        let session_id = SessionId::new("session-duplicated");
 
-    let old_dir = sessions_dir
-        .join("wd_old_000000000000")
-        .join(session_id.as_str());
-    let persistence = SessionPersistence::new(
-        sessions_dir.clone(),
-        std::sync::Arc::new(mirri_os::LocalFs::new()),
-    )
-    .with_workspace_key("wd_current_111111111111".to_string());
-    let target = persistence.session_dir(&session_id);
+        let old_dir = sessions_dir
+            .join("wd_old_000000000000")
+            .join(session_id.as_str());
+        let persistence = SessionPersistence::new(
+            sessions_dir.clone(),
+            std::sync::Arc::new(mirri_os::LocalFs::new()),
+        )
+        .with_workspace_key("wd_current_111111111111".to_string());
+        let target = persistence.session_dir(&session_id);
 
-    tokio::fs::create_dir_all(&old_dir).await.unwrap();
-    tokio::fs::write(old_dir.join("wire.jsonl"), "old\n").await.unwrap();
-    tokio::fs::create_dir_all(&target).await.unwrap();
-    tokio::fs::write(target.join("wire.jsonl"), "current\n")
-        .await
-        .unwrap();
+        tokio::fs::create_dir_all(&old_dir).await.unwrap();
+        tokio::fs::write(old_dir.join("wire.jsonl"), "old\n")
+            .await
+            .unwrap();
+        tokio::fs::create_dir_all(&target).await.unwrap();
+        tokio::fs::write(target.join("wire.jsonl"), "current\n")
+            .await
+            .unwrap();
 
-    let moved = persistence.adopt_session_dir(&session_id).await.unwrap();
+        let moved = persistence.adopt_session_dir(&session_id).await.unwrap();
 
-    assert!(!moved, "a present target wins; nothing is moved");
-    assert_eq!(
-        tokio::fs::read_to_string(target.join("wire.jsonl")).await.unwrap(),
-        "current\n",
-        "the current copy is untouched"
-    );
-    assert_eq!(
-        tokio::fs::read_to_string(old_dir.join("wire.jsonl")).await.unwrap(),
-        "old\n",
-        "the legacy copy is left for the user, never deleted"
-    );
-}
+        assert!(!moved, "a present target wins; nothing is moved");
+        assert_eq!(
+            tokio::fs::read_to_string(target.join("wire.jsonl"))
+                .await
+                .unwrap(),
+            "current\n",
+            "the current copy is untouched"
+        );
+        assert_eq!(
+            tokio::fs::read_to_string(old_dir.join("wire.jsonl"))
+                .await
+                .unwrap(),
+            "old\n",
+            "the legacy copy is left for the user, never deleted"
+        );
+    }
 
-/// Given no body anywhere, When adoption runs, Then it reports no move and
-/// creates nothing — adoption must never fabricate an empty session.
-#[tokio::test]
-async fn should_create_nothing_when_no_bucket_holds_the_session() {
-    let tmp = tempfile::tempdir().unwrap();
-    let sessions_dir = tmp.path().join("v3_sessions");
-    tokio::fs::create_dir_all(&sessions_dir).await.unwrap();
-    let persistence = SessionPersistence::new(
-        sessions_dir.clone(),
-        std::sync::Arc::new(mirri_os::LocalFs::new()),
-    )
-    .with_workspace_key("wd_current_111111111111".to_string());
-    let session_id = SessionId::new("session-absent");
+    /// Given no body anywhere, When adoption runs, Then it reports no move and
+    /// creates nothing — adoption must never fabricate an empty session.
+    #[tokio::test]
+    async fn should_create_nothing_when_no_bucket_holds_the_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sessions_dir = tmp.path().join("v3_sessions");
+        tokio::fs::create_dir_all(&sessions_dir).await.unwrap();
+        let persistence = SessionPersistence::new(
+            sessions_dir.clone(),
+            std::sync::Arc::new(mirri_os::LocalFs::new()),
+        )
+        .with_workspace_key("wd_current_111111111111".to_string());
+        let session_id = SessionId::new("session-absent");
 
-    let moved = persistence.adopt_session_dir(&session_id).await.unwrap();
+        let moved = persistence.adopt_session_dir(&session_id).await.unwrap();
 
-    assert!(!moved);
-    assert!(
-        !persistence.session_dir(&session_id).exists(),
-        "no directory is created for a session that does not exist"
-    );
-}
+        assert!(!moved);
+        assert!(
+            !persistence.session_dir(&session_id).exists(),
+            "no directory is created for a session that does not exist"
+        );
+    }
 
-/// Given a compressed (`.gz`) body under a stale bucket, When adoption
-/// runs, Then it moves too — the body probe covers both wire-log shapes, so
-/// a retention-compressed session is not mistaken for a missing one.
-#[tokio::test]
-async fn should_adopt_a_compressed_body_as_well() {
-    let tmp = tempfile::tempdir().unwrap();
-    let sessions_dir = tmp.path().join("v3_sessions");
-    let session_id = SessionId::new("session-compressed");
-    let old_dir = sessions_dir
-        .join("wd_old_000000000000")
-        .join(session_id.as_str());
-    tokio::fs::create_dir_all(&old_dir).await.unwrap();
-    tokio::fs::write(old_dir.join("wire.jsonl.gz"), b"gz")
-        .await
-        .unwrap();
+    /// Given a compressed (`.gz`) body under a stale bucket, When adoption
+    /// runs, Then it moves too — the body probe covers both wire-log shapes, so
+    /// a retention-compressed session is not mistaken for a missing one.
+    #[tokio::test]
+    async fn should_adopt_a_compressed_body_as_well() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sessions_dir = tmp.path().join("v3_sessions");
+        let session_id = SessionId::new("session-compressed");
+        let old_dir = sessions_dir
+            .join("wd_old_000000000000")
+            .join(session_id.as_str());
+        tokio::fs::create_dir_all(&old_dir).await.unwrap();
+        tokio::fs::write(old_dir.join("wire.jsonl.gz"), b"gz")
+            .await
+            .unwrap();
 
-    let persistence = SessionPersistence::new(
-        sessions_dir.clone(),
-        std::sync::Arc::new(mirri_os::LocalFs::new()),
-    )
-    .with_workspace_key("wd_current_111111111111".to_string());
+        let persistence = SessionPersistence::new(
+            sessions_dir.clone(),
+            std::sync::Arc::new(mirri_os::LocalFs::new()),
+        )
+        .with_workspace_key("wd_current_111111111111".to_string());
 
-    let moved = persistence.adopt_session_dir(&session_id).await.unwrap();
+        let moved = persistence.adopt_session_dir(&session_id).await.unwrap();
 
-    assert!(moved, "a compressed body is still a body");
-    assert!(persistence.session_dir(&session_id).join("wire.jsonl.gz").is_file());
-}
+        assert!(moved, "a compressed body is still a body");
+        assert!(
+            persistence
+                .session_dir(&session_id)
+                .join("wire.jsonl.gz")
+                .is_file()
+        );
+    }
 }

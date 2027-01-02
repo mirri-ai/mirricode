@@ -27,7 +27,12 @@ fn should_prefer_credential_store_over_env_chain() {
     let home = tempfile::tempdir().expect("tempdir");
     let store = CredentialStore::open(home.path()).expect("store opens");
     store
-        .set("openai", CredentialValue::Key { key: "sk-store".into() })
+        .set(
+            "openai",
+            CredentialValue::Key {
+                key: "sk-store".into(),
+            },
+        )
         .expect("store set");
 
     // When the credential is resolved with the env var set (captured and
@@ -164,7 +169,10 @@ fn should_error_with_az_login_guidance_when_the_external_source_fails_to_resolve
         error.contains("az login") || error.contains("resource_name"),
         "the error must carry the user-facing guidance: {error}"
     );
-    assert!(error.contains("openai"), "the error names the provider: {error}");
+    assert!(
+        error.contains("openai"),
+        "the error names the provider: {error}"
+    );
     assert!(
         !error.contains("OPENAI_API_KEY not set"),
         "the error must not disguise itself as the env-var face: {error}"
@@ -229,8 +237,7 @@ fn should_ignore_a_residual_api_key_field_on_the_provider_record() {
         let _guard = mirri_test_support::env::lock();
         let prior = std::env::var("OPENAI_API_KEY").ok();
         unsafe { std::env::remove_var("OPENAI_API_KEY") };
-        let resolved =
-            resolve_provider_credential(Some(&store), "openai", &provider, "openai");
+        let resolved = resolve_provider_credential(Some(&store), "openai", &provider, "openai");
         match prior {
             Some(value) => unsafe { std::env::set_var("OPENAI_API_KEY", value) },
             None => unsafe { std::env::remove_var("OPENAI_API_KEY") },
@@ -301,7 +308,10 @@ async fn should_mark_needs_reconfigure_when_wait_mode_turn_fails_with_auth_error
         .await
         .expect("credential.set succeeds");
     let status = server
-        .call_method("credential.status", json!({ "providerId": "test-provider" }))
+        .call_method(
+            "credential.status",
+            json!({ "providerId": "test-provider" }),
+        )
         .await
         .expect("status answers");
     assert_eq!(status, json!({ "status": "normal" }));
@@ -361,8 +371,7 @@ async fn should_mark_needs_reconfigure_when_fire_mode_turn_fails_with_auth_error
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     };
     assert_eq!(
-        noted,
-        "OpenAI API error 401: invalid api key [REDACTED]",
+        noted, "OpenAI API error 401: invalid api key [REDACTED]",
         "the note records the attributed failure, redacted"
     );
 }
@@ -465,7 +474,10 @@ fn should_return_the_external_token_when_the_source_resolves() {
         unsafe {
             std::env::set_var(
                 "PATH",
-                format!("{stub_path}{}", prior_path.as_deref().unwrap_or_default().to_string_lossy()),
+                format!(
+                    "{stub_path}{}",
+                    prior_path.as_deref().unwrap_or_default().to_string_lossy()
+                ),
             )
         };
         unsafe { std::env::set_var("OPENAI_API_KEY", "sk-env") };
@@ -490,7 +502,6 @@ fn should_return_the_external_token_when_the_source_resolves() {
     // Then the external source's token answered, not the env chain's key
     assert_eq!(resolved, Ok(Some("tok-external".to_string())));
 }
-
 
 /// Given a seeded openai provider config, when the config-aware factory
 /// constructs the adapter, then the adapter carries the provider's
@@ -559,10 +570,7 @@ use mirri_transport::adapter::EngineAdapter;
 use super::super::credential_handlers::redact_secrets;
 use super::super::{EmbeddedServer, SessionManager, WorkspaceScope};
 
-fn credential_test_server(
-    home: &tempfile::TempDir,
-    seed_config: Option<&str>,
-) -> EmbeddedServer {
+fn credential_test_server(home: &tempfile::TempDir, seed_config: Option<&str>) -> EmbeddedServer {
     let workspace = std::sync::Arc::new(WorkspaceScope::new(
         mirri_core::WorkspaceId::new("cred-ws"),
         home.path().to_path_buf(),
@@ -581,16 +589,8 @@ fn credential_test_server(
         mirri_core::config::ServerConfig::load(&config_path, &mirri_os::LocalSyncFs)
             .expect("seed config loads"),
     ));
-    EmbeddedServer::with_providers(
-        manager,
-        None,
-        None,
-        None,
-        None,
-        config,
-        Some(config_path),
-    )
-    .with_home_dir(Some(home.path().to_path_buf()))
+    EmbeddedServer::with_providers(manager, None, None, None, None, config, Some(config_path))
+        .with_home_dir(Some(home.path().to_path_buf()))
 }
 
 /// Given a server with a stored credential, when the RPC surface is
@@ -614,7 +614,10 @@ async fn should_roundtrip_credential_rpc_without_leaking_plaintext() {
         .await
         .expect("credential.list succeeds");
     let text = list.to_string();
-    assert!(text.contains("openai"), "the list names the provider: {list}");
+    assert!(
+        text.contains("openai"),
+        "the list names the provider: {list}"
+    );
     assert!(
         !text.contains("sk-secret"),
         "the list must never carry the key material: {list}"
@@ -721,13 +724,10 @@ async fn should_emit_credential_updated_notification_on_set() {
         .await
         .expect("credential.set succeeds");
 
-    let notification = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        events.recv(),
-    )
-    .await
-    .expect("a notification arrives")
-    .expect("the channel is live");
+    let notification = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
+        .await
+        .expect("a notification arrives")
+        .expect("the channel is live");
     assert_eq!(notification.method, "credential.updated");
     assert_eq!(notification.params["provider_id"], "openai");
 
@@ -736,13 +736,10 @@ async fn should_emit_credential_updated_notification_on_set() {
         .call_method("credential.remove", json!({ "providerId": "openai" }))
         .await
         .expect("credential.remove succeeds");
-    let notification = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        events.recv(),
-    )
-    .await
-    .expect("a notification arrives")
-    .expect("the channel is live");
+    let notification = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
+        .await
+        .expect("a notification arrives")
+        .expect("the channel is live");
     assert_eq!(notification.method, "credential.updated");
 }
 
@@ -1006,9 +1003,15 @@ async fn should_adopt_the_api_key_into_the_store_when_provider_set_carries_one()
     // Then the on-disk config carries no api_key field (no plaintext, no
     // double-write) while the rest of the record round-trips
     let disk = std::fs::read_to_string(&config_path).expect("config re-read");
-    assert!(!disk.contains("sk-set-key"), "no plaintext key on disk: {disk}");
+    assert!(
+        !disk.contains("sk-set-key"),
+        "no plaintext key on disk: {disk}"
+    );
     assert!(!disk.contains("api_key"), "no api_key field at all: {disk}");
-    assert!(disk.contains("api.example.test"), "the record itself persisted: {disk}");
+    assert!(
+        disk.contains("api.example.test"),
+        "the record itself persisted: {disk}"
+    );
 
     // And the store holds the adopted entry, never on the wire in plaintext
     let list = server
@@ -1016,7 +1019,10 @@ async fn should_adopt_the_api_key_into_the_store_when_provider_set_carries_one()
         .await
         .expect("credential.list succeeds");
     assert_eq!(list[0]["provider_id"], "openai");
-    assert!(!list.to_string().contains("sk-set-key"), "never the plaintext: {list}");
+    assert!(
+        !list.to_string().contains("sk-set-key"),
+        "never the plaintext: {list}"
+    );
 
     // And the catalog face reports the provider credentialed
     let store = CredentialStore::open(home.path()).expect("store opens");
@@ -1057,9 +1063,8 @@ fn credential_test_server_with_factory(
     } else {
         std::fs::write(&config_path, "").expect("empty config write");
     }
-    let mut config =
-        mirri_core::config::ServerConfig::load(&config_path, &mirri_os::LocalSyncFs)
-            .expect("seed config loads");
+    let mut config = mirri_core::config::ServerConfig::load(&config_path, &mirri_os::LocalSyncFs)
+        .expect("seed config loads");
     // The create chain requires a resolvable model (spec 11 R4): the
     // factory-backed turn tests need SOME default, exactly like the bare
     // test-server helpers' seed.

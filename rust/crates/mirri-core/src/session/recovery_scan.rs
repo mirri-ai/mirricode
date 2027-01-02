@@ -918,10 +918,7 @@ mod tests {
         ];
 
         for lines in &corpus {
-            let refs: Vec<&str> = lines
-                .iter()
-                .map(String::as_str)
-                .collect::<Vec<_>>();
+            let refs: Vec<&str> = lines.iter().map(String::as_str).collect::<Vec<_>>();
             let tmp = write_wire_log(&refs);
             let wire_log_path = tmp.path().join("wire.jsonl");
 
@@ -963,10 +960,7 @@ mod tests {
         ];
 
         for lines in &corpus {
-            let refs: Vec<&str> = lines
-                .iter()
-                .map(String::as_str)
-                .collect::<Vec<_>>();
+            let refs: Vec<&str> = lines.iter().map(String::as_str).collect::<Vec<_>>();
             let tmp = write_wire_log(&refs);
 
             // When the summary is compared against the legacy predicate
@@ -980,9 +974,13 @@ mod tests {
             for line in lines {
                 let record: Value = serde_json::from_str(line).unwrap();
                 match record.get("type").and_then(Value::as_str) {
-                    Some("interaction.request") => {
-                        open.push(record.get("id").and_then(Value::as_str).unwrap().to_string())
-                    }
+                    Some("interaction.request") => open.push(
+                        record
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .unwrap()
+                            .to_string(),
+                    ),
                     Some("interaction.resolved") => {
                         let id = record.get("id").and_then(Value::as_str).unwrap();
                         open.retain(|open_id| open_id != id);

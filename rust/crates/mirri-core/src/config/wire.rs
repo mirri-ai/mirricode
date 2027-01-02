@@ -686,8 +686,7 @@ fn clear_removed_model_ids_for_readded_aliases(config: &mut ServerConfig, patch:
             continue;
         };
         if removed_model_ids.iter().any(|removed| removed == model_id) {
-            provider.removed_model_ids =
-                Some(remove_model_id(removed_model_ids, model_id));
+            provider.removed_model_ids = Some(remove_model_id(removed_model_ids, model_id));
         }
     }
 }

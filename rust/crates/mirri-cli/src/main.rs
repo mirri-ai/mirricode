@@ -48,17 +48,17 @@ async fn run(cli: Cli) -> Result<()> {
             web_dir,
         } => {
             serve(ServeInputs {
-        host: &host,
-        port,
-        ipc_path: ipc_path.map(PathBuf::from),
-        workspace_root: workspace.map(PathBuf::from),
-        log_level: &log_level,
-        auth_token,
-        dangerous_bypass_auth,
-        web_dir: web_dir.map(PathBuf::from),
-        launch_browser: false,
-        warn_missing_web_ui: false,
-    })
+                host: &host,
+                port,
+                ipc_path: ipc_path.map(PathBuf::from),
+                workspace_root: workspace.map(PathBuf::from),
+                log_level: &log_level,
+                auth_token,
+                dangerous_bypass_auth,
+                web_dir: web_dir.map(PathBuf::from),
+                launch_browser: false,
+                warn_missing_web_ui: false,
+            })
             .await?;
         }
         Commands::Web {
@@ -85,17 +85,17 @@ async fn run(cli: Cli) -> Result<()> {
                 probe_web_dir_from_exe(),
             );
             serve(ServeInputs {
-        host: &host,
-        port,
-        ipc_path: None,
-        workspace_root: Some(PathBuf::from(workspace)),
-        log_level: &log_level,
-        auth_token,
-        dangerous_bypass_auth,
-        web_dir,
-        launch_browser: !no_open,
-        warn_missing_web_ui: true,
-    })
+                host: &host,
+                port,
+                ipc_path: None,
+                workspace_root: Some(PathBuf::from(workspace)),
+                log_level: &log_level,
+                auth_token,
+                dangerous_bypass_auth,
+                web_dir,
+                launch_browser: !no_open,
+                warn_missing_web_ui: true,
+            })
             .await?;
         }
         Commands::Acp => {
@@ -155,7 +155,18 @@ struct ServeInputs<'a> {
 /// prints the lite-build hint when no SPA source resolves — `serve` is
 /// API-first and stays silent.
 async fn serve(inputs: ServeInputs<'_>) -> Result<()> {
-    let ServeInputs { host, port, ipc_path, workspace_root, log_level, auth_token, dangerous_bypass_auth, web_dir, launch_browser, warn_missing_web_ui } = inputs;
+    let ServeInputs {
+        host,
+        port,
+        ipc_path,
+        workspace_root,
+        log_level,
+        auth_token,
+        dangerous_bypass_auth,
+        web_dir,
+        launch_browser,
+        warn_missing_web_ui,
+    } = inputs;
     // 1. Initialize logging before anything else emits a trace. The dual
     //    sink (console at the operator's `--log-level`, file at a fixed
     //    `info` floor under `<mirri-home>/logs/`) needs the Mirri home
@@ -712,10 +723,9 @@ fn serve_default_workspace_root_at(registry_path: &Path) -> PathBuf {
 /// [`web_workspace_default_at`] / [`web_workspace_for_at`] so it can be
 /// tested without touching the process cwd or environment.
 fn web_workspace_default() -> PathBuf {
-    web_workspace_default_at(
-        &std::env::current_dir().unwrap_or_default(),
-        |name| std::env::var_os(name),
-    )
+    web_workspace_default_at(&std::env::current_dir().unwrap_or_default(), |name| {
+        std::env::var_os(name)
+    })
 }
 
 /// [`web_workspace_default`] on an explicit cwd and env lookup: the root

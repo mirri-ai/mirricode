@@ -163,12 +163,12 @@ fn entered_plan_mode_message() -> String {
         "",
         "1. Investigate with the read-only tools (Read, Grep, Glob) and AskUserQuestion",
         "   (AskUserQuestion is denied in auto mode — go straight to ExitPlanMode there.)",
-        "   Bash, Write, Edit, and all other tools are denied while plan mode is active.",
+        "   Bash, Write, StrReplace, and all other tools are denied while plan mode is active.",
         "2. Design a concrete, step-by-step plan.",
         "3. Call ExitPlanMode with the complete plan text in its `plan` parameter (and",
         "   optional `options` for alternative approaches) to request user approval.",
         "",
-        "Do NOT use Write or Edit while plan mode is active — the plan is submitted",
+        "Do NOT use Write or StrReplace while plan mode is active — the plan is submitted",
         "through ExitPlanMode's `plan` parameter, not written to a file.",
     ]
     .join("\n")

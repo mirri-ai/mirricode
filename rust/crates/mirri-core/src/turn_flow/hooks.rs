@@ -61,13 +61,13 @@ use crate::telemetry::{TelemetryEvent, TelemetryService};
 use crate::tool::{AccessKind, AccessOperation, ToolAccess, ToolResult};
 use crate::tool_result_truncation::ToolResultTruncator;
 use crate::tools::net_class::{self, NetClass};
+use crate::turn_flow::ToolHandleSource;
 use crate::turn_flow::activity::ActivityTracker;
 use crate::turn_flow::command_fence_telemetry;
 use crate::turn_flow::dedup::ToolCallDeduplicator;
 use crate::turn_flow::injection::InjectionManager;
 use crate::turn_flow::steering::{BufferedSteer, SteerBuffer};
 use crate::turn_flow::wait_registry::{WaitKind, WaitSubject};
-use crate::turn_flow::ToolHandleSource;
 use mirri_proto::WireOp;
 
 /// Configuration shared with the hooks (cloned from `TurnFlowConfig`).
@@ -606,7 +606,27 @@ impl TurnFlowHooks {
     /// The `permission_manager` and `goal_manager` are optional — when
     /// `None`, the corresponding hooks use trait defaults.
     pub fn new(inputs: TurnFlowHooksParts) -> Self {
-        let TurnFlowHooksParts { memory, compaction, steer_buffer, deduper, injection, config, llm, permission_manager, goal_manager, telemetry, reverse_rpc_callback, tool_result_truncator, task_manager, event_bus, activity, wait_registry, command_fence_roots, tools, turn_registry } = inputs;
+        let TurnFlowHooksParts {
+            memory,
+            compaction,
+            steer_buffer,
+            deduper,
+            injection,
+            config,
+            llm,
+            permission_manager,
+            goal_manager,
+            telemetry,
+            reverse_rpc_callback,
+            tool_result_truncator,
+            task_manager,
+            event_bus,
+            activity,
+            wait_registry,
+            command_fence_roots,
+            tools,
+            turn_registry,
+        } = inputs;
         Self {
             memory,
             compaction,
@@ -865,8 +885,7 @@ impl LoopHooks for TurnFlowHooks {
                             if let Some(turn_tools) = turn_tools.as_ref() {
                                 turn_tools.write().reset_disclosure_loads();
                             }
-                            if let Some(tools) =
-                                tools.as_ref().and_then(ToolHandleSource::upgrade)
+                            if let Some(tools) = tools.as_ref().and_then(ToolHandleSource::upgrade)
                             {
                                 let same = turn_tools
                                     .as_ref()
@@ -2460,7 +2479,7 @@ impl LoopHooks for TurnFlowHooks {
         // Activity fold: the tool call's execution window closed (paired
         // with the `prepare_tool_execution` recording, whatever the result).
         self.activity.on_tool_call_end(&ctx.tool_call_id);
-                // Do the work synchronously — the dedup lock is a std::sync::Mutex
+        // Do the work synchronously — the dedup lock is a std::sync::Mutex
         // which doesn't need an async context, and ctx.result is borrowed
         // so it can't be moved into a 'static async block.
 
@@ -2738,11 +2757,12 @@ impl LoopHooks for TurnFlowHooks {
 fn extract_file_accesses(tool_name: &str, args: &serde_json::Value) -> Vec<ToolAccess> {
     let operation = match tool_name {
         "Read" => AccessOperation::Read,
-        "Write" | "Edit" => AccessOperation::Write,
+        "Write" | "Edit" | "StrReplace" => AccessOperation::Write,
         _ => return Vec::new(),
     };
-    // Read's canonical shape is `reads[]` (a single file is a one-element
-    // array); Write/Edit keep the top-level `path`. Extract from whichever
+    // Read's canonical shape is top-level `path` (legacy `reads[]` may still
+    // appear in old replays); Write/Edit keep the same top-level `path`.
+    // Extract from whichever
     // the args carry — a missed shape here silently disarms the sensitive /
     // git-control gates downstream (they consume `accesses`).
     if let Some(reads) = args.get("reads").and_then(|v| v.as_array()) {
@@ -2888,10 +2908,7 @@ impl crate::llm::Llm for NoStepLlm {
             std::sync::LazyLock::new(crate::llm::ModelCapability::default);
         &CAPABILITY
     }
-    fn chat(
-        &self,
-        _params: crate::llm::LlmChatParams,
-    ) -> EngineResult<crate::llm::LlmEventStream> {
+    fn chat(&self, _params: crate::llm::LlmChatParams) -> EngineResult<crate::llm::LlmEventStream> {
         unreachable!("no model step runs in these tests")
     }
 }
@@ -2903,7 +2920,7 @@ mod tests {
     use crate::permission::{
         PermissionManager, PermissionMode, PermissionPolicyContext, PermissionPolicyResult,
     };
-    
+
     use crate::task::TaskKind;
     use crate::tool::ToolInputDisplay;
     use std::collections::HashSet;
@@ -3114,8 +3131,8 @@ mod tests {
         assert_eq!(accesses[0].operation, AccessOperation::Read);
     }
 
-    /// Given a Read tool call in the canonical `reads[]` shape, when
-    /// accesses are extracted, then every entry yields one Read access —
+    /// Given a legacy Read tool call using `reads[]`, when accesses are extracted,
+    /// then every entry yields one Read access —
     /// the sensitive/git gates downstream consume `accesses`, so a missed
     /// entry would silently skip the ask for that file.
     #[test]
@@ -3128,12 +3145,16 @@ mod tests {
         });
         let accesses = extract_file_accesses("Read", &args);
         assert_eq!(accesses.len(), 2, "both entries must produce accesses");
-        assert!(accesses.iter().all(|a| a.operation == AccessOperation::Read));
+        assert!(
+            accesses
+                .iter()
+                .all(|a| a.operation == AccessOperation::Read)
+        );
         assert_eq!(accesses[0].path.as_deref(), Some("src/a.rs"));
         assert_eq!(accesses[1].path.as_deref(), Some("src/b.rs"));
     }
 
-    /// Given a Read tool call in the canonical `reads[]` shape whose entry
+    /// Given a legacy Read tool call using `reads[]` whose entry
     /// targets a sensitive file, when the full policy chain evaluates the
     /// extracted accesses, then the sensitive gate asks — without the
     /// reads[] extraction the accesses list would be empty and the chain
@@ -3179,14 +3200,15 @@ mod tests {
         );
     }
 
-    /// Given an Edit tool call in the canonical `changes[]` shape, when
-    /// accesses are extracted, then the top-level `path` still yields one
-    /// Write access — the canonical shape keeps `path` at the top level.
+    /// Given an Edit tool call with `path`, `old_string`, and `new_string`,
+    /// when accesses are extracted, then the top-level `path` yields one Write
+    /// access.
     #[test]
-    fn should_extract_write_access_when_edit_uses_the_changes_shape() {
+    fn should_extract_write_access_when_edit_uses_standard_shape() {
         let args = serde_json::json!({
             "path": "src/lib.rs",
-            "changes": [{ "old": "a", "new": "b" }]
+            "old_string": "a",
+            "new_string": "b"
         });
         let accesses = extract_file_accesses("Edit", &args);
         assert_eq!(accesses.len(), 1);
@@ -3304,26 +3326,36 @@ mod tests {
             crate::compaction::FullCompaction::new(strategy),
         ));
         let hooks = TurnFlowHooks::new(TurnFlowHooksParts {
-        memory,
-        compaction: compaction.clone(),
-        steer_buffer: Arc::new(std::sync::Mutex::new(crate::turn_flow::SteerBuffer::new())),
-        deduper: Arc::new(std::sync::Mutex::new( crate::turn_flow::ToolCallDeduplicator::new(), )),
-        injection: Arc::new(crate::turn_flow::injection::InjectionManager::new()),
-        config: TurnFlowHooksConfig { permission_manager: Some(Arc::clone(&manager)), turn_origin: crate::permission::TurnOriginContext::Interactive, ..TurnFlowHooksConfig::default() },
-        llm: Arc::new(StubLlm { capability: ModelCapability::default(), }),
-        permission_manager: Some(Arc::clone(&manager)),
-        goal_manager: None,
-        telemetry: None,
-        reverse_rpc_callback: Some(Arc::clone(&approver) as Arc<dyn crate::reverse_rpc::ReverseRpcCallback>),
-        tool_result_truncator: None,
-        task_manager: None,
-        event_bus: None,
-        activity: Arc::new(ActivityTracker::new(compaction)),
-        wait_registry: None,
-        command_fence_roots: None,
-        tools: None,
-        turn_registry: None,
-    });
+            memory,
+            compaction: compaction.clone(),
+            steer_buffer: Arc::new(std::sync::Mutex::new(crate::turn_flow::SteerBuffer::new())),
+            deduper: Arc::new(std::sync::Mutex::new(
+                crate::turn_flow::ToolCallDeduplicator::new(),
+            )),
+            injection: Arc::new(crate::turn_flow::injection::InjectionManager::new()),
+            config: TurnFlowHooksConfig {
+                permission_manager: Some(Arc::clone(&manager)),
+                turn_origin: crate::permission::TurnOriginContext::Interactive,
+                ..TurnFlowHooksConfig::default()
+            },
+            llm: Arc::new(StubLlm {
+                capability: ModelCapability::default(),
+            }),
+            permission_manager: Some(Arc::clone(&manager)),
+            goal_manager: None,
+            telemetry: None,
+            reverse_rpc_callback: Some(
+                Arc::clone(&approver) as Arc<dyn crate::reverse_rpc::ReverseRpcCallback>
+            ),
+            tool_result_truncator: None,
+            task_manager: None,
+            event_bus: None,
+            activity: Arc::new(ActivityTracker::new(compaction)),
+            wait_registry: None,
+            command_fence_roots: None,
+            tools: None,
+            turn_registry: None,
+        });
 
         // When a FetchURL call targets a private-network address (the IP
         // literal classifies without DNS)
@@ -3377,26 +3409,36 @@ mod tests {
             crate::compaction::FullCompaction::new(crate::compaction::CompactionStrategy::default()),
         ));
         let hooks = TurnFlowHooks::new(TurnFlowHooksParts {
-        memory,
-        compaction: compaction.clone(),
-        steer_buffer: Arc::new(std::sync::Mutex::new(crate::turn_flow::SteerBuffer::new())),
-        deduper: Arc::new(std::sync::Mutex::new( crate::turn_flow::ToolCallDeduplicator::new(), )),
-        injection: Arc::new(crate::turn_flow::injection::InjectionManager::new()),
-        config: TurnFlowHooksConfig { permission_manager: Some(Arc::clone(&manual)), turn_origin: crate::permission::TurnOriginContext::Interactive, ..TurnFlowHooksConfig::default() },
-        llm: Arc::new(StubLlm { capability: ModelCapability::default(), }),
-        permission_manager: Some(Arc::clone(&manual)),
-        goal_manager: None,
-        telemetry: None,
-        reverse_rpc_callback: Some( Arc::clone(&identifier_approver) as Arc<dyn crate::reverse_rpc::ReverseRpcCallback> ),
-        tool_result_truncator: None,
-        task_manager: None,
-        event_bus: None,
-        activity: Arc::new(ActivityTracker::new(compaction)),
-        wait_registry: None,
-        command_fence_roots: None,
-        tools: None,
-        turn_registry: None,
-    });
+            memory,
+            compaction: compaction.clone(),
+            steer_buffer: Arc::new(std::sync::Mutex::new(crate::turn_flow::SteerBuffer::new())),
+            deduper: Arc::new(std::sync::Mutex::new(
+                crate::turn_flow::ToolCallDeduplicator::new(),
+            )),
+            injection: Arc::new(crate::turn_flow::injection::InjectionManager::new()),
+            config: TurnFlowHooksConfig {
+                permission_manager: Some(Arc::clone(&manual)),
+                turn_origin: crate::permission::TurnOriginContext::Interactive,
+                ..TurnFlowHooksConfig::default()
+            },
+            llm: Arc::new(StubLlm {
+                capability: ModelCapability::default(),
+            }),
+            permission_manager: Some(Arc::clone(&manual)),
+            goal_manager: None,
+            telemetry: None,
+            reverse_rpc_callback: Some(
+                Arc::clone(&identifier_approver) as Arc<dyn crate::reverse_rpc::ReverseRpcCallback>
+            ),
+            tool_result_truncator: None,
+            task_manager: None,
+            event_bus: None,
+            activity: Arc::new(ActivityTracker::new(compaction)),
+            wait_registry: None,
+            command_fence_roots: None,
+            tools: None,
+            turn_registry: None,
+        });
         let args = serde_json::json!({});
         let display = ToolInputDisplay::Generic {
             summary: crate::session::approval_payload::NonEmptyString::new("do the thing")
@@ -3472,26 +3514,39 @@ mod tests {
             crate::compaction::FullCompaction::new(strategy),
         ));
         let hooks = TurnFlowHooks::new(TurnFlowHooksParts {
-        memory,
-        compaction: compaction.clone(),
-        steer_buffer: Arc::new(std::sync::Mutex::new(crate::turn_flow::SteerBuffer::new())),
-        deduper: Arc::new(std::sync::Mutex::new( crate::turn_flow::ToolCallDeduplicator::new(), )),
-        injection: Arc::new(crate::turn_flow::injection::InjectionManager::new()),
-        config: TurnFlowHooksConfig { permission_manager: Some(Arc::clone(&pm)), turn_origin: crate::permission::TurnOriginContext::Cron { reject_asks: true, workspace: false, readonly: false, task_id: "timer-1".to_string(), }, ..TurnFlowHooksConfig::default() },
-        llm: Arc::new(StubLlm { capability: ModelCapability::default(), }),
-        permission_manager: Some(Arc::clone(&pm)),
-        goal_manager: None,
-        telemetry: None,
-        reverse_rpc_callback: Some(callback.clone()),
-        tool_result_truncator: None,
-        task_manager: None,
-        event_bus: None,
-        activity: Arc::new(ActivityTracker::new(compaction)),
-        wait_registry: None,
-        command_fence_roots: None,
-        tools: None,
-        turn_registry: None,
-    });
+            memory,
+            compaction: compaction.clone(),
+            steer_buffer: Arc::new(std::sync::Mutex::new(crate::turn_flow::SteerBuffer::new())),
+            deduper: Arc::new(std::sync::Mutex::new(
+                crate::turn_flow::ToolCallDeduplicator::new(),
+            )),
+            injection: Arc::new(crate::turn_flow::injection::InjectionManager::new()),
+            config: TurnFlowHooksConfig {
+                permission_manager: Some(Arc::clone(&pm)),
+                turn_origin: crate::permission::TurnOriginContext::Cron {
+                    reject_asks: true,
+                    workspace: false,
+                    readonly: false,
+                    task_id: "timer-1".to_string(),
+                },
+                ..TurnFlowHooksConfig::default()
+            },
+            llm: Arc::new(StubLlm {
+                capability: ModelCapability::default(),
+            }),
+            permission_manager: Some(Arc::clone(&pm)),
+            goal_manager: None,
+            telemetry: None,
+            reverse_rpc_callback: Some(callback.clone()),
+            tool_result_truncator: None,
+            task_manager: None,
+            event_bus: None,
+            activity: Arc::new(ActivityTracker::new(compaction)),
+            wait_registry: None,
+            command_fence_roots: None,
+            tools: None,
+            turn_registry: None,
+        });
         let args = serde_json::json!({ "command": "ls" });
         let display = ToolInputDisplay::Generic {
             summary: crate::session::approval_payload::NonEmptyString::new("ls")
@@ -3563,26 +3618,39 @@ mod tests {
             crate::compaction::FullCompaction::new(strategy),
         ));
         let hooks = TurnFlowHooks::new(TurnFlowHooksParts {
-        memory: memory.clone(),
-        compaction: compaction.clone(),
-        steer_buffer: Arc::new(std::sync::Mutex::new(crate::turn_flow::SteerBuffer::new())),
-        deduper: Arc::new(std::sync::Mutex::new( crate::turn_flow::ToolCallDeduplicator::new(), )),
-        injection: Arc::new(crate::turn_flow::injection::InjectionManager::new()),
-        config: TurnFlowHooksConfig { permission_manager: Some(Arc::clone(&pm)), turn_origin: crate::permission::TurnOriginContext::Cron { workspace: true, reject_asks: true, readonly: false, task_id: "cron-u2".to_string(), }, ..TurnFlowHooksConfig::default() },
-        llm: Arc::new(StubLlm { capability: ModelCapability::default(), }),
-        permission_manager: Some(Arc::clone(&pm)),
-        goal_manager: None,
-        telemetry: None,
-        reverse_rpc_callback: Some(callback.clone()),
-        tool_result_truncator: None,
-        task_manager: None,
-        event_bus: None,
-        activity: Arc::new(ActivityTracker::new(compaction)),
-        wait_registry: None,
-        command_fence_roots: None,
-        tools: None,
-        turn_registry: None,
-    });
+            memory: memory.clone(),
+            compaction: compaction.clone(),
+            steer_buffer: Arc::new(std::sync::Mutex::new(crate::turn_flow::SteerBuffer::new())),
+            deduper: Arc::new(std::sync::Mutex::new(
+                crate::turn_flow::ToolCallDeduplicator::new(),
+            )),
+            injection: Arc::new(crate::turn_flow::injection::InjectionManager::new()),
+            config: TurnFlowHooksConfig {
+                permission_manager: Some(Arc::clone(&pm)),
+                turn_origin: crate::permission::TurnOriginContext::Cron {
+                    workspace: true,
+                    reject_asks: true,
+                    readonly: false,
+                    task_id: "cron-u2".to_string(),
+                },
+                ..TurnFlowHooksConfig::default()
+            },
+            llm: Arc::new(StubLlm {
+                capability: ModelCapability::default(),
+            }),
+            permission_manager: Some(Arc::clone(&pm)),
+            goal_manager: None,
+            telemetry: None,
+            reverse_rpc_callback: Some(callback.clone()),
+            tool_result_truncator: None,
+            task_manager: None,
+            event_bus: None,
+            activity: Arc::new(ActivityTracker::new(compaction)),
+            wait_registry: None,
+            command_fence_roots: None,
+            tools: None,
+            turn_registry: None,
+        });
         let args = serde_json::json!({ "command": "ls" });
         let display = ToolInputDisplay::Generic {
             summary: crate::session::approval_payload::NonEmptyString::new("ls")
@@ -3671,26 +3739,43 @@ mod tests {
             crate::compaction::FullCompaction::new(crate::compaction::CompactionStrategy::default()),
         ));
         let hooks = TurnFlowHooks::new(TurnFlowHooksParts {
-        memory,
-        compaction: compaction.clone(),
-        steer_buffer: Arc::new(std::sync::Mutex::new(crate::turn_flow::SteerBuffer::new())),
-        deduper: Arc::new(std::sync::Mutex::new( crate::turn_flow::ToolCallDeduplicator::new(), )),
-        injection: Arc::new(crate::turn_flow::injection::InjectionManager::new()),
-        config: TurnFlowHooksConfig { permission_manager: Some(Arc::clone(&pm)), interaction_kernel: Some(std::sync::Arc::clone(&kernel)), turn_origin: crate::permission::TurnOriginContext::Cron { workspace, reject_asks: matches!( crate::cron::PermissionMode::from_permission_mode(mode).posture(), crate::cron::PermissionPosture::AskDeny ), readonly: false, task_id: "cron-a4".to_string(), }, ..TurnFlowHooksConfig::default() },
-        llm: Arc::new(StubLlm { capability: ModelCapability::default(), }),
-        permission_manager: Some(Arc::clone(&pm)),
-        goal_manager: None,
-        telemetry: None,
-        reverse_rpc_callback: Some(callback.clone()),
-        tool_result_truncator: None,
-        task_manager: None,
-        event_bus: None,
-        activity: Arc::new(ActivityTracker::new(compaction)),
-        wait_registry: None,
-        command_fence_roots: None,
-        tools: None,
-        turn_registry: None,
-    });
+            memory,
+            compaction: compaction.clone(),
+            steer_buffer: Arc::new(std::sync::Mutex::new(crate::turn_flow::SteerBuffer::new())),
+            deduper: Arc::new(std::sync::Mutex::new(
+                crate::turn_flow::ToolCallDeduplicator::new(),
+            )),
+            injection: Arc::new(crate::turn_flow::injection::InjectionManager::new()),
+            config: TurnFlowHooksConfig {
+                permission_manager: Some(Arc::clone(&pm)),
+                interaction_kernel: Some(std::sync::Arc::clone(&kernel)),
+                turn_origin: crate::permission::TurnOriginContext::Cron {
+                    workspace,
+                    reject_asks: matches!(
+                        crate::cron::PermissionMode::from_permission_mode(mode).posture(),
+                        crate::cron::PermissionPosture::AskDeny
+                    ),
+                    readonly: false,
+                    task_id: "cron-a4".to_string(),
+                },
+                ..TurnFlowHooksConfig::default()
+            },
+            llm: Arc::new(StubLlm {
+                capability: ModelCapability::default(),
+            }),
+            permission_manager: Some(Arc::clone(&pm)),
+            goal_manager: None,
+            telemetry: None,
+            reverse_rpc_callback: Some(callback.clone()),
+            tool_result_truncator: None,
+            task_manager: None,
+            event_bus: None,
+            activity: Arc::new(ActivityTracker::new(compaction)),
+            wait_registry: None,
+            command_fence_roots: None,
+            tools: None,
+            turn_registry: None,
+        });
         let args = serde_json::json!({ "command": "npm publish" });
         let display = ToolInputDisplay::Generic {
             summary: crate::session::approval_payload::NonEmptyString::new("npm publish")
@@ -3788,26 +3873,40 @@ mod tests {
             crate::compaction::FullCompaction::new(crate::compaction::CompactionStrategy::default()),
         ));
         let hooks = TurnFlowHooks::new(TurnFlowHooksParts {
-        memory,
-        compaction: compaction.clone(),
-        steer_buffer: Arc::new(std::sync::Mutex::new(crate::turn_flow::SteerBuffer::new())),
-        deduper: Arc::new(std::sync::Mutex::new( crate::turn_flow::ToolCallDeduplicator::new(), )),
-        injection: Arc::new(crate::turn_flow::injection::InjectionManager::new()),
-        config: TurnFlowHooksConfig { permission_manager: Some(Arc::clone(&pm)), interaction_kernel: Some(std::sync::Arc::clone(&kernel)), turn_origin: crate::permission::TurnOriginContext::Cron { workspace: true, reject_asks: false, readonly: false, task_id: "cron-m1".to_string(), }, ..TurnFlowHooksConfig::default() },
-        llm: Arc::new(StubLlm { capability: ModelCapability::default(), }),
-        permission_manager: Some(Arc::clone(&pm)),
-        goal_manager: None,
-        telemetry: None,
-        reverse_rpc_callback: None,
-        tool_result_truncator: None,
-        task_manager: None,
-        event_bus: None,
-        activity: Arc::new(ActivityTracker::new(compaction)),
-        wait_registry: None,
-        command_fence_roots: None,
-        tools: None,
-        turn_registry: None,
-    });
+            memory,
+            compaction: compaction.clone(),
+            steer_buffer: Arc::new(std::sync::Mutex::new(crate::turn_flow::SteerBuffer::new())),
+            deduper: Arc::new(std::sync::Mutex::new(
+                crate::turn_flow::ToolCallDeduplicator::new(),
+            )),
+            injection: Arc::new(crate::turn_flow::injection::InjectionManager::new()),
+            config: TurnFlowHooksConfig {
+                permission_manager: Some(Arc::clone(&pm)),
+                interaction_kernel: Some(std::sync::Arc::clone(&kernel)),
+                turn_origin: crate::permission::TurnOriginContext::Cron {
+                    workspace: true,
+                    reject_asks: false,
+                    readonly: false,
+                    task_id: "cron-m1".to_string(),
+                },
+                ..TurnFlowHooksConfig::default()
+            },
+            llm: Arc::new(StubLlm {
+                capability: ModelCapability::default(),
+            }),
+            permission_manager: Some(Arc::clone(&pm)),
+            goal_manager: None,
+            telemetry: None,
+            reverse_rpc_callback: None,
+            tool_result_truncator: None,
+            task_manager: None,
+            event_bus: None,
+            activity: Arc::new(ActivityTracker::new(compaction)),
+            wait_registry: None,
+            command_fence_roots: None,
+            tools: None,
+            turn_registry: None,
+        });
         let args = serde_json::json!({ "cron": "0 9 * * *", "prompt": "p" });
         let display = ToolInputDisplay::Generic {
             summary: crate::session::approval_payload::NonEmptyString::new("create")
@@ -3895,26 +3994,40 @@ mod tests {
         let activity = Arc::new(ActivityTracker::new(compaction.clone()));
         let wait_registry = Arc::new(crate::turn_flow::WaitRegistry::new());
         let hooks = TurnFlowHooks::new(TurnFlowHooksParts {
-        memory,
-        compaction,
-        steer_buffer: Arc::new(std::sync::Mutex::new(crate::turn_flow::SteerBuffer::new())),
-        deduper: Arc::new(std::sync::Mutex::new( crate::turn_flow::ToolCallDeduplicator::new(), )),
-        injection: Arc::new(crate::turn_flow::injection::InjectionManager::new()),
-        config: TurnFlowHooksConfig { permission_manager: Some(Arc::clone(&pm)), interaction_kernel: Some(std::sync::Arc::clone(&kernel)), turn_origin: crate::permission::TurnOriginContext::Cron { workspace: true, reject_asks: false, readonly: false, task_id: "cron-b1".to_string(), }, ..TurnFlowHooksConfig::default() },
-        llm: Arc::new(StubLlm { capability: ModelCapability::default(), }),
-        permission_manager: Some(Arc::clone(&pm)),
-        goal_manager: None,
-        telemetry: None,
-        reverse_rpc_callback: None,
-        tool_result_truncator: None,
-        task_manager: None,
-        event_bus: None,
-        activity: Arc::clone(&activity),
-        wait_registry: Some(Arc::clone(&wait_registry)),
-        command_fence_roots: None,
-        tools: None,
-        turn_registry: None,
-    });
+            memory,
+            compaction,
+            steer_buffer: Arc::new(std::sync::Mutex::new(crate::turn_flow::SteerBuffer::new())),
+            deduper: Arc::new(std::sync::Mutex::new(
+                crate::turn_flow::ToolCallDeduplicator::new(),
+            )),
+            injection: Arc::new(crate::turn_flow::injection::InjectionManager::new()),
+            config: TurnFlowHooksConfig {
+                permission_manager: Some(Arc::clone(&pm)),
+                interaction_kernel: Some(std::sync::Arc::clone(&kernel)),
+                turn_origin: crate::permission::TurnOriginContext::Cron {
+                    workspace: true,
+                    reject_asks: false,
+                    readonly: false,
+                    task_id: "cron-b1".to_string(),
+                },
+                ..TurnFlowHooksConfig::default()
+            },
+            llm: Arc::new(StubLlm {
+                capability: ModelCapability::default(),
+            }),
+            permission_manager: Some(Arc::clone(&pm)),
+            goal_manager: None,
+            telemetry: None,
+            reverse_rpc_callback: None,
+            tool_result_truncator: None,
+            task_manager: None,
+            event_bus: None,
+            activity: Arc::clone(&activity),
+            wait_registry: Some(Arc::clone(&wait_registry)),
+            command_fence_roots: None,
+            tools: None,
+            turn_registry: None,
+        });
         let args = serde_json::json!({ "command": "npm publish" });
         let display = ToolInputDisplay::Generic {
             summary: crate::session::approval_payload::NonEmptyString::new("npm publish")
@@ -4076,26 +4189,41 @@ mod tests {
             crate::compaction::FullCompaction::new(crate::compaction::CompactionStrategy::default()),
         ));
         TurnFlowHooks::new(TurnFlowHooksParts {
-        memory,
-        compaction: compaction.clone(),
-        steer_buffer: Arc::new(std::sync::Mutex::new(crate::turn_flow::SteerBuffer::new())),
-        deduper: Arc::new(std::sync::Mutex::new( crate::turn_flow::ToolCallDeduplicator::new(), )),
-        injection: Arc::new(crate::turn_flow::injection::InjectionManager::new()),
-        config: TurnFlowHooksConfig { permission_manager: Some(Arc::clone(&pm)), turn_origin: origin, asked_ops_recorder: asked_ops.map(|ledger| { let recorder: std::sync::Arc<dyn Fn(serde_json::Value) + Send + Sync> = std::sync::Arc::new(move |entry: serde_json::Value| { ledger.lock().unwrap_or_else(|e| e.into_inner()).push(entry); }); recorder }), ..TurnFlowHooksConfig::default() },
-        llm: Arc::new(StubLlm { capability: ModelCapability::default(), }),
-        permission_manager: Some(Arc::clone(&pm)),
-        goal_manager: None,
-        telemetry: None,
-        reverse_rpc_callback: None,
-        tool_result_truncator: None,
-        task_manager: None,
-        event_bus: None,
-        activity: Arc::new(ActivityTracker::new(compaction)),
-        wait_registry: None,
-        command_fence_roots: None,
-        tools: None,
-        turn_registry: None,
-    })
+            memory,
+            compaction: compaction.clone(),
+            steer_buffer: Arc::new(std::sync::Mutex::new(crate::turn_flow::SteerBuffer::new())),
+            deduper: Arc::new(std::sync::Mutex::new(
+                crate::turn_flow::ToolCallDeduplicator::new(),
+            )),
+            injection: Arc::new(crate::turn_flow::injection::InjectionManager::new()),
+            config: TurnFlowHooksConfig {
+                permission_manager: Some(Arc::clone(&pm)),
+                turn_origin: origin,
+                asked_ops_recorder: asked_ops.map(|ledger| {
+                    let recorder: std::sync::Arc<dyn Fn(serde_json::Value) + Send + Sync> =
+                        std::sync::Arc::new(move |entry: serde_json::Value| {
+                            ledger.lock().unwrap_or_else(|e| e.into_inner()).push(entry);
+                        });
+                    recorder
+                }),
+                ..TurnFlowHooksConfig::default()
+            },
+            llm: Arc::new(StubLlm {
+                capability: ModelCapability::default(),
+            }),
+            permission_manager: Some(Arc::clone(&pm)),
+            goal_manager: None,
+            telemetry: None,
+            reverse_rpc_callback: None,
+            tool_result_truncator: None,
+            task_manager: None,
+            event_bus: None,
+            activity: Arc::new(ActivityTracker::new(compaction)),
+            wait_registry: None,
+            command_fence_roots: None,
+            tools: None,
+            turn_registry: None,
+        })
     }
 
     #[tokio::test]
@@ -4278,26 +4406,51 @@ mod tests {
             crate::compaction::FullCompaction::new(strategy),
         ));
         let hooks = TurnFlowHooks::new(TurnFlowHooksParts {
-        memory: memory.clone(),
-        compaction: compaction.clone(),
-        steer_buffer: Arc::new(std::sync::Mutex::new(crate::turn_flow::SteerBuffer::new())),
-        deduper: Arc::new(std::sync::Mutex::new( crate::turn_flow::ToolCallDeduplicator::new(), )),
-        injection: Arc::new(crate::turn_flow::injection::InjectionManager::new()),
-        config: TurnFlowHooksConfig { permission_manager: Some(Arc::clone(&pm)), turn_origin: crate::permission::TurnOriginContext::Cron { reject_asks: true, workspace: false, readonly: false, task_id: "cron-auto".to_string(), }, asked_ops_recorder: Some({ let ledger = std::sync::Arc::clone(&ledger); let recorder: std::sync::Arc<dyn Fn(serde_json::Value) + Send + Sync> = std::sync::Arc::new(move |entry: serde_json::Value| { ledger.lock().unwrap_or_else(|e| e.into_inner()).push(entry); }); recorder }), ..TurnFlowHooksConfig::default() },
-        llm: Arc::new(StubLlm { capability: ModelCapability::default(), }),
-        permission_manager: Some(Arc::clone(&pm)),
-        goal_manager: None,
-        telemetry: None,
-        reverse_rpc_callback: Some(callback.clone()),
-        tool_result_truncator: None,
-        task_manager: None,
-        event_bus: None,
-        activity: Arc::new(crate::turn_flow::activity::ActivityTracker::new(Arc::new( std::sync::Mutex::new(crate::compaction::FullCompaction::new( crate::compaction::CompactionStrategy::default(), )), ))),
-        wait_registry: None,
-        command_fence_roots: None,
-        tools: None,
-        turn_registry: None,
-    });
+            memory: memory.clone(),
+            compaction: compaction.clone(),
+            steer_buffer: Arc::new(std::sync::Mutex::new(crate::turn_flow::SteerBuffer::new())),
+            deduper: Arc::new(std::sync::Mutex::new(
+                crate::turn_flow::ToolCallDeduplicator::new(),
+            )),
+            injection: Arc::new(crate::turn_flow::injection::InjectionManager::new()),
+            config: TurnFlowHooksConfig {
+                permission_manager: Some(Arc::clone(&pm)),
+                turn_origin: crate::permission::TurnOriginContext::Cron {
+                    reject_asks: true,
+                    workspace: false,
+                    readonly: false,
+                    task_id: "cron-auto".to_string(),
+                },
+                asked_ops_recorder: Some({
+                    let ledger = std::sync::Arc::clone(&ledger);
+                    let recorder: std::sync::Arc<dyn Fn(serde_json::Value) + Send + Sync> =
+                        std::sync::Arc::new(move |entry: serde_json::Value| {
+                            ledger.lock().unwrap_or_else(|e| e.into_inner()).push(entry);
+                        });
+                    recorder
+                }),
+                ..TurnFlowHooksConfig::default()
+            },
+            llm: Arc::new(StubLlm {
+                capability: ModelCapability::default(),
+            }),
+            permission_manager: Some(Arc::clone(&pm)),
+            goal_manager: None,
+            telemetry: None,
+            reverse_rpc_callback: Some(callback.clone()),
+            tool_result_truncator: None,
+            task_manager: None,
+            event_bus: None,
+            activity: Arc::new(crate::turn_flow::activity::ActivityTracker::new(Arc::new(
+                std::sync::Mutex::new(crate::compaction::FullCompaction::new(
+                    crate::compaction::CompactionStrategy::default(),
+                )),
+            ))),
+            wait_registry: None,
+            command_fence_roots: None,
+            tools: None,
+            turn_registry: None,
+        });
         let args = serde_json::json!({ "command": "ls" });
         let display = ToolInputDisplay::Generic {
             summary: crate::session::approval_payload::NonEmptyString::new("ls")
@@ -4728,8 +4881,11 @@ mod tests {
             Arc::new(crate::session::gates::QuestionGate::new()),
         ));
         let issued = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let (hooks, _pm) =
-            grant_application_harness(PermissionMode::Manual, Some(Arc::clone(&kernel)), Arc::clone(&issued));
+        let (hooks, _pm) = grant_application_harness(
+            PermissionMode::Manual,
+            Some(Arc::clone(&kernel)),
+            Arc::clone(&issued),
+        );
         let dir = tempfile::tempdir().unwrap();
         let canonical = dir.path().canonicalize().unwrap();
         let args = serde_json::json!({
@@ -4780,7 +4936,8 @@ mod tests {
         // And the reverse-RPC ask carries the same granted dir.
         let issued_grant_dir = {
             let asks = issued.lock().unwrap_or_else(|e| e.into_inner());
-            asks.last().and_then(|ask| ask["grant_dir"].as_str().map(str::to_string))
+            asks.last()
+                .and_then(|ask| ask["grant_dir"].as_str().map(str::to_string))
         };
         assert_eq!(
             issued_grant_dir.as_deref(),
@@ -5027,10 +5184,7 @@ mod tests {
                         ..opts.clone()
                     };
                     <mirri_os::LocalProcess as mirri_os::DynOsProcess>::exec(
-                        &self.0,
-                        program,
-                        args,
-                        &unfenced,
+                        &self.0, program, args, &unfenced,
                     )
                     .await
                 })
@@ -5052,11 +5206,7 @@ mod tests {
             let mut flow =
                 crate::turn_flow::TurnFlow::new(crate::turn_flow::TurnFlowConfig::default());
             flow.set_telemetry(telemetry);
-            flow.set_command_fence_from(
-                Arc::clone(&permission_manager),
-                Some(workspace),
-                None,
-            );
+            flow.set_command_fence_from(Arc::clone(&permission_manager), Some(workspace), None);
             (flow, permission_manager)
         }
 
@@ -5066,7 +5216,10 @@ mod tests {
             flow: &crate::turn_flow::TurnFlow,
             sink: &Arc<crate::telemetry::CollectingSink>,
             command: &str,
-        ) -> (ToolResult, Vec<(TelemetryEvent, crate::telemetry::TelemetryContext)>) {
+        ) -> (
+            ToolResult,
+            Vec<(TelemetryEvent, crate::telemetry::TelemetryContext)>,
+        ) {
             let fence_inputs = flow
                 .command_fence_inputs_for_test()
                 .expect("the flow is wired with fence inputs")
@@ -5136,8 +5289,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let sink = Arc::new(crate::telemetry::CollectingSink::new());
             let (flow, _pm) = flow_with_fence(PermissionMode::Auto, dir.path(), &sink);
-            let expected_hash =
-                crate::turn_flow::command_fence_telemetry::command_hash("echo hi");
+            let expected_hash = crate::turn_flow::command_fence_telemetry::command_hash("echo hi");
 
             // When
             let (_result, bypasses) = run_through_flow(&flow, &sink, "echo hi").await;

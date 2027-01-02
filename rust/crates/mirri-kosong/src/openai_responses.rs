@@ -127,10 +127,14 @@ struct PendingResponseToolCall {
 /// Key event types handled:
 /// - `response.output_text.delta` → [`StreamEvent::TextDelta`]
 /// - `response.reasoning.delta` → [`StreamEvent::ThinkDelta`]
+/// - `response.reasoning_summary_text.delta` → [`StreamEvent::ThinkDelta`]
+/// - `response.reasoning_summary_text.done` / `response.output_item.done`
+///   (reasoning) → fallback [`StreamEvent::ThinkDelta`] when no deltas streamed
 /// - `response.function_call_arguments.delta` → [`StreamEvent::ToolCallPart`]
 /// - `response.output_item.added` → registers a pending tool call
 /// - `response.completed` → reconciles tool calls, emits [`StreamEvent::ToolCall`]s,
-///   [`StreamEvent::Done`], and [`StreamEvent::Usage`]
+///   [`StreamEvent::ThinkBlockEnd`] for reasoning items, [`StreamEvent::Done`], and
+///   [`StreamEvent::Usage`]
 /// - `response.incomplete` → [`StreamEvent::Done`] with an incomplete/truncated
 ///   stop reason
 #[derive(Default)]
@@ -140,6 +144,9 @@ pub struct OpenAIResponsesDispatcher {
     /// Model serving the request, from the terminal response envelope.
     /// Stamped onto the replay credentials emitted for reasoning items.
     model: String,
+    /// Reasoning items that already streamed deltas or received a done fallback
+    /// (`item_id` key; missing `item_id` uses `""`).
+    reasoning_stream_handled: HashMap<String, bool>,
 }
 
 impl SseDispatcher for OpenAIResponsesDispatcher {
@@ -153,7 +160,13 @@ impl SseDispatcher for OpenAIResponsesDispatcher {
 
         match event_type {
             "response.output_text.delta" => self.dispatch_output_text_delta(&json),
-            "response.reasoning.delta" => self.dispatch_reasoning_delta(&json),
+            "response.reasoning.delta" | "response.reasoning_summary_text.delta" => {
+                self.dispatch_reasoning_delta(&json)
+            }
+            "response.reasoning_summary_text.done" => {
+                self.dispatch_reasoning_summary_text_done(&json)
+            }
+            "response.output_item.done" => self.dispatch_output_item_done(&json),
             "response.function_call_arguments.delta" => {
                 self.dispatch_function_call_arguments_delta(&json)
             }
@@ -180,11 +193,11 @@ impl OpenAIResponsesDispatcher {
         }
     }
 
-    /// `response.reasoning.delta` — reasoning content increment.
+    /// `response.reasoning.delta` / `response.reasoning_summary_text.delta`.
     ///
     /// Some models put the reasoning text in `delta`, others in `summary_text`;
-    /// both are accepted.
-    fn dispatch_reasoning_delta(&self, json: &Value) -> Vec<StreamEvent> {
+    /// both are accepted on the legacy `reasoning.delta` event.
+    fn dispatch_reasoning_delta(&mut self, json: &Value) -> Vec<StreamEvent> {
         let text = json
             .get("delta")
             .and_then(|d| d.as_str())
@@ -192,10 +205,82 @@ impl OpenAIResponsesDispatcher {
             .unwrap_or("")
             .to_string();
         if text.is_empty() {
-            Vec::new()
-        } else {
-            vec![StreamEvent::ThinkDelta { text }]
+            return Vec::new();
         }
+        self.mark_reasoning_stream_handled(json);
+        vec![StreamEvent::ThinkDelta { text }]
+    }
+
+    /// `response.reasoning_summary_text.done` — full summary when no deltas arrived.
+    fn dispatch_reasoning_summary_text_done(&mut self, json: &Value) -> Vec<StreamEvent> {
+        let text = json
+            .get("text")
+            .and_then(|t| t.as_str())
+            .unwrap_or("")
+            .to_string();
+        self.try_reasoning_fallback_think_delta(json, &text)
+    }
+
+    /// `response.output_item.done` — reasoning items may carry `summary` only.
+    fn dispatch_output_item_done(&mut self, json: &Value) -> Vec<StreamEvent> {
+        let item = json.get("item").unwrap_or(&Value::Null);
+        if item.get("type").and_then(|t| t.as_str()) != Some("reasoning") {
+            return Vec::new();
+        }
+        let text = item
+            .get("summary")
+            .and_then(|s| s.as_array())
+            .and_then(|parts| parts.first())
+            .and_then(|part| part.get("text"))
+            .and_then(|t| t.as_str())
+            .unwrap_or("")
+            .to_string();
+        self.try_reasoning_fallback_think_delta(item, &text)
+    }
+
+    fn reasoning_item_key(json: &Value) -> String {
+        json.get("item_id")
+            .and_then(|i| i.as_str())
+            .or_else(|| json.get("id").and_then(|i| i.as_str()))
+            .unwrap_or("")
+            .to_string()
+    }
+
+    fn mark_reasoning_stream_handled(&mut self, json: &Value) {
+        let key = Self::reasoning_item_key(json);
+        self.reasoning_stream_handled.insert(key.clone(), true);
+        if key.is_empty() {
+            self.reasoning_stream_handled.insert(String::new(), true);
+        }
+    }
+
+    fn reasoning_stream_already_handled(&self, json: &Value) -> bool {
+        let key = Self::reasoning_item_key(json);
+        if self.reasoning_stream_handled.get(&key).copied().unwrap_or(false) {
+            return true;
+        }
+        if !key.is_empty() {
+            return false;
+        }
+        self.reasoning_stream_handled
+            .get("")
+            .copied()
+            .unwrap_or(false)
+    }
+
+    fn try_reasoning_fallback_think_delta(
+        &mut self,
+        json: &Value,
+        text: &str,
+    ) -> Vec<StreamEvent> {
+        if text.is_empty() || self.reasoning_stream_already_handled(json) {
+            return Vec::new();
+        }
+        let key = Self::reasoning_item_key(json);
+        self.reasoning_stream_handled.insert(key, true);
+        vec![StreamEvent::ThinkDelta {
+            text: text.to_string(),
+        }]
     }
 
     /// `response.function_call_arguments.delta` — tool-call argument fragment.

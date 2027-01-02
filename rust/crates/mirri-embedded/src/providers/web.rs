@@ -16,7 +16,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use mirri_core::error::{EngineError, EngineResult};
-use mirri_core::tools::net_class::{classify_host_literal, classify_ip, host_of_url, NetClass};
+use mirri_core::tools::net_class::{NetClass, classify_host_literal, classify_ip, host_of_url};
 use mirri_core::tools::web_providers::FetchOptions;
 use mirri_core::tools::{
     FetchContentKind, FetchUrlProvider, FetchUrlResult, WebSearchProvider, WebSearchResult,
@@ -293,14 +293,12 @@ impl LocalFetchUrlProvider {
             let next_url = parsed
                 .join(loc_str)
                 .map_err(|e| EngineError::RequestInvalid(format!("invalid redirect URL: {e}")))?;
-            let next_host = next_url
-                .host_str()
-                .ok_or_else(|| {
-                    EngineError::RequestInvalid(format!(
-                        "redirect URL '{}' has no host",
-                        next_url.as_str()
-                    ))
-                })?;
+            let next_host = next_url.host_str().ok_or_else(|| {
+                EngineError::RequestInvalid(format!(
+                    "redirect URL '{}' has no host",
+                    next_url.as_str()
+                ))
+            })?;
 
             // Re-classify the redirect target before following it.
             // Known limitation (ADR-010 open item): DNS pinning-to-connection
@@ -718,7 +716,10 @@ mod tests {
         let provider = LocalFetchUrlProvider::new();
         let result = provider.fetch_with_options("http://10.0.0.1/x", &FetchOptions::default());
         let err = result.err().unwrap().to_string();
-        assert!(err.contains("Refusing to fetch private address"), "got: {err}");
+        assert!(
+            err.contains("Refusing to fetch private address"),
+            "got: {err}"
+        );
     }
 
     /// should connect (and fail at the network layer) when the exemption matches the host
@@ -728,7 +729,10 @@ mod tests {
         // Nothing listens on port 9, so a connection attempt that passes the
         // gate fails immediately at the network layer — a network error, not
         // a refusal.
-        let result = provider.fetch_with_options("http://127.0.0.1:9/x", &opts_for("127.0.0.1", &["127.0.0.1"]));
+        let result = provider.fetch_with_options(
+            "http://127.0.0.1:9/x",
+            &opts_for("127.0.0.1", &["127.0.0.1"]),
+        );
         let err = result.err().unwrap().to_string().to_lowercase();
         assert!(
             !err.contains("refusing to fetch"),
@@ -741,10 +745,7 @@ mod tests {
     fn should_refuse_when_metadata_endpoint_with_exemption() {
         let provider = LocalFetchUrlProvider::new();
         let opts = opts_for("169.254.169.254", &["169.254.169.254"]);
-        let result = provider.fetch_with_options(
-            "http://169.254.169.254/latest/meta-data/",
-            &opts,
-        );
+        let result = provider.fetch_with_options("http://169.254.169.254/latest/meta-data/", &opts);
         let err = result.err().unwrap().to_string();
         assert!(err.contains("cloud metadata endpoint"), "got: {err}");
         assert!(err.contains("NEVER"), "got: {err}");
@@ -769,7 +770,10 @@ mod tests {
             .err()
             .unwrap()
             .to_string();
-        assert!(err.contains("Refusing to fetch private address"), "got: {err}");
+        assert!(
+            err.contains("Refusing to fetch private address"),
+            "got: {err}"
+        );
 
         let err = provider
             .fetch("http://localhost/x")
@@ -853,7 +857,8 @@ mod tests {
                 hits_for_server.fetch_add(1, Ordering::SeqCst);
                 let mut buf = [0u8; 8192];
                 let _ = conn.read(&mut buf);
-                let _ = conn.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n");
+                let _ = conn
+                    .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n");
             }
         });
 

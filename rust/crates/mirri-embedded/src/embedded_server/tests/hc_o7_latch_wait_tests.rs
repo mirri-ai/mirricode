@@ -54,9 +54,9 @@ use std::time::Duration;
 
 use serde_json::json;
 
-use super::*;
-use super::hc_hang_settlement_tests::{next_event, HC_SETTLE_DEADLINE_ANCHOR};
 use super::hc_halt_zero_call_tests::create_session;
+use super::hc_hang_settlement_tests::{HC_SETTLE_DEADLINE_ANCHOR, next_event};
+use super::*;
 
 /// The O-7 bed's settle deadline: short, so the gate's forced path is the one
 /// under test. Test-scoped — the production constant is untouched.
@@ -117,7 +117,9 @@ async fn should_wait_for_the_banked_latch_before_forcing_the_settlement() {
                 .in_flight_turns
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            turns.keys().any(|key| key.starts_with(&format!("{session_id}:")))
+            turns
+                .keys()
+                .any(|key| key.starts_with(&format!("{session_id}:")))
         };
         if armed {
             break;
@@ -143,10 +145,17 @@ async fn should_wait_for_the_banked_latch_before_forcing_the_settlement() {
             .expect("the main agent is live");
         agent.context_memory()
     };
-    let started = next_event(&mut events, "event.tool.call.started", HC_SETTLE_DEADLINE_ANCHOR)
-        .await
-        .expect("the Bash call is dispatched once the reply is released");
-    assert_eq!(started["toolCallId"], O7_BASH_CALL_ID, "started: {started:?}");
+    let started = next_event(
+        &mut events,
+        "event.tool.call.started",
+        HC_SETTLE_DEADLINE_ANCHOR,
+    )
+    .await
+    .expect("the Bash call is dispatched once the reply is released");
+    assert_eq!(
+        started["toolCallId"], O7_BASH_CALL_ID,
+        "started: {started:?}"
+    );
     let open_deadline = tokio::time::Instant::now() + HC_SETTLE_DEADLINE_ANCHOR;
     while !memory
         .lock()

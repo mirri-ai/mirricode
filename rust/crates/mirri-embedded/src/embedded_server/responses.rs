@@ -717,10 +717,7 @@ pub(super) struct MessageSendWaitResult {
     pub session_id: String,
     pub agent_id: String,
     pub turn: serde_json::Value,
-    #[serde(
-        rename = "invalidReferences",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "invalidReferences", skip_serializing_if = "Option::is_none")]
     pub invalid_references: Option<serde_json::Value>,
 }
 
@@ -732,10 +729,7 @@ pub(super) struct MessageSendFireResult {
     pub session_id: String,
     pub agent_id: String,
     pub turn_id: String,
-    #[serde(
-        rename = "invalidReferences",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "invalidReferences", skip_serializing_if = "Option::is_none")]
     pub invalid_references: Option<serde_json::Value>,
 }
 

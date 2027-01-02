@@ -98,7 +98,10 @@ fn format_validation_error_with_known(
     known: &[String],
 ) -> String {
     // "must NOT have additional property 'X'. Known arguments: a, b, c."
-    if err.schema_path().as_str().ends_with("/additionalProperties")
+    if err
+        .schema_path()
+        .as_str()
+        .ends_with("/additionalProperties")
         && let jsonschema::error::ValidationErrorKind::AdditionalProperties { unexpected } =
             &err.kind()
     {

@@ -146,10 +146,7 @@ impl ScriptedPeer {
             .await
             .expect("bind ephemeral port");
         let addr = listener.local_addr().expect("local addr");
-        let sessions: Vec<Value> = session_ids
-            .iter()
-            .map(|id| json!({ "id": id }))
-            .collect();
+        let sessions: Vec<Value> = session_ids.iter().map(|id| json!({ "id": id })).collect();
         let subscribe_calls = Arc::new(Mutex::new(Vec::<String>::new()));
         let spy = Arc::clone(&subscribe_calls);
         let method_calls = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -1143,12 +1140,15 @@ async fn should_subscribe_every_existing_session_when_connected_with_all_session
 
 /// Connect an OwnSessionsOnly adapter against a scripted peer — the
 /// shared-desktop-server shape every touch-to-subscribe test starts from.
-async fn own_sessions_adapter(
-    peer: &ScriptedPeer,
-) -> Arc<RemoteAdapter> {
-    RemoteAdapter::connect_with_policy(&peer.url(), None, &["approval"], SubscribePolicy::OwnSessionsOnly)
-        .await
-        .expect("connect")
+async fn own_sessions_adapter(peer: &ScriptedPeer) -> Arc<RemoteAdapter> {
+    RemoteAdapter::connect_with_policy(
+        &peer.url(),
+        None,
+        &["approval"],
+        SubscribePolicy::OwnSessionsOnly,
+    )
+    .await
+    .expect("connect")
 }
 
 #[tokio::test]
@@ -1324,7 +1324,8 @@ async fn should_auto_subscribe_a_forked_session_created_via_fork_session_method(
 }
 
 #[tokio::test]
-async fn should_hand_over_the_approval_route_when_a_second_subscriber_subscribes_the_same_session() {
+async fn should_hand_over_the_approval_route_when_a_second_subscriber_subscribes_the_same_session()
+{
     // Design 14 D5 / acceptance 8: the server-side "last subscriber wins"
     // routing must not regress when ACP hosts stop mass-subscribing.
     //
@@ -1419,5 +1420,3 @@ async fn should_hand_over_the_approval_route_when_a_second_subscriber_subscribes
     adapter_a.dispose().await.expect("A disposes");
     adapter_b.dispose().await.expect("B disposes");
 }
-
-

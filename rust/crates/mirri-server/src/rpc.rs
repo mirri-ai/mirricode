@@ -44,8 +44,8 @@ use uuid::Uuid;
 
 use mirri_core::{
     AgentId, AgentLifecycle, AgentScope, ContentPart, Role, ServerConfig, SessionArtifacts,
-    SessionId, SessionInfo, SessionManager, SessionScope, ThinkingEffort,
-    max_context_tokens_for, validate_workspace_path,
+    SessionId, SessionInfo, SessionManager, SessionScope, ThinkingEffort, max_context_tokens_for,
+    validate_workspace_path,
 };
 #[cfg(test)]
 use mirri_proto::WireOp;
@@ -512,8 +512,9 @@ async fn session_view(
     // pinned badge of an active session until the next session.list.
     if let Some(row) = manager.metadata_store().get(session_id).await {
         view.pinned = row.pinned;
-        view.pinned_at =
-            row.pinned_at.map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, false));
+        view.pinned_at = row
+            .pinned_at
+            .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, false));
         view.pin_color = row.pin_color;
     }
     view
@@ -821,7 +822,10 @@ struct ServeAdditionalDirGrantSink {
 
 impl ServeAdditionalDirGrantSink {
     fn new(paths: Arc<mirri_core::tools::WorkspacePaths>, project_root: PathBuf) -> Self {
-        Self { paths, project_root }
+        Self {
+            paths,
+            project_root,
+        }
     }
 
     /// Write `dir` into the workspace-local `local.toml`, preserving every
@@ -874,7 +878,8 @@ impl ServeAdditionalDirGrantSink {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
         }
-        let text = toml::to_string(&root).map_err(|e| format!("failed to serialize local.toml: {e}"))?;
+        let text =
+            toml::to_string(&root).map_err(|e| format!("failed to serialize local.toml: {e}"))?;
         std::fs::write(&config_path, format!("{text}\n"))
             .map_err(|e| format!("failed to write {}: {e}", config_path.display()))
     }
@@ -885,9 +890,7 @@ impl mirri_core::AdditionalDirGrantSink for ServeAdditionalDirGrantSink {
         // The sandbox widening is idempotent and session-wide (the shared
         // `WorkspacePaths` handle, exactly like the embedded engine).
         self.paths.add_additional(dir.to_path_buf());
-        if persist
-            && let Err(error) = self.persist_dir(dir)
-        {
+        if persist && let Err(error) = self.persist_dir(dir) {
             tracing::warn!(
                 %error,
                 "could not persist the granted directory; the grant stays session-only"
@@ -919,7 +922,7 @@ fn serve_session_grant_sink(
                 return Some(Arc::new(ServeAdditionalDirGrantSink::new(
                     paths,
                     cwd.to_path_buf(),
-                )))
+                )));
             }
         }
     }
@@ -2761,8 +2764,7 @@ fn message_list_row(
     if let Some(with_skills) = &message.with_skills
         && !with_skills.is_empty()
     {
-        row["with_skills"] =
-            serde_json::to_value(with_skills).unwrap_or(Value::Null);
+        row["with_skills"] = serde_json::to_value(with_skills).unwrap_or(Value::Null);
     }
     row
 }
@@ -2817,12 +2819,9 @@ async fn turn_usage_read_face(
     // Attribution keyed by fold bracket identity (not the turn-key string,
     // which collides on legacy logs whose allocator restarted) — the string
     // prompt-id view rides along for the transcript's `promptId` stamps.
-    let assignment =
-        mirri_core::session::turn_usage::assign_turn_rows(&fold, history);
-    let duration_rows =
-        mirri_core::session::turn_usage::assign_turn_durations(&fold, &assignment);
-    let ended_rows =
-        mirri_core::session::turn_usage::assign_turn_ended_ats(&fold, &assignment);
+    let assignment = mirri_core::session::turn_usage::assign_turn_rows(&fold, history);
+    let duration_rows = mirri_core::session::turn_usage::assign_turn_durations(&fold, &assignment);
+    let ended_rows = mirri_core::session::turn_usage::assign_turn_ended_ats(&fold, &assignment);
     let turns = fold
         .turns
         .iter()
@@ -2980,8 +2979,7 @@ impl RpcHandler for ListMessagesHandler {
             let memory = agent.context_memory();
             let memory = memory.lock().unwrap_or_else(|e| e.into_inner());
             let history = memory.history();
-            let assignment =
-                mirri_core::session::turn_usage::assign_turn_rows(&fold, history);
+            let assignment = mirri_core::session::turn_usage::assign_turn_rows(&fold, history);
             let duration_rows =
                 mirri_core::session::turn_usage::assign_turn_durations(&fold, &assignment);
             let ended_rows =
@@ -3026,8 +3024,7 @@ impl RpcHandler for ListMessagesHandler {
                 .iter()
                 .enumerate()
                 .map(|(offset, message)| {
-                    let row =
-                        message_list_row(message, &agent_id, base_created_at, start + offset);
+                    let row = message_list_row(message, &agent_id, base_created_at, start + offset);
                     let row = stamp_row_prompt_id(row, message, &prompt_ids);
                     let row = stamp_row_duration_ms(row, message, &duration_rows);
                     stamp_row_ended_at(row, message, &ended_rows)
@@ -3353,9 +3350,8 @@ impl RpcHandler for ReadFileHandler {
             )));
         }
 
-        let metadata = std::fs::metadata(&requested).map_err(|e| {
-            RpcError::internal(format!("failed to stat '{}': {e}", params.path))
-        })?;
+        let metadata = std::fs::metadata(&requested)
+            .map_err(|e| RpcError::internal(format!("failed to stat '{}': {e}", params.path)))?;
         let size = metadata.len();
         if size > MAX_FILE_READ_BYTES {
             return Err(RpcError::InvalidParams(format!(
@@ -3425,11 +3421,7 @@ fn count_text_lines(text: &str) -> u64 {
         return 0;
     }
     let n = text.bytes().filter(|b| *b == b'\n').count() as u64;
-    if text.ends_with('\n') {
-        n
-    } else {
-        n + 1
-    }
+    if text.ends_with('\n') { n } else { n + 1 }
 }
 
 /// The etag for a read result — mtime-ms / size / 0 in base-36 (the v2
@@ -3637,7 +3629,7 @@ impl RpcHandler for SearchFilesHandler {
             _ => {
                 return Err(RpcError::InvalidParams(
                     "exactly one of sessionId or workspaceRoot is required".to_string(),
-                ))
+                ));
             }
         };
 
@@ -3650,8 +3642,10 @@ impl RpcHandler for SearchFilesHandler {
         // is a bounded fidelity loss of the index-backed search.
         let fetch_budget = params.limit + 1;
         for (root, root_display) in roots {
-            let (hits, state) =
-                self.file_index.search(&root, &params.query, fetch_budget).await;
+            let (hits, state) = self
+                .file_index
+                .search(&root, &params.query, fetch_budget)
+                .await;
             all_states.push(state);
             for hit in hits {
                 // Merge key: a root's display name plus its relative path —
@@ -5042,7 +5036,16 @@ pub struct BuildTransportRegistryInputs {
 /// clippy's 7-argument ceiling yields here rather than bundling the
 /// well-named pieces into an opaque struct.
 pub fn build_transport_registry(inputs: BuildTransportRegistryInputs) -> RpcRegistry {
-    let BuildTransportRegistryInputs { engine, session_manager, server_id, session_event_channels, in_flight_turns, routing, config, file_index } = inputs;
+    let BuildTransportRegistryInputs {
+        engine,
+        session_manager,
+        server_id,
+        session_event_channels,
+        in_flight_turns,
+        routing,
+        config,
+        file_index,
+    } = inputs;
     let handlers: Vec<Arc<dyn RpcHandler>> = vec![
         // Session domain — the transport-owned rows.
         Arc::new(
@@ -5199,7 +5202,10 @@ mod tests {
 
         // Then the projection emits the thinking text and nothing else — a
         // credential is replay machinery, never UI-visible (V12)
-        assert_eq!(rendered, serde_json::json!({ "type": "thinking", "thinking": "t" }));
+        assert_eq!(
+            rendered,
+            serde_json::json!({ "type": "thinking", "thinking": "t" })
+        );
     }
 
     #[test]
@@ -5668,7 +5674,7 @@ mod tests {
         // tool picker reads, so it must not depend on session state
         let tools = value["tools"].as_array().expect("tools array");
         let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
-        for expected in ["Read", "Write", "Edit", "Bash", "Grep", "Glob"] {
+        for expected in ["Read", "Write", "StrReplace", "Bash", "Grep", "Glob"] {
             assert!(
                 names.contains(&expected),
                 "builtin tool {expected} missing from catalog: {names:?}"
@@ -6000,7 +6006,8 @@ mod tests {
         assert_eq!(rows.len(), 1, "the newest page holds one row");
         assert_eq!(rows[0]["role"], json!("assistant"));
         assert_eq!(
-            rows[0]["promptId"], json!("turn-1"),
+            rows[0]["promptId"],
+            json!("turn-1"),
             "the newest page's assistant row carries its turn attribution"
         );
         assert_eq!(first["hasMore"], json!(true));
@@ -6016,7 +6023,8 @@ mod tests {
         assert_eq!(older.len(), 1, "the older page holds the user opener");
         assert_eq!(older[0]["role"], json!("user"));
         assert_eq!(
-            second["hasMore"], json!(false),
+            second["hasMore"],
+            json!(false),
             "the oldest page reports no more rows"
         );
     }
@@ -6113,7 +6121,7 @@ mod tests {
 
     #[tokio::test]
     async fn should_stamp_the_duration_only_on_the_last_assistant_row_when_a_turn_has_multiple_rows()
-    {
+     {
         // Given a session whose completed turn holds TWO assistant rows in
         // memory (the wire log still carries one turn with a duration)
         let (_tmp, manager, session_id) = persisted_session_with_one_turn().await;
@@ -6263,7 +6271,9 @@ mod tests {
                     .is_some_and(|turn| {
                         turn["turn_id"] == json!("turn-<uuid-2>")
                             && turn["running_tools"].as_array().is_some_and(|tools| {
-                                tools.iter().any(|tool| tool["tool_call_id"] == json!("call-2"))
+                                tools
+                                    .iter()
+                                    .any(|tool| tool["tool_call_id"] == json!("call-2"))
                             })
                     })
                     .then_some(())
@@ -6386,7 +6396,9 @@ mod tests {
 
         // Then the row carries no `with_skills` key at all
         assert!(
-            !row.as_object().expect("row object").contains_key("with_skills"),
+            !row.as_object()
+                .expect("row object")
+                .contains_key("with_skills"),
             "key must be absent: {row:?}"
         );
     }
@@ -7173,22 +7185,20 @@ mod tests {
             .get_session(&SessionId::new(&session_id))
             .await
             .expect("created session is live");
-        session
-            .todo_list()
-            .set(vec![
-                mirri_core::TodoItem {
-                    title: "Implement G7".to_string(),
-                    status: mirri_core::TodoStatus::InProgress,
-                },
-                mirri_core::TodoItem {
-                    title: "Write tests".to_string(),
-                    status: mirri_core::TodoStatus::Done,
-                },
-                mirri_core::TodoItem {
-                    title: "Commit".to_string(),
-                    status: mirri_core::TodoStatus::Pending,
-                },
-            ]);
+        session.todo_list().set(vec![
+            mirri_core::TodoItem {
+                title: "Implement G7".to_string(),
+                status: mirri_core::TodoStatus::InProgress,
+            },
+            mirri_core::TodoItem {
+                title: "Write tests".to_string(),
+                status: mirri_core::TodoStatus::Done,
+            },
+            mirri_core::TodoItem {
+                title: "Commit".to_string(),
+                status: mirri_core::TodoStatus::Pending,
+            },
+        ]);
         drop(session);
 
         let event_channels = Arc::new(SessionEventChannelRegistry::new(256));
@@ -7377,33 +7387,35 @@ mod tests {
             })
             .await;
         let tasks = session.tasks();
-        let spawn_task = tasks.register_background(
-            TaskKind::Agent {
-                agent_id: Some("agent-resumed".to_string()),
-                subagent_type: Some("coder".to_string()),
-                parent_tool_call_id: None,
-                swarm_index: None,
-                model: None,
-            },
-            "first run".to_string(),
-            session_id.clone(),
-            None,
-        )
-        .expect("the spawn run registers a background task");
+        let spawn_task = tasks
+            .register_background(
+                TaskKind::Agent {
+                    agent_id: Some("agent-resumed".to_string()),
+                    subagent_type: Some("coder".to_string()),
+                    parent_tool_call_id: None,
+                    swarm_index: None,
+                    model: None,
+                },
+                "first run".to_string(),
+                session_id.clone(),
+                None,
+            )
+            .expect("the spawn run registers a background task");
         tasks.stop(&spawn_task);
-        let resume_task = tasks.register_background(
-            TaskKind::Agent {
-                agent_id: Some("agent-resumed".to_string()),
-                subagent_type: Some("coder".to_string()),
-                parent_tool_call_id: None,
-                swarm_index: None,
-                model: None,
-            },
-            "resumed run".to_string(),
-            session_id.clone(),
-            None,
-        )
-        .expect("the resumed run registers a background task");
+        let resume_task = tasks
+            .register_background(
+                TaskKind::Agent {
+                    agent_id: Some("agent-resumed".to_string()),
+                    subagent_type: Some("coder".to_string()),
+                    parent_tool_call_id: None,
+                    swarm_index: None,
+                    model: None,
+                },
+                "resumed run".to_string(),
+                session_id.clone(),
+                None,
+            )
+            .expect("the resumed run registers a background task");
         // Touch the ids so an unused-binding warning cannot hide a broken
         // fixture: both rows must exist before the roster is read.
         assert_ne!(spawn_task, resume_task, "two distinct task rows");
@@ -7799,22 +7811,23 @@ mod tests {
         let artifacts = manager
             .session_artifacts(&SessionId::new(&session_id))
             .expect("created session has artifacts");
-        let (question_id, _rx) = artifacts.question_gate.register(
-            mirri_core::session::gates::QuestionSnapshot {
-                questions: json!([{
-                    "question": "Which database?",
-                    "multi_select": false,
-                    "options": [
-                        { "label": "Postgres" },
-                        { "label": "SQLite", "description": "embedded" },
-                    ],
-                }]),
-                agent_id: Uuid::nil(),
-                turn_id: Some(5),
-                tool_call_id: Some("call_q".to_string()),
-                created_at: 1_002,
-            },
-        );
+        let (question_id, _rx) =
+            artifacts
+                .question_gate
+                .register(mirri_core::session::gates::QuestionSnapshot {
+                    questions: json!([{
+                        "question": "Which database?",
+                        "multi_select": false,
+                        "options": [
+                            { "label": "Postgres" },
+                            { "label": "SQLite", "description": "embedded" },
+                        ],
+                    }]),
+                    agent_id: Uuid::nil(),
+                    turn_id: Some(5),
+                    tool_call_id: Some("call_q".to_string()),
+                    created_at: 1_002,
+                });
         let event_channels = Arc::new(SessionEventChannelRegistry::new(256));
         let handler = snapshot_handler(&manager, &event_channels);
 
@@ -7849,9 +7862,7 @@ mod tests {
             json!(true),
             "the snapshot restores the klient allowOther the live bridge advertises"
         );
-        let options = items[0]["options"]
-            .as_array()
-            .expect("options is an array");
+        let options = items[0]["options"].as_array().expect("options is an array");
         assert_eq!(options.len(), 2);
         // Option ids mint to the LABEL — the same scheme the live
         // question.ask bridge uses — because the rust question.answer
@@ -8464,13 +8475,16 @@ mod tests {
         assert_eq!(items[0]["name"], json!("main.rs"));
         assert_eq!(items[0]["kind"], json!("file"));
         assert_eq!(items[0]["score"], json!(1.0));
-        assert_eq!(
-            items[0]["matchPositions"],
-            json!([4, 5, 6, 7])
-        );
+        assert_eq!(items[0]["matchPositions"], json!([4, 5, 6, 7]));
         assert_eq!(
             items[0]["root"],
-            json!(tmp.path().file_name().unwrap().to_string_lossy().to_string())
+            json!(
+                tmp.path()
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .to_string()
+            )
         );
     }
 
@@ -8481,25 +8495,26 @@ mod tests {
         let handler = SearchFilesHandler::new(Arc::clone(&manager));
 
         // When searching for "rs" (contained in, but not a prefix of, the names)
-        let value = search_until_ready(
-            &handler,
-            json!({ "sessionId": session_id, "query": "rs" }),
-        )
-        .await;
+        let value =
+            search_until_ready(&handler, json!({ "sessionId": session_id, "query": "rs" })).await;
 
         // Then every file-name containment match scores the 0.6 tier and
         // both `.rs` files are found (directory `src` stays out — it does
         // not match)
         let items = value["items"].as_array().expect("items is an array");
-        assert!(items
-            .iter()
-            .filter(|item| item["kind"] == json!("file"))
-            .all(|item| item["score"] == json!(0.6)));
+        assert!(
+            items
+                .iter()
+                .filter(|item| item["kind"] == json!("file"))
+                .all(|item| item["score"] == json!(0.6))
+        );
         assert!(items.iter().any(|item| item["name"] == "main.rs"));
         assert!(items.iter().any(|item| item["name"] == "lib.rs"));
-        assert!(items
-            .iter()
-            .all(|item| item["matchPositions"].as_array().unwrap().len() == 2));
+        assert!(
+            items
+                .iter()
+                .all(|item| item["matchPositions"].as_array().unwrap().len() == 2)
+        );
     }
 
     #[tokio::test]
@@ -8612,7 +8627,14 @@ mod tests {
             .expect("the additional-dir hit is present");
         assert_eq!(
             hit["root"],
-            json!(extra.path().file_name().unwrap().to_string_lossy().to_string())
+            json!(
+                extra
+                    .path()
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .to_string()
+            )
         );
     }
 
@@ -8634,10 +8656,10 @@ mod tests {
         // Then the directory is returned with kind "directory" and the
         // aggregated index state reports ready
         let items = value["items"].as_array().expect("items is an array");
-        assert!(items
-            .iter()
-            .any(|item| item["kind"] == json!("directory")
-                && item["path"] == json!("src/components")));
+        assert!(
+            items.iter().any(|item| item["kind"] == json!("directory")
+                && item["path"] == json!("src/components"))
+        );
         assert_eq!(value["indexState"], json!("ready"));
     }
 
@@ -8659,9 +8681,11 @@ mod tests {
 
         // Then the workspace's files are found without any session resolve
         let items = value["items"].as_array().expect("items is an array");
-        assert!(items
-            .iter()
-            .any(|item| item["path"] == json!("src/main.rs")));
+        assert!(
+            items
+                .iter()
+                .any(|item| item["path"] == json!("src/main.rs"))
+        );
         assert_eq!(value["indexState"], json!("ready"));
 
         // And passing both sessionId and workspaceRoot is rejected
@@ -9182,15 +9206,15 @@ mod tests {
 
         // When the transport registry is built
         let registry = build_transport_registry(BuildTransportRegistryInputs {
-        engine: noop_engine(),
-        session_manager: Arc::clone(&manager),
-        server_id: "registry-surface-server".to_string(),
-        session_event_channels: channels,
-        in_flight_turns: in_flight,
-        routing: Arc::new(SingleManagerRouting::live(Arc::clone(&manager))),
-        config: Arc::new(RwLock::new(mirri_core::ServerConfig::default())),
-        file_index: FileIndexRegistry::new(),
-    });
+            engine: noop_engine(),
+            session_manager: Arc::clone(&manager),
+            server_id: "registry-surface-server".to_string(),
+            session_event_channels: channels,
+            in_flight_turns: in_flight,
+            routing: Arc::new(SingleManagerRouting::live(Arc::clone(&manager))),
+            config: Arc::new(RwLock::new(mirri_core::ServerConfig::default())),
+            file_index: FileIndexRegistry::new(),
+        });
 
         // Then it registers exactly the 23 transport-owned methods
         let mut actual: Vec<&str> = registry.list_methods();
@@ -9244,15 +9268,15 @@ mod tests {
         let channels = Arc::new(SessionEventChannelRegistry::new(256));
         let in_flight: InFlightTurns = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
         let registry = build_transport_registry(BuildTransportRegistryInputs {
-        engine: noop_engine(),
-        session_manager: Arc::clone(&manager),
-        server_id: "registry-facts-server".to_string(),
-        session_event_channels: channels,
-        in_flight_turns: in_flight,
-        routing: Arc::new(SingleManagerRouting::live(Arc::clone(&manager))),
-        config: Arc::new(RwLock::new(mirri_core::ServerConfig::default())),
-        file_index: FileIndexRegistry::new(),
-    });
+            engine: noop_engine(),
+            session_manager: Arc::clone(&manager),
+            server_id: "registry-facts-server".to_string(),
+            session_event_channels: channels,
+            in_flight_turns: in_flight,
+            routing: Arc::new(SingleManagerRouting::live(Arc::clone(&manager))),
+            config: Arc::new(RwLock::new(mirri_core::ServerConfig::default())),
+            file_index: FileIndexRegistry::new(),
+        });
         let methods: HashSet<&str> = registry.list_methods().into_iter().collect();
 
         // Then every registered method is a serve-surface fact...
@@ -9577,9 +9601,7 @@ mod tests {
                 tmp.path().to_path_buf(),
                 WorkspaceScopeConfig::default(),
             ));
-            Arc::new(
-                SessionManager::new(workspace).with_server_config(Arc::clone(&server_config)),
-            )
+            Arc::new(SessionManager::new(workspace).with_server_config(Arc::clone(&server_config)))
         };
         let now = Utc::now();
         let session = manager
@@ -9598,7 +9620,8 @@ mod tests {
                     custom: None,
                     last_used_at: None,
                     halted: false,
-                }, {
+                },
+                {
                     // Built from the snapshot and dropped before the await: the
                     // config guard must not outlive this scope.
                     let guard = server_config.read().unwrap_or_else(|e| e.into_inner());

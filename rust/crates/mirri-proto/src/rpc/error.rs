@@ -456,8 +456,7 @@ mod ts_vocabulary_fixture {
     use super::*;
 
     /// Path: this file (`rust/crates/mirri-proto/src/rpc/`) → repo root.
-    const TS_CODES_SOURCE: &str =
-        include_str!("../../test-fixtures/error-codes.ts");
+    const TS_CODES_SOURCE: &str = include_str!("../../test-fixtures/error-codes.ts");
 
     /// Parse the `ErrorCodes` const block: one `(key, code)` pair per
     /// `KEY: 'code',` line.

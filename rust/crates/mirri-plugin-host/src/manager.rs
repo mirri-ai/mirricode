@@ -28,9 +28,7 @@ use std::sync::RwLock;
 
 use chrono::Utc;
 use mirri_core::hook_engine::HookDef;
-use mirri_core::plugin_runtime::{
-    PluginSessionStartSpec, PluginSystemPromptSection,
-};
+use mirri_core::plugin_runtime::{PluginSessionStartSpec, PluginSystemPromptSection};
 use tracing::{info, warn};
 
 use crate::commands::{
@@ -43,7 +41,9 @@ use crate::manifest::{
     McpServerConfig, ParsedManifest, PluginDiagnostic, PluginManifest, PluginManifestKind,
     PluginState, parse_manifest,
 };
-use crate::source::{GithubInstallCapture, PluginSource, copy_dir_recursive, install_from_source, parse_source};
+use crate::source::{
+    GithubInstallCapture, PluginSource, copy_dir_recursive, install_from_source, parse_source,
+};
 use crate::store::{InstalledPlugin, PluginStore};
 
 /// A loaded plugin: its best-effort manifest (absent when the manifest is
@@ -558,12 +558,8 @@ impl PluginManager {
             }
             _ => {
                 std::fs::create_dir_all(&temp_dir)?;
-                match install_from_source(
-                    &plugin_source,
-                    &temp_dir,
-                    self.github_resolver.as_ref(),
-                )
-                .await
+                match install_from_source(&plugin_source, &temp_dir, self.github_resolver.as_ref())
+                    .await
                 {
                     Ok((root, capture)) => (root, capture),
                     Err(e) => {
@@ -774,10 +770,7 @@ impl PluginManager {
     ///   the previously loaded set (TS `reload`'s `prevIds`/`next` loop).
     pub fn reload_all(&self) -> PluginResult<ReloadSummary> {
         let prev_ids: HashSet<String> = {
-            let map = self
-                .loaded
-                .read()
-                .expect("plugin loaded map lock poisoned");
+            let map = self.loaded.read().expect("plugin loaded map lock poisoned");
             map.keys().cloned().collect()
         };
         let records = self.store.load()?;
@@ -912,8 +905,7 @@ impl PluginManager {
     /// (`localeCompare` parity for the ASCII id space).
     pub fn summaries(&self) -> Vec<PluginSummary> {
         let map = self.loaded.read().expect("plugin loaded map lock poisoned");
-        let mut summaries: Vec<PluginSummary> =
-            map.values().map(summary_from_loaded).collect();
+        let mut summaries: Vec<PluginSummary> = map.values().map(summary_from_loaded).collect();
         summaries.sort_by(|a, b| a.id.cmp(&b.id));
         summaries
     }
@@ -932,8 +924,7 @@ impl PluginManager {
     /// `shadowedManifestPath`, `diagnostics`).
     pub fn info(&self, id: &str) -> Option<PluginInfoView> {
         let map = self.loaded.read().expect("plugin loaded map lock poisoned");
-        map.get(&normalize_plugin_id(id))
-            .map(info_from_loaded)
+        map.get(&normalize_plugin_id(id)).map(info_from_loaded)
     }
 
     /// Collect MCP server configs from all enabled plugins, keyed by the
@@ -952,7 +943,11 @@ impl PluginManager {
             if !loaded.record.enabled || loaded.state != PluginState::Ok {
                 continue;
             }
-            if let Some(servers) = loaded.manifest.as_ref().and_then(|m| m.mcp_servers.as_ref()) {
+            if let Some(servers) = loaded
+                .manifest
+                .as_ref()
+                .and_then(|m| m.mcp_servers.as_ref())
+            {
                 let root = loaded.root.display().to_string();
                 for (name, config) in servers {
                     if !is_mcp_server_effectively_enabled(&loaded.record, name, config) {
@@ -984,7 +979,11 @@ impl PluginManager {
             if !loaded.record.enabled || loaded.state != PluginState::Ok {
                 continue;
             }
-            if let Some(servers) = loaded.manifest.as_ref().and_then(|m| m.mcp_servers.as_ref()) {
+            if let Some(servers) = loaded
+                .manifest
+                .as_ref()
+                .and_then(|m| m.mcp_servers.as_ref())
+            {
                 for (name, config) in servers {
                     entries.push(PluginMcpServerEntry {
                         plugin_id: loaded.record.id.clone(),
@@ -1067,7 +1066,10 @@ impl PluginManager {
             }
             let root = loaded.root.display().to_string();
             let mut env = std::collections::HashMap::new();
-            env.insert("MIRRICODE_HOME".to_string(), self.home_dir.display().to_string());
+            env.insert(
+                "MIRRICODE_HOME".to_string(),
+                self.home_dir.display().to_string(),
+            );
             env.insert("MIRRI_PLUGIN_ROOT".to_string(), root.clone());
             if let Some(hooks) = loaded.manifest.as_ref().and_then(|m| m.hooks.as_ref()) {
                 for hook in hooks.iter() {
@@ -1098,7 +1100,11 @@ impl PluginManager {
             if !loaded.record.enabled || loaded.state != PluginState::Ok {
                 continue;
             }
-            if let Some(prompt) = &loaded.manifest.as_ref().and_then(|m| m.system_prompt.clone()) {
+            if let Some(prompt) = &loaded
+                .manifest
+                .as_ref()
+                .and_then(|m| m.system_prompt.clone())
+            {
                 result.push(PluginSystemPromptSection {
                     plugin_id: loaded.record.id.clone(),
                     content: prompt.clone(),
@@ -1598,8 +1604,9 @@ impl PluginManager {
 /// captured metadata. Returns `None` for unpinned records.
 fn explicit_github_ref(record: &InstalledPlugin) -> Option<GithubRef> {
     let fallback = match &record.github_ref {
-        Some(r) if r.kind == GithubRefKind::Sha
-            || (r.kind == GithubRefKind::Branch && r.value != "HEAD") =>
+        Some(r)
+            if r.kind == GithubRefKind::Sha
+                || (r.kind == GithubRefKind::Branch && r.value != "HEAD") =>
         {
             Some(r.clone())
         }
@@ -1709,7 +1716,11 @@ fn copy_plugin_to_managed_root(
     if let Err(error) = result {
         // The `copyPluginToManagedRoot` internal catch: remove the alive
         // copy and, when a previous root was moved aside, restore it.
-        let _ = std::fs::remove_dir_all(if published { &managed_root } else { &staging_root });
+        let _ = std::fs::remove_dir_all(if published {
+            &managed_root
+        } else {
+            &staging_root
+        });
         if moved_previous {
             let _ = std::fs::rename(&previous_root, &managed_root);
         }
@@ -1831,7 +1842,11 @@ fn github_metadata(record: &InstalledPlugin) -> Option<PluginGithubMetadata> {
 /// `errors` list instead of silently dropping the record.
 fn materialize_record(record: InstalledPlugin) -> Result<LoadedPlugin, String> {
     let parsed = parse_manifest(&record.path);
-    Ok(LoadedPlugin::from_parsed(parsed, record.clone(), record.path.clone()))
+    Ok(LoadedPlugin::from_parsed(
+        parsed,
+        record.clone(),
+        record.path.clone(),
+    ))
 }
 
 /// Whether a manifest MCP server is effectively enabled — the TS
@@ -1859,7 +1874,11 @@ fn is_mcp_server_effectively_enabled(
 /// by name. stdio servers carry `command`/`args`/`cwd`/`envKeys`; http/sse
 /// servers carry `url`/`headerKeys` (sorted key names).
 fn mcp_servers_info(loaded: &LoadedPlugin) -> Vec<PluginMcpServerInfo> {
-    let Some(servers) = loaded.manifest.as_ref().and_then(|m| m.mcp_servers.as_ref()) else {
+    let Some(servers) = loaded
+        .manifest
+        .as_ref()
+        .and_then(|m| m.mcp_servers.as_ref())
+    else {
         return Vec::new();
     };
     let mut rows: Vec<PluginMcpServerInfo> = servers
@@ -1954,14 +1973,14 @@ fn plugin_manifest_wire(manifest: &PluginManifest) -> Option<serde_json::Value> 
                     return None;
                 }
                 let mut item = serde_json::Map::new();
-                item.insert("event".to_string(), serde_json::Value::String(event.to_string()));
+                item.insert(
+                    "event".to_string(),
+                    serde_json::Value::String(event.to_string()),
+                );
                 if let Some(matcher) = hook.get("pattern").and_then(|v| v.as_str()) {
                     item.insert("matcher".to_string(), serde_json::json!(matcher));
                 }
-                item.insert(
-                    "command".to_string(),
-                    hook.get("command")?.clone(),
-                );
+                item.insert("command".to_string(), hook.get("command")?.clone());
                 if let Some(timeout_ms) = hook.get("timeout_ms").and_then(|v| v.as_u64())
                     && timeout_ms > 0
                 {
@@ -2014,16 +2033,17 @@ fn summary_from_loaded(loaded: &LoadedPlugin) -> PluginSummary {
     let mcp_server_count = manifest
         .and_then(|m| m.mcp_servers.as_ref())
         .map_or(0, |servers| servers.len());
-    let enabled_mcp_server_count = manifest
-        .and_then(|m| m.mcp_servers.as_ref())
-        .map_or(0, |servers| {
-            servers
-                .iter()
-                .filter(|(name, config)| {
-                    is_mcp_server_effectively_enabled(&loaded.record, name, config)
-                })
-                .count()
-        });
+    let enabled_mcp_server_count =
+        manifest
+            .and_then(|m| m.mcp_servers.as_ref())
+            .map_or(0, |servers| {
+                servers
+                    .iter()
+                    .filter(|(name, config)| {
+                        is_mcp_server_effectively_enabled(&loaded.record, name, config)
+                    })
+                    .count()
+            });
     let skill_count = discovered_skill_count(&id, manifest);
     PluginSummary {
         display_name: manifest
@@ -2037,11 +2057,16 @@ fn summary_from_loaded(loaded: &LoadedPlugin) -> PluginSummary {
         skill_count,
         mcp_server_count,
         enabled_mcp_server_count,
-        hook_count: manifest.and_then(|m| m.hooks.as_ref()).map_or(0, |h| h.len()),
-        command_count: manifest.and_then(|m| m.commands.as_ref()).map_or(0, |c| c.len()),
-        has_errors: loaded.diagnostics.iter().any(|d| {
-            d.severity == crate::manifest::PluginDiagnosticSeverity::Error
-        }),
+        hook_count: manifest
+            .and_then(|m| m.hooks.as_ref())
+            .map_or(0, |h| h.len()),
+        command_count: manifest
+            .and_then(|m| m.commands.as_ref())
+            .map_or(0, |c| c.len()),
+        has_errors: loaded
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == crate::manifest::PluginDiagnosticSeverity::Error),
         source: plugin_source_kind(&loaded.record.source),
         original_source: loaded.record.original_source.clone(),
         github: github_metadata(&loaded.record),
@@ -2097,9 +2122,7 @@ fn collect_skill_names(dir: &Path, out: &mut HashSet<String>) {
             has_skill_md = true;
         }
     }
-    if has_skill_md
-        && let Some(name) = dir.file_name().and_then(|name| name.to_str())
-    {
+    if has_skill_md && let Some(name) = dir.file_name().and_then(|name| name.to_str()) {
         out.insert(name.to_string());
     }
     for subdir in subdirs {
@@ -2120,10 +2143,7 @@ fn info_from_loaded(loaded: &LoadedPlugin) -> PluginInfoView {
             .manifest_path
             .as_ref()
             .map(|p| p.display().to_string()),
-        manifest: loaded
-            .manifest
-            .as_ref()
-            .and_then(plugin_manifest_wire),
+        manifest: loaded.manifest.as_ref().and_then(plugin_manifest_wire),
         mcp_servers: mcp_servers_info(loaded),
         shadowed_manifest_path: loaded
             .shadowed_manifest_path
@@ -2557,7 +2577,8 @@ mod tests {
     #[tokio::test]
     async fn should_treat_legacy_record_commit_as_sha_when_it_is_40_hex() {
         let record = github_record("legacy-sha", "user/repo", Some(SHA), None, None);
-        let (_dir, manager) = manager_with_legacy_records(Arc::new(StubResolver::default()), &[record]);
+        let (_dir, manager) =
+            manager_with_legacy_records(Arc::new(StubResolver::default()), &[record]);
 
         let statuses = manager.check_updates().await;
         assert_eq!(statuses.len(), 1);
@@ -2757,7 +2778,13 @@ mod tests {
         manager.remove("test-plugin").expect("remove");
 
         // The managed directory stays on disk (the TS remove, item C2)…
-        assert!(plugins_dir.path().join("managed").join("test-plugin").is_dir());
+        assert!(
+            plugins_dir
+                .path()
+                .join("managed")
+                .join("test-plugin")
+                .is_dir()
+        );
 
         // …while the record is gone.
         let list = manager.list();
@@ -2892,10 +2919,11 @@ mod tests {
 
         let servers = manager.enabled_mcp_servers();
         let config = &servers["plugin-mcp-plugin:my-server"];
-        let expected_root = std::fs::canonicalize(plugins_dir.path().join("managed").join("mcp-plugin"))
-            .expect("canonicalize the managed root")
-            .display()
-            .to_string();
+        let expected_root =
+            std::fs::canonicalize(plugins_dir.path().join("managed").join("mcp-plugin"))
+                .expect("canonicalize the managed root")
+                .display()
+                .to_string();
         let expected_home = plugins_dir
             .path()
             .parent()
@@ -2923,7 +2951,11 @@ mod tests {
             serde_json::json!(expected_root),
             "MIRRI_PLUGIN_ROOT is the plugin root"
         );
-        assert_eq!(env["MY_VAR"], serde_json::json!("mine"), "manifest env is preserved");
+        assert_eq!(
+            env["MY_VAR"],
+            serde_json::json!("mine"),
+            "manifest env is preserved"
+        );
         assert_ne!(
             env["MIRRICODE_HOME"],
             serde_json::json!("manifest-home"),

@@ -817,7 +817,7 @@ mod tests {
                 let ctx = ExecutableToolContext {
                     approval_metadata: None,
                     wait_registry: None,
-            turn_origin: Default::default(),
+                    turn_origin: Default::default(),
                     turn_id: "t1".to_string(),
                     tool_call_id: "tc1".to_string(),
                     cancel: CancelToken::new(),
@@ -866,7 +866,7 @@ mod tests {
                 let ctx = ExecutableToolContext {
                     approval_metadata: None,
                     wait_registry: None,
-            turn_origin: Default::default(),
+                    turn_origin: Default::default(),
                     turn_id: "t1".to_string(),
                     tool_call_id: "tc1".to_string(),
                     cancel: CancelToken::new(),
@@ -913,7 +913,7 @@ mod tests {
                 let ctx = ExecutableToolContext {
                     approval_metadata: None,
                     wait_registry: None,
-            turn_origin: Default::default(),
+                    turn_origin: Default::default(),
                     turn_id: "t1".to_string(),
                     tool_call_id: "tc1".to_string(),
                     cancel: CancelToken::new(),

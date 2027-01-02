@@ -343,10 +343,7 @@ pub fn full_metadata_patch(metadata: &SessionMetadata) -> MetadataPatch {
 /// (the `SessionMetaUpdated` write-through, the close flush, the materialize
 /// refresh) goes through THIS builder, so a snapshot write never reverts the
 /// row's halt flag to a stale value.
-pub fn session_metadata_patch(
-    metadata: &SessionMetadata,
-    session: &SessionScope,
-) -> MetadataPatch {
+pub fn session_metadata_patch(metadata: &SessionMetadata, session: &SessionScope) -> MetadataPatch {
     MetadataPatch {
         halted: Some(session.is_halted()),
         ..full_metadata_patch(metadata)
@@ -432,10 +429,7 @@ pub fn session_scope_config_from(server_config: &ServerConfig) -> SessionScopeCo
         // P-006 M1: the `[command-fence]` section the command faces decide
         // against. Absent → the resolver reads the default (dark) config, so
         // the section is only materialized when the file carries one.
-        command_fence_config: server_config
-            .command_fence
-            .clone()
-            .map(std::sync::Arc::new),
+        command_fence_config: server_config.command_fence.clone().map(std::sync::Arc::new),
         // SDR-011: the `[progressive-disclosure]` tier the session's agents
         // run their tool table under. Resolved (absent → the default: on, no
         // resident servers) because the tier is always in force, unlike the
@@ -880,14 +874,14 @@ impl SessionManager {
     ) -> SessionResult<Arc<SessionScope>> {
         let session_id = SessionId::new(format!("session-{}", Uuid::new_v4()));
         self.create_session_inner(CreateSessionInputs {
-        session_id,
-        metadata,
-        config,
-        session_start_source: Some("startup"),
-        lazy: false,
-        workspace_root_override: None,
-    })
-            .await
+            session_id,
+            metadata,
+            config,
+            session_start_source: Some("startup"),
+            lazy: false,
+            workspace_root_override: None,
+        })
+        .await
     }
 
     /// Create a new session with **deferred physical body** (SDR-004 lazy
@@ -909,14 +903,14 @@ impl SessionManager {
     ) -> SessionResult<Arc<SessionScope>> {
         let session_id = SessionId::new(format!("session-{}", Uuid::new_v4()));
         self.create_session_inner(CreateSessionInputs {
-        session_id,
-        metadata,
-        config,
-        session_start_source: Some("startup"),
-        lazy: true,
-        workspace_root_override: None,
-    })
-            .await
+            session_id,
+            metadata,
+            config,
+            session_start_source: Some("startup"),
+            lazy: true,
+            workspace_root_override: None,
+        })
+        .await
     }
 
     /// The [`Self::create_session_lazy`] variant that roots the session's
@@ -931,13 +925,13 @@ impl SessionManager {
     ) -> SessionResult<Arc<SessionScope>> {
         let session_id = SessionId::new(format!("session-{}", Uuid::new_v4()));
         self.create_session_inner(CreateSessionInputs {
-        session_id,
-        metadata,
-        config,
-        session_start_source: Some("startup"),
-        lazy: true,
-        workspace_root_override: workspace_root,
-    })
+            session_id,
+            metadata,
+            config,
+            session_start_source: Some("startup"),
+            lazy: true,
+            workspace_root_override: workspace_root,
+        })
         .await
     }
 
@@ -958,13 +952,13 @@ impl SessionManager {
     ) -> SessionResult<Arc<SessionScope>> {
         let session_id = SessionId::new(format!("session-{}", Uuid::new_v4()));
         self.create_session_inner(CreateSessionInputs {
-        session_id,
-        metadata,
-        config,
-        session_start_source: Some("startup"),
-        lazy: false,
-        workspace_root_override: workspace_root,
-    })
+            session_id,
+            metadata,
+            config,
+            session_start_source: Some("startup"),
+            lazy: false,
+            workspace_root_override: workspace_root,
+        })
         .await
     }
 
@@ -980,14 +974,14 @@ impl SessionManager {
         config: SessionScopeConfig,
     ) -> SessionResult<Arc<SessionScope>> {
         self.create_session_inner(CreateSessionInputs {
-        session_id,
-        metadata,
-        config,
-        session_start_source: Some("startup"),
-        lazy: false,
-        workspace_root_override: None,
-    })
-            .await
+            session_id,
+            metadata,
+            config,
+            session_start_source: Some("startup"),
+            lazy: false,
+            workspace_root_override: None,
+        })
+        .await
     }
 
     /// Shared session-creation path for [`create_session`](Self::create_session)
@@ -1006,8 +1000,18 @@ impl SessionManager {
     /// explicit directory instead of the workspace cwd (the cron run
     /// spawner's task-workdir face, ADR-019 / VU14 review Major 3); the
     /// caller owns validating it stays inside the workspace root.
-    async fn create_session_inner(&self, inputs: CreateSessionInputs<'_>) -> SessionResult<Arc<SessionScope>> {
-        let CreateSessionInputs { session_id, mut metadata, config, session_start_source, lazy, workspace_root_override } = inputs;
+    async fn create_session_inner(
+        &self,
+        inputs: CreateSessionInputs<'_>,
+    ) -> SessionResult<Arc<SessionScope>> {
+        let CreateSessionInputs {
+            session_id,
+            mut metadata,
+            config,
+            session_start_source,
+            lazy,
+            workspace_root_override,
+        } = inputs;
         // Creating (or re-creating under a fixed id) clears any close
         // record for this session — it is live again.
         self.closed_ids
@@ -1318,12 +1322,11 @@ impl SessionManager {
         // layer may have derived lineage already.
         let source_metadata = source_session.metadata().await;
         if new_metadata.cache_root_id.is_none() {
-            new_metadata.cache_root_id = Some(
-                crate::session::fork_pipeline::resolve_fork_cache_root(
+            new_metadata.cache_root_id =
+                Some(crate::session::fork_pipeline::resolve_fork_cache_root(
                     source_metadata.cache_root_id.as_deref(),
                     source_session_id.as_str(),
-                ),
-            );
+                ));
         }
         // F3: merge the fork's custom dict — the v2 `forkCustomMetadata`
         // semantics: the SOURCE's `custom` is the base, the
@@ -1374,12 +1377,12 @@ impl SessionManager {
         // before the success return.
         match self
             .land_fork_pipeline(LandForkPipelineInputs {
-        source_session,
-        source_agent,
-        forked_ops: &forked_ops,
-        new_metadata,
-        fork_scope_config,
-    })
+                source_session,
+                source_agent,
+                forked_ops: &forked_ops,
+                new_metadata,
+                fork_scope_config,
+            })
             .await
         {
             Ok((new_session, appended_ops)) => {
@@ -1411,17 +1414,26 @@ impl SessionManager {
     /// caller wraps it in the atomic-landing rollback, so any error here
     /// tears the target down to zero residue (see
     /// [`Self::rollback_failed_fork`]).
-    async fn land_fork_pipeline(&self, inputs: LandForkPipelineInputs<'_>) -> SessionResult<(Arc<SessionScope>, usize)> {
-        let LandForkPipelineInputs { source_session, source_agent, forked_ops, new_metadata, fork_scope_config } = inputs;
+    async fn land_fork_pipeline(
+        &self,
+        inputs: LandForkPipelineInputs<'_>,
+    ) -> SessionResult<(Arc<SessionScope>, usize)> {
+        let LandForkPipelineInputs {
+            source_session,
+            source_agent,
+            forked_ops,
+            new_metadata,
+            fork_scope_config,
+        } = inputs;
         let new_session = self
             .create_session_inner(CreateSessionInputs {
-        session_id: SessionId::new(format!("session-{}", Uuid::new_v4())),
-        metadata: new_metadata,
-        config: fork_scope_config,
-        session_start_source: None,
-        lazy: false,
-        workspace_root_override: None,
-    })
+                session_id: SessionId::new(format!("session-{}", Uuid::new_v4())),
+                metadata: new_metadata,
+                config: fork_scope_config,
+                session_start_source: None,
+                lazy: false,
+                workspace_root_override: None,
+            })
             .await?;
 
         // From here on, every failure must roll the target back. The guard
@@ -2671,7 +2683,6 @@ mod restore;
 use restore::{fire_session_end_hook, fire_session_start_hook};
 #[cfg(test)]
 pub(crate) use restore::{parse_goal_budget, parse_goal_status, parse_permission_mode};
-
 
 /// The wire name of a pin color (the bare snake_case name the row column
 /// and both SessionViews carry — not the JSON-quoted form).

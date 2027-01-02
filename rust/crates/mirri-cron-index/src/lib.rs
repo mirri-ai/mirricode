@@ -1,8 +1,8 @@
 //! The scheduled-tasks SQLite index (ADR-020): one engine-rooted database,
 //! one `scheduled_tasks` row per task, `workspace_id` as a plain column.
+use rusqlite::Connection;
 use std::path::Path;
 use std::sync::Mutex;
-use rusqlite::Connection;
 
 /// Schema version this build writes (PRAGMA user_version). History:
 /// - 1 — the ADR-020 initial shape.
@@ -36,7 +36,7 @@ pub struct ScheduledTaskRow {
     pub next_fire_at: Option<String>, // RFC3339 fixed-width text
     pub paused: bool,
     pub created_at: String, // RFC3339 fixed-width text
-    pub body: String,      // full task JSON (serde form)
+    pub body: String,       // full task JSON (serde form)
 }
 
 impl CronIndex {
@@ -60,7 +60,9 @@ impl CronIndex {
         conn.pragma_update(None, "busy_timeout", 5_000)?;
         conn.execute_batch(SCHEMA)?;
         Self::migrate(&conn)?;
-        Ok(Self { conn: Mutex::new(conn) })
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
     }
 
     fn migrate(conn: &Connection) -> anyhow::Result<()> {
@@ -84,12 +86,23 @@ impl CronIndex {
                paused = excluded.paused,
                created_at = excluded.created_at,
                body = excluded.body",
-            rusqlite::params![row.id, row.workspace_id, row.next_fire_at, row.paused, row.created_at, row.body],
+            rusqlite::params![
+                row.id,
+                row.workspace_id,
+                row.next_fire_at,
+                row.paused,
+                row.created_at,
+                row.body
+            ],
         )?;
         Ok(())
     }
 
-    pub fn get_task(&self, workspace_id: &str, id: &str) -> anyhow::Result<Option<ScheduledTaskRow>> {
+    pub fn get_task(
+        &self,
+        workspace_id: &str,
+        id: &str,
+    ) -> anyhow::Result<Option<ScheduledTaskRow>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT id, workspace_id, next_fire_at, paused, created_at, body
@@ -138,10 +151,17 @@ impl CronIndex {
     /// Transactional whole-workspace replace (the write-through primitive
     /// `WorkspaceCronManager` uses): one transaction covers inserts, updates
     /// AND deletions — a mid-write crash leaves the workspace untouched.
-    pub fn replace_workspace(&self, workspace_id: &str, rows: &[ScheduledTaskRow]) -> anyhow::Result<()> {
+    pub fn replace_workspace(
+        &self,
+        workspace_id: &str,
+        rows: &[ScheduledTaskRow],
+    ) -> anyhow::Result<()> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
-        tx.execute("DELETE FROM scheduled_tasks WHERE workspace_id = ?1", rusqlite::params![workspace_id])?;
+        tx.execute(
+            "DELETE FROM scheduled_tasks WHERE workspace_id = ?1",
+            rusqlite::params![workspace_id],
+        )?;
         for row in rows {
             tx.execute(
                 "INSERT INTO scheduled_tasks (id, workspace_id, next_fire_at, paused, created_at, body)
@@ -168,24 +188,39 @@ impl CronIndex {
         {
             let conn = self.conn.lock().unwrap();
             conn.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY NOT NULL, value INTEGER NOT NULL)", [])?;
-            let done: bool = conn.query_row(
-                "SELECT value FROM meta WHERE key = 'legacy_import_done'",
-                [], |r| Ok(r.get::<_, i64>(0)? == 1),
-            ).unwrap_or(false);
-            if done { return Ok(0); }
+            let done: bool = conn
+                .query_row(
+                    "SELECT value FROM meta WHERE key = 'legacy_import_done'",
+                    [],
+                    |r| Ok(r.get::<_, i64>(0)? == 1),
+                )
+                .unwrap_or(false);
+            if done {
+                return Ok(0);
+            }
         }
         let mut imported = 0usize;
         for (workspace_id, bucket_dir) in buckets {
             let path = bucket_dir.join("cron").join("tasks.json");
-            let Ok(raw) = std::fs::read_to_string(&path) else { continue };
-            let Ok(doc) = serde_json::from_str::<serde_json::Value>(&raw) else { continue };
-            let Some(tasks) = doc.get("tasks").and_then(|t| t.as_array()) else { continue };
+            let Ok(raw) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(doc) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                continue;
+            };
+            let Some(tasks) = doc.get("tasks").and_then(|t| t.as_array()) else {
+                continue;
+            };
             let runs = doc.get("runs").cloned().unwrap_or(serde_json::json!({}));
             for task in tasks {
-                let Some(id) = task.get("id").and_then(|v| v.as_str()) else { continue };
+                let Some(id) = task.get("id").and_then(|v| v.as_str()) else {
+                    continue;
+                };
                 // dirty-data guard: a row without created_at never lands
                 // (an empty string would pollute the created_at DESC index)
-                let Some(created_at) = task.get("created_at").and_then(|v| v.as_str()) else { continue };
+                let Some(created_at) = task.get("created_at").and_then(|v| v.as_str()) else {
+                    continue;
+                };
                 let ws = task
                     .get("workspaceId")
                     .and_then(|v| v.as_str())
@@ -197,8 +232,14 @@ impl CronIndex {
                 self.upsert_task(&ScheduledTaskRow {
                     id: id.to_string(),
                     workspace_id: ws.to_string(),
-                    next_fire_at: task.get("next_fire_at").and_then(|v| v.as_str()).map(str::to_string),
-                    paused: task.get("paused").and_then(|v| v.as_bool()).unwrap_or(false),
+                    next_fire_at: task
+                        .get("next_fire_at")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
+                    paused: task
+                        .get("paused")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
                     created_at: created_at.to_string(),
                     body: serde_json::to_string(&body)?,
                 })?;
@@ -208,8 +249,10 @@ impl CronIndex {
         // The flag is set ONLY after the whole import succeeded — a mid-import
         // error leaves it unset so the next boot retries (partial data would
         // otherwise be frozen as-is).
-        self.conn.lock().unwrap()
-            .execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('legacy_import_done', 1)", [])?;
+        self.conn.lock().unwrap().execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('legacy_import_done', 1)",
+            [],
+        )?;
         Ok(imported)
     }
 }
@@ -237,9 +280,11 @@ mod tests {
             .conn
             .lock()
             .unwrap()
-            .query_row("SELECT name FROM sqlite_master WHERE type='table' AND name='scheduled_tasks'", [], |r| {
-                Ok((r.get(0)?,))
-            })
+            .query_row(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='scheduled_tasks'",
+                [],
+                |r| Ok((r.get(0)?,)),
+            )
             .unwrap();
         assert_eq!(name, "scheduled_tasks");
     }
@@ -272,7 +317,10 @@ mod tests {
         assert_eq!(all[2].workspace_id, "ws-b");
 
         let ws_a = index.list_workspace("ws-a").unwrap();
-        assert_eq!(ws_a.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["t1", "t3"]);
+        assert_eq!(
+            ws_a.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["t1", "t3"]
+        );
 
         assert_eq!(index.get_task("ws-b", "t2").unwrap().unwrap().id, "t2");
         assert!(index.get_task("ws-b", "t1").unwrap().is_none());
@@ -301,8 +349,15 @@ mod tests {
         index.upsert_task(&row("t2", "ws-a")).unwrap();
 
         // replace: t1 updated, t2 gone, t9 added — one transaction
-        index.replace_workspace("ws-a", &[row("t1", "ws-a"), row("t9", "ws-a")]).unwrap();
-        let ids: Vec<String> = index.list_workspace("ws-a").unwrap().into_iter().map(|r| r.id).collect();
+        index
+            .replace_workspace("ws-a", &[row("t1", "ws-a"), row("t9", "ws-a")])
+            .unwrap();
+        let ids: Vec<String> = index
+            .list_workspace("ws-a")
+            .unwrap()
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
         assert_eq!(ids, ["t1", "t9"]);
     }
 
@@ -330,7 +385,9 @@ mod tests {
         std::fs::write(cron_dir.join("tasks.json"), legacy).unwrap();
 
         let index = CronIndex::open(&dir.path().join("cron-index.db")).unwrap();
-        let imported = index.import_legacy_json_once(&[("ws-legacy".into(), ws_dir.clone())]).unwrap();
+        let imported = index
+            .import_legacy_json_once(&[("ws-legacy".into(), ws_dir.clone())])
+            .unwrap();
 
         assert_eq!(imported, 1);
         let rows = index.list_workspace("ws-legacy").unwrap();
@@ -343,7 +400,12 @@ mod tests {
         // the persisted flag makes the SECOND import a no-op — the frozen
         // archive must never override rows that evolved since (deleted
         // tasks stay deleted; runs written since survive).
-        assert_eq!(index.import_legacy_json_once(&[("ws-legacy".into(), ws_dir)]).unwrap(), 0);
+        assert_eq!(
+            index
+                .import_legacy_json_once(&[("ws-legacy".into(), ws_dir)])
+                .unwrap(),
+            0
+        );
         assert_eq!(index.list_workspace("ws-legacy").unwrap().len(), 1);
     }
 
@@ -352,7 +414,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ws_dir = dir.path().join("ws-dirty");
         std::fs::create_dir_all(ws_dir.join("cron")).unwrap();
-        std::fs::write(ws_dir.join("cron").join("tasks.json"), r#"{
+        std::fs::write(
+            ws_dir.join("cron").join("tasks.json"),
+            r#"{
             "version": 1,
             "tasks": [
                 {"id": "no-created-at", "cron": "0 9 * * *", "prompt": "x",
@@ -362,10 +426,17 @@ mod tests {
                  "scope": "workspace", "workspaceId": "ws-dirty"}
             ],
             "runs": {}, "proposals": []
-        }"#).unwrap();
+        }"#,
+        )
+        .unwrap();
 
         let index = CronIndex::open(&dir.path().join("cron-index.db")).unwrap();
-        assert_eq!(index.import_legacy_json_once(&[("ws-dirty".into(), ws_dir)]).unwrap(), 1);
+        assert_eq!(
+            index
+                .import_legacy_json_once(&[("ws-dirty".into(), ws_dir)])
+                .unwrap(),
+            1
+        );
         let rows = index.list_workspace("ws-dirty").unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].id, "healthy");

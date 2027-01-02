@@ -27,7 +27,7 @@ impl PlanModeInjector {
 }
 
 const PLAN_FULL_REMINDER: &str = "\
-Plan mode is active. You MUST NOT make any edits or otherwise make changes to the system. Only the read-only tools (Read, Grep, Glob) and AskUserQuestion are permitted (AskUserQuestion is denied in auto mode — go straight to ExitPlanMode there); Bash, Write, Edit, and every other tool are denied until the plan is approved. This supersedes any other instructions you have received.
+Plan mode is active. You MUST NOT make any edits or otherwise make changes to the system. Only the read-only tools (Read, Grep, Glob) and AskUserQuestion are permitted (AskUserQuestion is denied in auto mode — go straight to ExitPlanMode there); Bash, Write, StrReplace, and every other tool are denied until the plan is approved. This supersedes any other instructions you have received.
 
 Workflow:
   1. Understand — explore the codebase with Glob, Grep, Read.

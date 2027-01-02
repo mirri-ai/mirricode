@@ -29,9 +29,9 @@ mod t8_mcp_tests;
 mod t9_session_title_tests;
 mod t_session_consistency_tests;
 
-use crate::embedded_server::task_driver::DeliverDueNotificationsInputs;
 use super::mcp_config_handlers::{McpConfigScope, desired_configs_for_scope};
 use super::*;
+use crate::embedded_server::task_driver::DeliverDueNotificationsInputs;
 use futures::StreamExt;
 
 use mirri_core::EngineResult;
@@ -12115,7 +12115,10 @@ async fn should_fence_a_bang_command_write_outside_the_workspace_when_yolo_and_f
         .expect("shell.run must dispatch");
 
     // Then
-    assert_eq!(result["isError"], true, "the denied write must fail: {result}");
+    assert_eq!(
+        result["isError"], true,
+        "the denied write must fail: {result}"
+    );
     assert!(
         result["stderr"]
             .as_str()
@@ -12163,7 +12166,10 @@ async fn should_allow_a_bang_command_write_inside_the_workspace_when_yolo_and_fl
         .expect("shell.run must dispatch");
 
     // Then
-    assert_eq!(result["isError"], false, "the workspace write must pass: {result}");
+    assert_eq!(
+        result["isError"], false,
+        "the workspace write must pass: {result}"
+    );
     assert!(target.exists(), "the inside write must land");
 }
 
@@ -17871,10 +17877,12 @@ async fn should_serve_the_tool_select_tools_loaded_when_the_turn_runs_through_th
         tools.set_disclosure(true);
         tools.register_mcp_tool(
             "host-srv".to_string(),
-            Arc::new(crate::embedded_server::tests::hc_hang_settlement_tests::FastTool::new(
-                "mcp__host-srv__serving-probe",
-                "serving probe ran",
-            )),
+            Arc::new(
+                crate::embedded_server::tests::hc_hang_settlement_tests::FastTool::new(
+                    "mcp__host-srv__serving-probe",
+                    "serving probe ran",
+                ),
+            ),
         );
     }
     drop(agent);
@@ -17973,10 +17981,12 @@ async fn should_reset_the_disclosure_loads_when_a_manual_compaction_lands() {
         tools.set_disclosure(true);
         tools.register_mcp_tool(
             "reset-srv".to_string(),
-            Arc::new(crate::embedded_server::tests::hc_hang_settlement_tests::FastTool::new(
-                loaded_name,
-                "probe ran",
-            )),
+            Arc::new(
+                crate::embedded_server::tests::hc_hang_settlement_tests::FastTool::new(
+                    loaded_name,
+                    "probe ran",
+                ),
+            ),
         );
         tools.load_mcp_tool(loaded_name);
         assert!(
@@ -21521,7 +21531,7 @@ async fn should_inject_plugin_session_start_reminder_once_on_first_user_turn() {
     );
     assert!(
         reminders[0].contains(
-            "<kimi-plugin-instructions plugin=\"demo-plugin\">\nAlways be helpful.\n</kimi-plugin-instructions>"
+            "<mirri-plugin-instructions plugin=\"demo-plugin\">\nAlways be helpful.\n</mirri-plugin-instructions>"
         ),
         "the instructions must ride the block: {}",
         reminders[0]
@@ -35910,11 +35920,9 @@ api_key = "sk-kimi"
     // And a subsequent struct-path save over the import's output (the
     // config.set / settings-page write path) keeps the file loadable —
     // no alias spelling resurrected next to the canonical one
-    let reloaded = ServerConfig::load_without_env(
-        &tmp.path().join("config.toml"),
-        &mirri_os::LocalSyncFs,
-    )
-    .expect("the imported config must reload");
+    let reloaded =
+        ServerConfig::load_without_env(&tmp.path().join("config.toml"), &mirri_os::LocalSyncFs)
+            .expect("the imported config must reload");
     let round_tripped = reloaded.to_toml_string().expect("round trip serializes");
     assert!(
         !round_tripped.contains("thinkingOff"),
@@ -36815,7 +36823,7 @@ async fn should_persist_activation_and_drive_turn_when_agent_activate_skill_is_d
     // adapter, so a substring match over the full JSON is the robust form)
     let first_call = serde_json::to_string(&mock.messages_of_call(0)).unwrap_or_default();
     assert!(
-        first_call.contains("<kimi-skill-loaded name=\\\"commit\\\" trigger=\\\"user-slash\\\""),
+        first_call.contains("<mirri-skill-loaded name=\\\"commit\\\" trigger=\\\"user-slash\\\""),
         "the LLM must see the rendered skill prompt: {first_call}"
     );
 }
@@ -37071,7 +37079,7 @@ async fn should_activate_inline_skill_when_message_carries_a_reference() {
     );
     let first_call = serde_json::to_string(&mock.messages_of_call(0)).unwrap_or_default();
     assert!(
-        first_call.contains("<kimi-skill-loaded name=\\\"alpha\\\" trigger=\\\"user-inline\\\""),
+        first_call.contains("<mirri-skill-loaded name=\\\"alpha\\\" trigger=\\\"user-inline\\\""),
         "the LLM must see the inline activation wrap: {first_call}"
     );
     assert!(
@@ -37276,7 +37284,7 @@ async fn should_leave_inline_reference_as_plain_text_when_skill_is_disabled() {
         "disabled skill's reference stays verbatim: {call}"
     );
     assert!(
-        !call.contains("<kimi-skill-loaded"),
+        !call.contains("<mirri-skill-loaded"),
         "no wrap for a disabled skill: {call}"
     );
 }
@@ -37536,6 +37544,7 @@ async fn builtin_inline_skill_server(
                 plugin: None,
                 disable_model_invocation: false,
                 is_sub_skill: false,
+                argument_names: Vec::new(),
             },
             content: "---\ndescription: builtin helper\n---\nAlways use the builtin path.",
         }]);
@@ -37574,7 +37583,7 @@ async fn should_activate_builtin_inline_skill_when_message_carries_a_builtin_tar
     let first_call = serde_json::to_string(&mock.messages_of_call(0)).unwrap_or_default();
     assert!(
         first_call
-            .contains("<kimi-skill-loaded name=\\\"update-config\\\" trigger=\\\"user-inline\\\""),
+            .contains("<mirri-skill-loaded name=\\\"update-config\\\" trigger=\\\"user-inline\\\""),
         "the LLM must see the builtin activation wrap: {first_call}"
     );
     assert!(
@@ -37685,6 +37694,7 @@ async fn should_skip_inline_activation_when_the_skill_disallows_model_invocation
                 plugin: None,
                 disable_model_invocation: true,
                 is_sub_skill: true,
+                argument_names: Vec::new(),
             },
             content: "---\ndescription: review helper\n---\nReview the work.",
         }]);
@@ -37719,12 +37729,12 @@ async fn should_skip_inline_activation_when_the_skill_disallows_model_invocation
     // link in the body (no `[name]` marker, no wrap)
     let call = serde_json::to_string(&mock.messages_of_call(0)).unwrap_or_default();
     assert_eq!(
-        call.matches("<kimi-skill-loaded").count(),
+        call.matches("<mirri-skill-loaded").count(),
         1,
         "only the invocable builtin wraps: {call}"
     );
     assert!(
-        call.contains("<kimi-skill-loaded name=\\\"update-config\\\" trigger=\\\"user-inline\\\""),
+        call.contains("<mirri-skill-loaded name=\\\"update-config\\\" trigger=\\\"user-inline\\\""),
         "the invocable builtin must still wrap: {call}"
     );
     assert!(
@@ -40810,10 +40820,10 @@ async fn should_block_a_read_outside_the_workspace_when_permission_mode_is_manua
     // Tool layer: an outside absolute path is no longer a tool error — it
     // yields a runnable execution (authorization is the chain's job now).
     // Direct execution bypasses the pipeline's preflight hoisting, so the
-    // canonical `reads[]` shape is mandatory (SDR-001).
+    // canonical top-level `path` (legacy `reads[]` hoisted in the normal pipeline).
     let read_tool = agent_tool(&main_agent, "Read");
     let execution = read_tool
-        .resolve_execution(json!({ "reads": [{ "path": outside_file.to_string_lossy() }] }))
+        .resolve_execution(json!({ "path": outside_file.to_string_lossy() }))
         .expect("resolve");
     let ToolExecution::Runnable { .. } = execution else {
         panic!("an outside absolute path must yield a runnable execution, not a tool-layer error");
@@ -40920,7 +40930,9 @@ async fn should_let_the_read_tool_read_from_an_additional_dir_when_add_additiona
         .expect("the main agent exists");
     let read_tool = agent_tool(&main_agent, "Read");
     let execution = read_tool
-        .resolve_execution(json!({ "reads": [{ "path": extra_dir.join("note.txt").to_string_lossy() }] }))
+        .resolve_execution(
+            json!({ "path": extra_dir.join("note.txt").to_string_lossy() }),
+        )
         .expect("resolve");
     let ToolExecution::Runnable { execute, .. } = execution else {
         panic!("expected a runnable execution for a file inside the additional dir");
@@ -41501,7 +41513,8 @@ async fn should_let_the_edit_tool_edit_in_an_additional_dir_when_add_additional_
     let execution = edit_tool
         .resolve_execution(json!({
             "path": extra_dir.join("edit.txt").to_string_lossy(),
-            "changes": [{ "old": "alpha", "new": "beta" }]
+            "old_string": "alpha",
+            "new_string": "beta"
         }))
         .expect("resolve");
     let ToolExecution::Runnable { execute, .. } = execution else {
@@ -41577,7 +41590,9 @@ async fn should_keep_the_additional_dirs_effective_for_file_tools_when_the_sessi
         .expect("the resumed main agent exists");
     let read_tool = agent_tool(&main_agent, "Read");
     let execution = read_tool
-        .resolve_execution(json!({ "reads": [{ "path": extra_dir.join("note.txt").to_string_lossy() }] }))
+        .resolve_execution(
+            json!({ "path": extra_dir.join("note.txt").to_string_lossy() }),
+        )
         .expect("resolve");
     let ToolExecution::Runnable { execute, .. } = execution else {
         panic!("expected a runnable execution for a file inside the persisted additional dir");
@@ -41639,7 +41654,9 @@ async fn should_admit_persisted_additional_dirs_for_file_tools_when_a_session_is
         .expect("the main agent exists");
     let read_tool = agent_tool(&main_agent, "Read");
     let execution = read_tool
-        .resolve_execution(json!({ "reads": [{ "path": extra_dir.join("note.txt").to_string_lossy() }] }))
+        .resolve_execution(
+            json!({ "path": extra_dir.join("note.txt").to_string_lossy() }),
+        )
         .expect("resolve");
     let ToolExecution::Runnable { execute, .. } = execution else {
         panic!("expected a runnable execution for a file inside the persisted additional dir");
@@ -46057,7 +46074,7 @@ async fn should_activate_a_builtin_skill_through_the_user_slash_path_when_agent_
     // activation tests use)
     let first_call = serde_json::to_string(&mock.messages_of_call(0)).unwrap_or_default();
     assert!(
-        first_call.contains(r#"<kimi-skill-loaded name=\"write-goal\" trigger=\"user-slash\""#),
+        first_call.contains(r#"<mirri-skill-loaded name=\"write-goal\" trigger=\"user-slash\""#),
         "the LLM must see the rendered builtin skill prompt: {first_call}"
     );
     assert!(

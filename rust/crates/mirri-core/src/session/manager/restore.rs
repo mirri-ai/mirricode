@@ -186,8 +186,7 @@ impl SessionManager {
                 // the same predicate every auto-title guard consults. Only a
                 // rename that literally reuses the placeholder text loses the
                 // flag, an accepted edge (ledger: Task 6).
-                let is_custom_title =
-                    !crate::session::title::is_untitled_title(&record.title);
+                let is_custom_title = !crate::session::title::is_untitled_title(&record.title);
                 SessionMetadata {
                     title: record.title,
                     is_custom_title,
@@ -742,7 +741,10 @@ impl SessionManager {
         // same-second equal-size rewrite does not occur in practice.
         let fingerprint = Self::wire_log_fingerprint(self.sync_io.stat(&wire_log_path).ok());
         {
-            let cache = self.cron_replay_cache.lock().unwrap_or_else(|e| e.into_inner());
+            let cache = self
+                .cron_replay_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if let Some((cached_fingerprint, cached_tasks)) = cache.get(session_id.as_str())
                 && cached_fingerprint.as_ref() == fingerprint.as_ref()
             {
@@ -755,7 +757,10 @@ impl SessionManager {
         self.cron_replay_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(session_id.as_str().to_string(), (fingerprint, tasks.clone()));
+            .insert(
+                session_id.as_str().to_string(),
+                (fingerprint, tasks.clone()),
+            );
         Some(tasks)
     }
 
@@ -1392,11 +1397,9 @@ fn parse_effort(raw: &str) -> Option<crate::ThinkingEffort> {
     if trimmed.is_empty() {
         return None;
     }
-    serde_json::from_value::<crate::ThinkingEffort>(serde_json::Value::String(
-        trimmed.to_string(),
-    ))
-    .ok()
-    .or(Some(crate::ThinkingEffort::Custom(trimmed.to_string())))
+    serde_json::from_value::<crate::ThinkingEffort>(serde_json::Value::String(trimmed.to_string()))
+        .ok()
+        .or(Some(crate::ThinkingEffort::Custom(trimmed.to_string())))
 }
 
 /// Restore session-scoped state (goal + budget, plan mode, session
@@ -1535,7 +1538,9 @@ fn restore_session_scoped_state(agent: &Arc<AgentScope>, state: &AgentState) {
     restore_cron_tasks(&agent.cron(), &state.cron_tasks);
     // S9: the lineage chain cap count (SDR-106 A.6b) rides the reducer
     // state alongside the task table.
-    agent.cron().restore_lineage_count(state.cron_lineage_one_shot_created);
+    agent
+        .cron()
+        .restore_lineage_count(state.cron_lineage_one_shot_created);
     // C.4 (stage-1 batch-2): the held fires that were still waiting when
     // the session closed — restored so the reopen redelivers them on the
     // first idle tick instead of dropping the injections.

@@ -34,12 +34,9 @@ fn file_reference_summary(ops: &[mirri_proto::WireOp]) -> Option<Value> {
 /// A server over a throwaway workspace with a scripted LLM and a created
 /// session — the standard send-path test shape (`test_server` + one
 /// `session.create`).
-async fn reference_server(
-    mock: &Arc<ScriptedLlm>,
-) -> (EmbeddedServer, tempfile::TempDir, String) {
-    let (server, workspace) = test_server(Some(Arc::new(ScriptedLlmFactory::new(Arc::clone(
-        mock,
-    )))));
+async fn reference_server(mock: &Arc<ScriptedLlm>) -> (EmbeddedServer, tempfile::TempDir, String) {
+    let (server, workspace) =
+        test_server(Some(Arc::new(ScriptedLlmFactory::new(Arc::clone(mock)))));
     let created = server
         .call_method("session.create", json!({ "title": "file-reference" }))
         .await
@@ -56,11 +53,7 @@ async fn should_materialize_file_reference_into_turn_context() {
     mock.push_text("seen");
     let (server, workspace, session_id) = reference_server(&mock).await;
     std::fs::create_dir_all(workspace.path().join("src")).unwrap();
-    std::fs::write(
-        workspace.path().join("src/a.ts"),
-        "export const A = 1;",
-    )
-    .unwrap();
+    std::fs::write(workspace.path().join("src/a.ts"), "export const A = 1;").unwrap();
 
     // When the message carries one file reference
     server
@@ -81,7 +74,9 @@ async fn should_materialize_file_reference_into_turn_context() {
     let wrap_at = first_call
         .find("<file-reference path=\\\"src/a.ts\\\">")
         .expect("the LLM must see the file-reference wrap");
-    let body_at = first_call.find("看看这个").expect("the body must reach the LLM");
+    let body_at = first_call
+        .find("看看这个")
+        .expect("the body must reach the LLM");
     assert!(
         wrap_at < body_at,
         "the reference must precede the body: {first_call}"
@@ -143,7 +138,9 @@ async fn should_inject_directory_as_listing_with_cap() {
 
     let ops = read_all_wire_ops(&server, &session_id).await;
     let reference = file_reference_message(&ops).expect("file_reference wire message");
-    let text = reference["content"][0]["text"].as_str().expect("listing text");
+    let text = reference["content"][0]["text"]
+        .as_str()
+        .expect("listing text");
     assert!(
         text.starts_with("<file-reference path=\"tree\" kind=\"directory\">"),
         "the listing wrap names the directory: {text}"
@@ -192,7 +189,9 @@ async fn should_exclude_gitignored_children_from_listing() {
 
     let ops = read_all_wire_ops(&server, &session_id).await;
     let reference = file_reference_message(&ops).expect("file_reference wire message");
-    let text = reference["content"][0]["text"].as_str().expect("listing text");
+    let text = reference["content"][0]["text"]
+        .as_str()
+        .expect("listing text");
     assert!(
         text.contains("keep/"),
         "the kept directory is listed: {text}"
@@ -217,9 +216,7 @@ async fn should_inject_truncation_notice_for_large_file() {
     let mock = Arc::new(ScriptedLlm::new());
     mock.push_text("ok");
     let (server, workspace, session_id) = reference_server(&mock).await;
-    let big: String = (0..2000)
-        .map(|i| format!("line-{i}\n"))
-        .collect();
+    let big: String = (0..2000).map(|i| format!("line-{i}\n")).collect();
     std::fs::write(workspace.path().join("big.txt"), big).unwrap();
 
     server

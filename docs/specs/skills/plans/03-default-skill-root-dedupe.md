@@ -504,6 +504,12 @@ git commit -m "docs(skills): record TS dotfiles aliasing residual (ADR-011)"
 
 ---
 
+## 执行状态
+
+- **状态：** ✅ 已落地（主线代码树；对应 G10 / ADR-011）。
+- **证据：** `rust/crates/mirri-core/src/scope/workspace_scope.rs`（`default_skill_root_channels`、`dedupe_skill_roots`、`normalize_skill_root`）；`mirri-embedded/src/bootstrap.rs` 重放层统一去重；`should_let_every_source_beat_plugin_skills_when_replaying` 等回归。
+- **残余：** 显式 `extra_skill_dirs` / 插件根别名重叠仍可能跨源告警（ADR-011 已登记）。
+
 ## 任务依赖
 
 Task 1 → Task 2（串行，Task 2 消费 Task 1 的符号）→ Task 3（串行，验证依赖两者完成）。无并行机会。

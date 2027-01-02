@@ -1902,22 +1902,18 @@ impl AcpHandler {
                     engines.push(engine);
                 }
             };
-            for table in std::mem::take(
-                &mut *self
-                    .cwd_engines
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()),
-            )
-            .into_values()
-            .chain(
-                std::mem::take(
-                    &mut *self
-                        .session_engines
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()),
-                )
-                .into_values(),
-            )
+            for table in
+                std::mem::take(&mut *self.cwd_engines.lock().unwrap_or_else(|e| e.into_inner()))
+                    .into_values()
+                    .chain(
+                        std::mem::take(
+                            &mut *self
+                                .session_engines
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner()),
+                        )
+                        .into_values(),
+                    )
             {
                 push(table, &mut engines, &mut seen);
             }
@@ -2794,7 +2790,9 @@ fn map_plan_review_option_id(display: &Value, option_id: Option<&str>) -> Value 
         }
         // A numbered approach: approve naming the chosen variant.
         Some(id) => {
-            if let Some(index) = id.strip_prefix("plan_opt_").and_then(|tail| tail.parse::<usize>().ok())
+            if let Some(index) = id
+                .strip_prefix("plan_opt_")
+                .and_then(|tail| tail.parse::<usize>().ok())
                 && let Some(label) = display
                     .get("options")
                     .and_then(Value::as_array)
@@ -2894,7 +2892,7 @@ struct TrackedToolCall {
 fn infer_tool_kind(name: &str) -> &'static str {
     match name {
         "Read" | "Glob" | "Grep" => "read",
-        "Write" | "Edit" => "edit",
+        "Write" | "Edit" | "StrReplace" => "edit",
         "Bash" | "Terminal" => "execute",
         "WebFetch" | "WebSearch" | "FetchURL" => "fetch",
         "Think" => "think",
@@ -3734,11 +3732,17 @@ mod tests {
         let update = update.expect("the catalog change must reach the host");
         assert_eq!(update.method, "session/update");
         assert_eq!(update.params["sessionId"], "session-1");
-        assert_eq!(update.params["update"]["sessionUpdate"], "agent_message_chunk");
+        assert_eq!(
+            update.params["update"]["sessionUpdate"],
+            "agent_message_chunk"
+        );
         let text = update.params["update"]["content"]["text"]
             .as_str()
             .expect("text content");
-        assert!(text.contains("1 added") && text.contains("1 changed"), "summary carries counts: {text}");
+        assert!(
+            text.contains("1 added") && text.contains("1 changed"),
+            "summary carries counts: {text}"
+        );
     }
 
     /// Given a skill-catalog change with NO active session, when
@@ -4557,7 +4561,10 @@ mod tests {
         .await;
 
         let (code, message) = handler
-            .handle("session/new", json!({"cwd": unregistered_cwd().to_string_lossy()}))
+            .handle(
+                "session/new",
+                json!({"cwd": unregistered_cwd().to_string_lossy()}),
+            )
             .await
             .expect_err("an unregistered cwd must be rejected");
 

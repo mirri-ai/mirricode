@@ -18,6 +18,28 @@ pub mod execution;
 pub(crate) mod mcp_naming;
 pub mod scheduler;
 
+/// Config and transcript legacy name for the string-replace file tool.
+pub const STR_REPLACE_TOOL_NAME: &str = "StrReplace";
+const STR_REPLACE_LEGACY_ALIASES: &[&str] = &["Edit"];
+
+/// Map a tool name from a tool call, profile whitelist, or permission rule
+/// to the builtin registry key when the public name was renamed.
+fn resolve_builtin_lookup_name(name: &str) -> &str {
+    if STR_REPLACE_LEGACY_ALIASES.contains(&name) {
+        STR_REPLACE_TOOL_NAME
+    } else {
+        name
+    }
+}
+
+fn whitelist_tool_names_equivalent(entry: &str, tool_name: &str) -> bool {
+    entry == tool_name
+        || matches!(
+            (entry, tool_name),
+            ("Edit", "StrReplace") | ("StrReplace", "Edit")
+        )
+}
+
 // Re-export key types and functions for convenience.
 pub use args_validator::{ToolArgsValidator, ValidatorCache};
 pub use cancellation::{
@@ -311,8 +333,7 @@ impl ToolManager {
             .names
             .iter()
             .any(|definition| definition.name == name)
-            || (frozen.deferred_in_table.iter().any(|n| n == name)
-                && self.mcp_tool_is_loaded(name))
+            || (frozen.deferred_in_table.iter().any(|n| n == name) && self.mcp_tool_is_loaded(name))
     }
 
     /// Recompute the cached tool table from current state.
@@ -445,9 +466,7 @@ impl ToolManager {
         let mut resident: Vec<String> = self
             .mcp_tools
             .iter()
-            .filter(|(name, entry)| {
-                self.is_resident_server(&entry.server) && !skip.contains(name)
-            })
+            .filter(|(name, entry)| self.is_resident_server(&entry.server) && !skip.contains(name))
             .map(|(name, _)| name.clone())
             .collect();
         resident.sort();
@@ -725,7 +744,9 @@ impl ToolManager {
     /// `run_in_background` is available (TS parity: background dispatch
     /// requires TaskList + TaskOutput + TaskStop to all be active).
     pub fn is_tool_active(&self, name: &str) -> bool {
-        self.enabled_tools.iter().any(|enabled| enabled == name)
+        self.enabled_tools
+            .iter()
+            .any(|enabled| whitelist_tool_names_equivalent(enabled, name))
     }
 
     /// Set disclosure mode.
@@ -794,11 +815,7 @@ impl ToolManager {
 
     /// Actionable miss text for unknown namespace/tool pairs.
     pub fn suggest_call_dynamic_tool_miss(&self, namespace: &str, local_tool: &str) -> String {
-        let mut servers: Vec<String> = self
-            .mcp_tools
-            .values()
-            .map(|e| e.server.clone())
-            .collect();
+        let mut servers: Vec<String> = self.mcp_tools.values().map(|e| e.server.clone()).collect();
         servers.sort();
         servers.dedup();
         if !servers.iter().any(|s| s == namespace) {
@@ -823,7 +840,12 @@ impl ToolManager {
             "Unknown tool \"{local_tool}\" in namespace \"{namespace}\". Examples in this \
              namespace: {}. Call GetDynamicTools with `namespace` and `toolName` for the schema, \
              then CallDynamicTool — not bare names or mcp__ qualified keys.",
-            locals.iter().take(8).cloned().collect::<Vec<_>>().join(", ")
+            locals
+                .iter()
+                .take(8)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
         )
     }
 
@@ -953,9 +975,7 @@ impl ToolManager {
                 if self.builtin_disabled.contains(name) {
                     return Some(OffTableReason::PolicyDenied);
                 }
-                if self.enabled_tools_explicit
-                    && !self.enabled_tools.iter().any(|n| n == name)
-                {
+                if self.enabled_tools_explicit && !self.enabled_tools.iter().any(|n| n == name) {
                     return Some(OffTableReason::PolicyDenied);
                 }
                 Some(OffTableReason::Unavailable)
@@ -970,6 +990,7 @@ impl ToolManager {
     /// answered from what it was shown, so a tool registered after the
     /// request went out does not resolve to a call the model never saw.
     pub fn find_tool(&self, name: &str) -> Option<Arc<dyn Tool>> {
+        let name = resolve_builtin_lookup_name(name);
         if !self.is_served(name) {
             return None;
         }
@@ -993,6 +1014,7 @@ impl ToolManager {
     /// from the name's spelling: the registry that will actually run the tool
     /// is the engine's own operation record, not an inference about the tool.
     pub fn execution_origin(&self, name: &str) -> Option<ExecutionOrigin> {
+        let name = resolve_builtin_lookup_name(name);
         if !self.is_served(name) {
             return None;
         }
@@ -1337,7 +1359,7 @@ impl Default for ToolManager {
 /// server) are the only pattern families the profile wire uses — so a
 /// pattern can never widen a builtin tool's visibility.
 fn whitelist_entry_matches(entry: &str, tool_name: &str) -> bool {
-    if entry == tool_name {
+    if whitelist_tool_names_equivalent(entry, tool_name) {
         return true;
     }
     let Some(prefix) = entry.strip_suffix('*') else {
@@ -1558,10 +1580,7 @@ mod tests {
         tm.register_builtin(StubTool::new("CallDynamicTool"));
         tm.register_builtin(StubTool::new("Echo"));
         let qualified = mcp_naming::qualify_tool_name("atlassian", "jira_get_issue");
-        tm.register_mcp_tool(
-            "atlassian".to_string(),
-            StubTool::new(&qualified),
-        );
+        tm.register_mcp_tool("atlassian".to_string(), StubTool::new(&qualified));
         tm.enable_all_registered();
         let names = loop_names(&tm);
         assert_eq!(
@@ -1596,7 +1615,11 @@ mod tests {
         tm.enable_all_registered();
         let names = loop_names(&tm);
         assert!(names.contains(&"select_tools".to_string()));
-        assert!(!names.iter().any(|n| n == "GetDynamicTools" || n == "CallDynamicTool"));
+        assert!(
+            !names
+                .iter()
+                .any(|n| n == "GetDynamicTools" || n == "CallDynamicTool")
+        );
     }
 
     #[test]
@@ -1674,8 +1697,7 @@ mod tests {
     /// When the fallback and native projections are compared,
     /// Then only the native view lists the unloaded tool as deferred.
     #[test]
-    fn should_include_unloaded_mcp_tools_only_on_the_native_projection_when_disclosure_is_on()
-     {
+    fn should_include_unloaded_mcp_tools_only_on_the_native_projection_when_disclosure_is_on() {
         let mut tm = ToolManager::new();
         tm.register_builtin(StubTool::new("Echo"));
         tm.register_mcp_tool("s".to_string(), StubTool::new("Read"));
@@ -1692,7 +1714,10 @@ mod tests {
             "fallback tier omits unloaded MCP: {fallback:?}"
         );
         assert_eq!(
-            tm.loop_tools().iter().map(|d| d.name.as_str()).collect::<Vec<_>>(),
+            tm.loop_tools()
+                .iter()
+                .map(|d| d.name.as_str())
+                .collect::<Vec<_>>(),
             fallback.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(),
             "fallback projection matches loop_tools"
         );

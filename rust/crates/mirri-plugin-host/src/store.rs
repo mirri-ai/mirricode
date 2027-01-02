@@ -144,7 +144,10 @@ impl Serialize for InstalledPlugin {
             serde_json::json!(self.updated_at.to_rfc3339()),
         );
         if let Some(original_source) = &self.original_source {
-            record.insert("originalSource".to_string(), serde_json::json!(original_source));
+            record.insert(
+                "originalSource".to_string(),
+                serde_json::json!(original_source),
+            );
         }
         if !self.mcp_servers.is_empty() {
             record.insert(
@@ -152,8 +155,11 @@ impl Serialize for InstalledPlugin {
                 capabilities_value(&self.mcp_servers),
             );
         }
-        if let Some(github) = github_value(&self.source, &self.github_ref, self.installed_sha.as_deref())
-        {
+        if let Some(github) = github_value(
+            &self.source,
+            &self.github_ref,
+            self.installed_sha.as_deref(),
+        ) {
             record.insert("github".to_string(), github);
         }
         serde_json::Value::Object(record).serialize(serializer)
@@ -169,9 +175,7 @@ impl<'de> Deserialize<'de> for InstalledPlugin {
         // The v1 record carries `source` as the `"local-path"|"zip-url"|
         // "github"` string literal; the pre-A6 record carries it as the
         // tagged `{type, ...}` object. Branch on the JSON type.
-        let source_is_literal = obj
-            .get("source")
-            .is_some_and(|source| source.is_string());
+        let source_is_literal = obj.get("source").is_some_and(|source| source.is_string());
         if source_is_literal {
             Self::from_v1_record(obj).map_err(D::Error::custom)
         } else {
@@ -186,17 +190,14 @@ impl InstalledPlugin {
         obj: &serde_json::Map<String, serde_json::Value>,
     ) -> Result<Self, serde_json::Error> {
         let missing = |key: &str| {
-            serde_json::Error::custom(format!(
-                "installed.json record is missing field \"{key}\""
-            ))
+            serde_json::Error::custom(format!("installed.json record is missing field \"{key}\""))
         };
-        let take_str =
-            |key: &str| -> Result<String, serde_json::Error> {
-                obj.get(key)
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string)
-                    .ok_or_else(|| missing(key))
-            };
+        let take_str = |key: &str| -> Result<String, serde_json::Error> {
+            obj.get(key)
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .ok_or_else(|| missing(key))
+        };
 
         let id = take_str("id")?;
         let root = take_str("root")?;
@@ -205,8 +206,8 @@ impl InstalledPlugin {
             .get("enabled")
             .and_then(|v| v.as_bool())
             .ok_or_else(|| missing("enabled"))?;
-        let installed_at = parse_rfc3339(obj.get("installedAt"))
-            .ok_or_else(|| missing("installedAt"))?;
+        let installed_at =
+            parse_rfc3339(obj.get("installedAt")).ok_or_else(|| missing("installedAt"))?;
         // The TS `updatedAt` is optional; a record without it follows the
         // installed-at timestamp.
         let updated_at = parse_rfc3339(obj.get("updatedAt")).unwrap_or(installed_at);
@@ -273,7 +274,7 @@ impl InstalledPlugin {
             other => {
                 return Err(serde_json::Error::custom(format!(
                     "installed.json record has unknown source literal \"{other}\""
-                )))
+                )));
             }
         };
 
@@ -398,10 +399,7 @@ fn github_value(
     let mut metadata = serde_json::Map::new();
     metadata.insert("owner".to_string(), serde_json::json!(owner));
     metadata.insert("repo".to_string(), serde_json::json!(repo_name));
-    metadata.insert(
-        "ref".to_string(),
-        serde_json::to_value(r#ref).ok()?,
-    );
+    metadata.insert("ref".to_string(), serde_json::to_value(r#ref).ok()?);
     if let Some(sha) = installed_sha {
         metadata.insert("installedSha".to_string(), serde_json::json!(sha));
     }
@@ -499,7 +497,10 @@ impl PluginStore {
     /// [`Self::upsert`] instead (A2).
     pub fn add(&self, plugin: InstalledPlugin) -> PluginResult<()> {
         let mut plugins = self.load()?;
-        if plugins.iter().any(|p| p.id.eq_ignore_ascii_case(&plugin.id)) {
+        if plugins
+            .iter()
+            .any(|p| p.id.eq_ignore_ascii_case(&plugin.id))
+        {
             return Err(PluginError::AlreadyInstalled(plugin.id.clone()));
         }
         plugins.push(plugin);
@@ -631,9 +632,7 @@ impl PluginStore {
     /// Returns `None` if not found.  Convenience wrapper around `load`.
     pub fn find(&self, id: &str) -> PluginResult<Option<InstalledPlugin>> {
         let plugins = self.load()?;
-        Ok(plugins
-            .into_iter()
-            .find(|p| p.id.eq_ignore_ascii_case(id)))
+        Ok(plugins.into_iter().find(|p| p.id.eq_ignore_ascii_case(id)))
     }
 }
 
@@ -672,7 +671,9 @@ mod tests {
     #[test]
     fn should_write_the_ts_v1_envelope_when_saving() {
         let (dir, store) = temp_store();
-        store.add(sample_plugin("alpha")).expect("add should succeed");
+        store
+            .add(sample_plugin("alpha"))
+            .expect("add should succeed");
 
         let raw = std::fs::read_to_string(dir.path().join(STORE_FILENAME)).expect("read store");
         let file: serde_json::Value = serde_json::from_str(&raw).expect("parse store");
@@ -739,7 +740,10 @@ mod tests {
         let github = &record["github"];
         assert_eq!(github["owner"], serde_json::json!("mirricode"));
         assert_eq!(github["repo"], serde_json::json!("demo"));
-        assert_eq!(github["ref"], serde_json::json!({"kind": "branch", "value": "main"}));
+        assert_eq!(
+            github["ref"],
+            serde_json::json!({"kind": "branch", "value": "main"})
+        );
         assert_eq!(
             github["installedSha"],
             serde_json::json!("0123456789abcdef0123456789abcdef01234567")
@@ -787,7 +791,10 @@ mod tests {
         assert_eq!(plugins.len(), 1);
         let plugin = &plugins[0];
         assert_eq!(plugin.id, "ts-plugin");
-        assert_eq!(plugin.path, PathBuf::from("/home/u/.mirri/plugins/managed/ts-plugin"));
+        assert_eq!(
+            plugin.path,
+            PathBuf::from("/home/u/.mirri/plugins/managed/ts-plugin")
+        );
         assert_eq!(
             plugin.source,
             PluginSource::Github {
@@ -797,7 +804,10 @@ mod tests {
             }
         );
         assert!(!plugin.enabled);
-        assert_eq!(plugin.original_source.as_deref(), Some("https://github.com/mirricode/demo-plugin/tree/main"));
+        assert_eq!(
+            plugin.original_source.as_deref(),
+            Some("https://github.com/mirricode/demo-plugin/tree/main")
+        );
         // No updatedAt in the TS file → the record follows installedAt.
         assert_eq!(plugin.updated_at, plugin.installed_at);
         assert_eq!(
@@ -878,9 +888,18 @@ mod tests {
         let file: serde_json::Value = serde_json::from_str(&raw).expect("parse");
         assert_eq!(file["version"], serde_json::json!(1));
         assert_eq!(file["plugins"][0]["id"], serde_json::json!("old-plugin"));
-        assert_eq!(file["plugins"][0]["root"], serde_json::json!("/plugins/old-plugin"));
-        assert_eq!(file["plugins"][0]["github"]["owner"], serde_json::json!("user"));
-        assert_eq!(file["plugins"][0]["capabilities"]["mcpServers"]["helper"]["enabledTools"], serde_json::json!(["t1"]));
+        assert_eq!(
+            file["plugins"][0]["root"],
+            serde_json::json!("/plugins/old-plugin")
+        );
+        assert_eq!(
+            file["plugins"][0]["github"]["owner"],
+            serde_json::json!("user")
+        );
+        assert_eq!(
+            file["plugins"][0]["capabilities"]["mcpServers"]["helper"]["enabledTools"],
+            serde_json::json!(["t1"])
+        );
     }
 
     /// Given a v1 file whose records load, when the store is asked to
@@ -915,15 +934,23 @@ mod tests {
         let (_dir, store) = temp_store();
         store.add(sample_plugin("alpha")).expect("add");
         let before = store.find("alpha").expect("find").expect("record");
-        let before_raw = std::fs::read_to_string(store_path(&store).join(STORE_FILENAME)).expect("read");
+        let before_raw =
+            std::fs::read_to_string(store_path(&store).join(STORE_FILENAME)).expect("read");
 
         let changed = store.set_enabled("alpha", true).expect("no-op set");
         assert!(!changed, "same value must report no change");
 
         let after = store.find("alpha").expect("find").expect("record");
-        assert_eq!(after.updated_at, before.updated_at, "updated_at must not move");
-        let after_raw = std::fs::read_to_string(store_path(&store).join(STORE_FILENAME)).expect("read");
-        assert_eq!(before_raw, after_raw, "the store file must not be rewritten");
+        assert_eq!(
+            after.updated_at, before.updated_at,
+            "updated_at must not move"
+        );
+        let after_raw =
+            std::fs::read_to_string(store_path(&store).join(STORE_FILENAME)).expect("read");
+        assert_eq!(
+            before_raw, after_raw,
+            "the store file must not be rewritten"
+        );
 
         // A real toggle still reports a change.
         let changed = store.set_enabled("alpha", false).expect("toggle");

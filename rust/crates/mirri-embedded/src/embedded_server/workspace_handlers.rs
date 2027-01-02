@@ -516,10 +516,8 @@ impl EmbeddedServer {
             }
             if let Some(sessions_root) = self.workspace_sessions_root() {
                 for member in &alias_group {
-                    mirri_core::cron::WorkspaceCronStore::new(
-                        &sessions_root.join(member),
-                    )
-                    .remove_files();
+                    mirri_core::cron::WorkspaceCronStore::new(&sessions_root.join(member))
+                        .remove_files();
                 }
             }
             // Retention attachment reclamation (SDR-004, Task 9): the

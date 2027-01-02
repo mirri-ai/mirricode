@@ -393,9 +393,7 @@ fn format_plan_for_output(
     options: &[(String, String)],
     selected_label: Option<&str>,
 ) -> String {
-    let mut lines = vec![
-        "Plan mode deactivated. All tools are now available.".to_string(),
-    ];
+    let mut lines = vec!["Plan mode deactivated. All tools are now available.".to_string()];
     if let Some(label) = selected_label {
         lines.push(format!("Selected approach: {label}"));
     }
@@ -757,10 +755,7 @@ mod tests {
         .await;
 
         assert!(!result.is_error, "result: {result:?}");
-        assert!(
-            !plan.is_active(),
-            "Reject and Exit must leave plan mode"
-        );
+        assert!(!plan.is_active(), "Reject and Exit must leave plan mode");
         assert_eq!(
             plan.revision_count(),
             0,
