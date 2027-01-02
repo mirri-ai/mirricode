@@ -1,5 +1,29 @@
 # Changelog
 
+## 3.8.0
+
+### Minor Changes
+
+- [#255](https://github.com/mirri-ai/mirricode/pull/255) [`bafcb8a`](https://github.com/mirri-ai/mirricode/commit/bafcb8aa745c3a7af79868568c74be54c00ee226) Thanks [@im-bravo](https://github.com/im-bravo)! - Simplify the built-in `Read` tool to a single-file call: `path` plus optional `offset` and `limit` (replacing the `reads[]` batch shape). Read several files by issuing parallel `Read` calls. Legacy argument shapes still normalize through the tool pipeline for older sessions.
+
+- [#255](https://github.com/mirri-ai/mirricode/pull/255) [`bafcb8a`](https://github.com/mirri-ai/mirricode/commit/bafcb8aa745c3a7af79868568c74be54c00ee226) Thanks [@im-bravo](https://github.com/im-bravo)! - Rename skill context injection tags from legacy `kimi-*` to `mirri-*` (for example `mirri-skill-loaded`). When you activate a skill, its package directory is added to the session sandbox so tools can read files under that skill folder. Skill bodies now expand `${MIRRI_SKILL_DIR}`, session id, and `$ARGUMENTS` placeholders when loading a skill.
+
+- [#255](https://github.com/mirri-ai/mirricode/pull/255) [`bafcb8a`](https://github.com/mirri-ai/mirricode/commit/bafcb8aa745c3a7af79868568c74be54c00ee226) Thanks [@im-bravo](https://github.com/im-bravo)! - Register the model-facing file edit tool as `StrReplace` with `path`, `old_string`, `new_string`, and optional `replace_all`. Tool calls and agent profiles may still use `Edit` as a legacy alias. The previous multi-hunk `changes[]` argument shape is no longer accepted.
+
+  web: Conversation cards label `StrReplace` / legacy `Edit` calls and render `replace_all` hunks with a replace-all marker.
+
+### Patch Changes
+
+- [#255](https://github.com/mirri-ai/mirricode/pull/255) [`bafcb8a`](https://github.com/mirri-ai/mirricode/commit/bafcb8aa745c3a7af79868568c74be54c00ee226) Thanks [@im-bravo](https://github.com/im-bravo)! - Fix multi-select questions losing their checkbox semantics in ACP clients: the ask payload carries the tool's own `multi_select` spelling while the bridge only recognized `multiSelect`, so every multi-select question was presented as single-select and its reply collapsed to one label.
+
+- [#255](https://github.com/mirri-ai/mirricode/pull/255) [`bafcb8a`](https://github.com/mirri-ai/mirricode/commit/bafcb8aa745c3a7af79868568c74be54c00ee226) Thanks [@im-bravo](https://github.com/im-bravo)! - web: Fix the question card submitting a recommended option the user never chose. When a question was re-announced while the card was open, a stale preselected option could ride along with the user's free-text answer, so the agent received a decision that was never made.
+
+- [#255](https://github.com/mirri-ai/mirricode/pull/255) [`bafcb8a`](https://github.com/mirri-ai/mirricode/commit/bafcb8aa745c3a7af79868568c74be54c00ee226) Thanks [@im-bravo](https://github.com/im-bravo)! - Expand misdirected MCP tool calls to the unified façade automatically: when the model calls a bare MCP tool name or a `mcp__…` qualified name while the façade is on, the engine rewrites the call to the equivalent `CallDynamicTool` invocation (same validation and permission checks) instead of rejecting it, so a misnamed call no longer burns a turn on an error-and-retry cycle. Ambiguous names shared by two servers and policy-blocked tools are still rejected with guidance.
+
+- [#255](https://github.com/mirri-ai/mirricode/pull/255) [`bafcb8a`](https://github.com/mirri-ai/mirricode/commit/bafcb8aa745c3a7af79868568c74be54c00ee226) Thanks [@im-bravo](https://github.com/im-bravo)! - Fix thinking stream display for OpenAI Responses providers that emit `reasoning_summary_text` events (such as Ra-backed models). Thinking text now appears during turns and is preserved for multi-turn replay on the Responses API.
+
+- [#255](https://github.com/mirri-ai/mirricode/pull/255) [`bafcb8a`](https://github.com/mirri-ai/mirricode/commit/bafcb8aa745c3a7af79868568c74be54c00ee226) Thanks [@im-bravo](https://github.com/im-bravo)! - StrReplace now refuses binary files (NUL bytes), matching Read, so edits no longer silently corrupt non-text content.
+
 ## 3.7.0
 
 ### Minor Changes
